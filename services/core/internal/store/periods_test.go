@@ -506,6 +506,7 @@ func TestCleanupWithoutRevokedKeysDoesNotBump(t *testing.T) {
 }
 
 func TestCleanupStaysFastWhenStatisticsLag(t *testing.T) {
+	SerialTest(t)
 	s := setupStore(t)
 	ctx := context.Background()
 	deltaNode(t, s)

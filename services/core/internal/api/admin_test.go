@@ -128,7 +128,7 @@ func (e *adminEnv) createNode(t *testing.T, cn string, groupID *int64) int64 {
 func (e *adminEnv) nodeReady(t *testing.T, cn string, nodeID int64, tlsDomains ...string) {
 	t.Helper()
 	ctx := context.Background()
-	if err := store.NewStore(e.pool).TouchNodeSync(ctx, nodeID, true, true); err != nil {
+	if err := store.NewStore(e.pool).TouchNodeSync(ctx, nodeID, store.AgentCaps{PerInbound: true, XHTTP: true}); err != nil {
 		t.Fatal(err)
 	}
 	status := map[string]any{}

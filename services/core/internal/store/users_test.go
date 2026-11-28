@@ -11,18 +11,7 @@ import (
 
 func setupStore(t *testing.T) *Store {
 	t.Helper()
-	pool := testPool(t)
-	ctx := context.Background()
-	if _, err := pool.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`); err != nil {
-		t.Fatal(err)
-	}
-	if err := ApplyMigrations(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ShareForTests(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	return NewStore(pool)
+	return NewStore(TestMigratedPool(t))
 }
 
 func TestCreateAndGetUser(t *testing.T) {

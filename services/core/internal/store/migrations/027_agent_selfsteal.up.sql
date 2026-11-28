@@ -1,0 +1,2 @@
+ALTER TABLE nodes ADD COLUMN agent_selfsteal BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE nodes ADD COLUMN agent_tcp_selfsteal BOOLEAN NOT NULL DEFAULT false;

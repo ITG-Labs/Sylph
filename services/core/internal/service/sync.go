@@ -7,6 +7,7 @@ import (
 	"github.com/ITG-Labs/sylph/pkg/noderoute"
 	"github.com/ITG-Labs/sylph/services/core/internal/inbound"
 	"github.com/ITG-Labs/sylph/services/core/internal/model"
+	"github.com/ITG-Labs/sylph/services/core/internal/store"
 )
 
 type NodeUser struct {
@@ -40,10 +41,7 @@ type SyncInbound struct {
 	TLS       *inbound.TLS     `json:"tls,omitempty"`
 }
 
-type AgentCaps struct {
-	PerInbound bool
-	XHTTP      bool
-}
+type AgentCaps = store.AgentCaps
 
 type SyncResponse struct {
 	Version     int64              `json:"version"`
@@ -63,7 +61,7 @@ func (s *Service) SyncNodeUsers(ctx context.Context, nodeCN string, knownVersion
 	if err != nil {
 		return nil, err
 	}
-	if err := s.store.TouchNodeSync(ctx, node.ID, caps.PerInbound, caps.XHTTP); err != nil {
+	if err := s.store.TouchNodeSync(ctx, node.ID, caps); err != nil {
 		s.log.LogAttrs(ctx, slog.LevelError, "node_sync_mark_failed",
 			slog.String("node", nodeCN),
 			slog.String("error", err.Error()))
@@ -72,7 +70,7 @@ func (s *Service) SyncNodeUsers(ctx context.Context, nodeCN string, knownVersion
 }
 
 func (s *Service) syncResponse(ctx context.Context, node *model.Node, knownVersion int64, caps AgentCaps) (*SyncResponse, error) {
-	if node.UsersVersion == knownVersion && node.AgentXHTTP == caps.XHTTP {
+	if node.UsersVersion == knownVersion && node.AgentXHTTP == caps.XHTTP && node.AgentSelfsteal == caps.Selfsteal && node.AgentTCPSelfsteal == caps.TCPSelfsteal {
 		return &SyncResponse{Version: node.UsersVersion}, nil
 	}
 	perInbound := caps.PerInbound
@@ -101,6 +99,9 @@ func (s *Service) syncResponse(ctx context.Context, node *model.Node, knownVersi
 		spec, err := SpecOf(&stored[i])
 		if err != nil {
 			return nil, err
+		}
+		if spec.Reality != nil && spec.Reality.Dest == "selfsteal" && (!caps.Selfsteal || spec.Transport == inbound.TransportTCP && !caps.TCPSelfsteal) {
+			continue
 		}
 		if spec.Transport != inbound.TransportTCP && !caps.XHTTP {
 			continue

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -35,7 +36,7 @@ func liveXHTTPInbounds() []Inbound {
 	extra := json.RawMessage(ownerExtraJSON)
 	rx := Inbound{
 		Tag: "rx", Port: 443, Protocol: "vless", Transport: "xhttp", Security: "reality",
-		Reality: &Reality{Dest: "dest.test:28443", ServerNames: []string{liveRXServerNm}, ShortIDs: []string{"a1b2c3d4e5f60718"}, Fingerprint: "chrome", PrivateKey: liveAlphaKey},
+		Reality: &Reality{Dest: "selfsteal", ServerNames: []string{liveRXServerNm}, ShortIDs: []string{"a1b2c3d4e5f60718"}, Fingerprint: "chrome", PrivateKey: liveAlphaKey},
 		XHTTP:   &XHTTP{Path: "/sync", Mode: "auto", ClientMode: "auto"},
 	}
 	cdn := Inbound{
@@ -48,7 +49,13 @@ func liveXHTTPInbounds() []Inbound {
 		XHTTP: &XHTTP{Path: "/feed", Mode: "auto", ClientMode: "auto"},
 		TLS:   &TLS{Domain: liveCDNDomain, Decoy: liveDecoySite},
 	}
-	return append(liveNodeInbounds(), rx, cdn, feed)
+	tcp := liveNodeInbounds()
+	for _, in := range tcp {
+		if in.Tag == "beta" {
+			in.Reality.Dest = "selfsteal"
+		}
+	}
+	return append(tcp, rx, cdn, feed)
 }
 
 func serveDecoy(t *testing.T) {
@@ -188,12 +195,41 @@ func TestNodeLiveXHTTP(t *testing.T) {
 		})
 	})
 
+	t.Run("selfsteal serves the operator site with a trusted certificate", func(t *testing.T) {
+		pem, err := os.ReadFile("/roots/root.pem")
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(pem) {
+			t.Fatal("invalid test CA")
+		}
+		tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}
+		defer tr.CloseIdleConnections()
+		c := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+		for _, domain := range []string{liveRXServerNm, "beta.test"} {
+			within(t, "selfsteal HTTPS "+domain, 60*time.Second, func() error {
+				r, err := c.Get("https://" + domain + "/")
+				if err != nil {
+					return err
+				}
+				defer r.Body.Close()
+				data, err := io.ReadAll(r.Body)
+				if err == nil && !strings.Contains(string(data), "Operator site") {
+					return fmt.Errorf("unexpected site: %s", data)
+				}
+				return err
+			})
+		}
+	})
+
 	t.Run("xhttp over reality goes through caddy by sni", func(t *testing.T) {
 		within(t, "reality xhttp", 20*time.Second, func() error { return echoVia(liveRealityXH, "hello-rx") })
 	})
 
 	t.Run("reality over tcp still works next to them", func(t *testing.T) {
 		within(t, "alpha", 10*time.Second, func() error { return echoVia(liveClientA, "hello-alpha") })
+		within(t, "tcp selfsteal", 10*time.Second, func() error { return echoVia(liveClientB, "hello-beta") })
 	})
 
 	t.Run("scanners get the decoy site without xray traces", func(t *testing.T) {

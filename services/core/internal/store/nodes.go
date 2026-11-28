@@ -11,12 +11,12 @@ import (
 )
 
 const nodeColumns = `id, cert_cn, name, ARRAY(SELECT gn.group_id FROM group_nodes gn WHERE gn.node_id = nodes.id ORDER BY gn.group_id), address, users_version, enabled, config_error, last_heartbeat, agent_version, xray_version,
-	active_users, agent_uptime_sec, xray_uptime_sec, last_sync_at, agent_per_inbound, agent_xhttp, profile_id, geo_status, routing_error, cert_not_after, tls_status, created_at`
+	active_users, agent_uptime_sec, xray_uptime_sec, last_sync_at, agent_per_inbound, agent_xhttp, agent_selfsteal, agent_tcp_selfsteal, profile_id, geo_status, routing_error, cert_not_after, tls_status, created_at`
 
 func (s *Store) scanNode(row pgxRow) (*model.Node, error) {
 	n := &model.Node{}
 	err := row.Scan(&n.ID, &n.CertCN, &n.Name, &n.GroupIDs, &n.Address, &n.UsersVersion, &n.Enabled, &n.ConfigError, &n.LastHeartbeat, &n.AgentVersion, &n.XrayVersion,
-		&n.ActiveUsers, &n.AgentUptimeSec, &n.XrayUptimeSec, &n.LastSyncAt, &n.AgentPerInbound, &n.AgentXHTTP, &n.ProfileID, &n.GeoStatus, &n.RoutingError, &n.CertNotAfter, &n.TLSStatus, &n.CreatedAt)
+		&n.ActiveUsers, &n.AgentUptimeSec, &n.XrayUptimeSec, &n.LastSyncAt, &n.AgentPerInbound, &n.AgentXHTTP, &n.AgentSelfsteal, &n.AgentTCPSelfsteal, &n.ProfileID, &n.GeoStatus, &n.RoutingError, &n.CertNotAfter, &n.TLSStatus, &n.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -148,8 +148,16 @@ func (s *Store) TouchNodeHeartbeat(ctx context.Context, nodeID int64, hb model.N
 	return err
 }
 
-func (s *Store) TouchNodeSync(ctx context.Context, nodeID int64, perInbound, xhttp bool) error {
-	_, err := s.pool.Exec(ctx, `UPDATE nodes SET last_sync_at = now(), agent_per_inbound = $2, agent_xhttp = $3 WHERE id = $1`, nodeID, perInbound, xhttp)
+type AgentCaps struct {
+	PerInbound   bool
+	XHTTP        bool
+	Selfsteal    bool
+	TCPSelfsteal bool
+}
+
+func (s *Store) TouchNodeSync(ctx context.Context, nodeID int64, caps AgentCaps) error {
+	_, err := s.pool.Exec(ctx, `UPDATE nodes SET last_sync_at = now(), agent_per_inbound = $2, agent_xhttp = $3, agent_selfsteal = $4, agent_tcp_selfsteal = $5 WHERE id = $1`,
+		nodeID, caps.PerInbound, caps.XHTTP, caps.Selfsteal, caps.TCPSelfsteal)
 	return err
 }
 

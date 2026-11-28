@@ -18,7 +18,7 @@ import { Button } from "@/components/ui/button"
 import { core } from "@/lib/api"
 import { fmtDate, fmtDateTime, fmtRelative, fmtUptime } from "@/lib/format"
 import { useGroups, useInvalidate } from "@/lib/queries"
-import { agentKnowsXHTTP, certLine, clientEndpoint, kindLabels, kindOf } from "@/lib/inbounds"
+import { agentKnowsSelfsteal, agentKnowsXHTTP, certLine, clientEndpoint, kindLabels, kindOf } from "@/lib/inbounds"
 import type { Inbound, Node } from "@/lib/types"
 
 type Dialog = { kind: "edit" } | { kind: "toggle" } | { kind: "newInbound" } | { kind: "editInbound"; inbound: Inbound } | { kind: "rekey"; inbound: Inbound } | { kind: "delete"; inbound: Inbound }
@@ -274,11 +274,15 @@ function inboundWhere(ib: Inbound) {
 function InboundDetails({ ib, node }: { ib: Inbound; node: Node }) {
   const extra = Object.keys(ib.xhttp?.extra ?? {}).length
   const ep = ib.tls ? clientEndpoint(ib.tls) : null
-  const cert = ib.tls ? certLine(node, ib.tls.domain) : null
+  const domain = ib.tls?.domain ?? (ib.reality?.dest === "selfsteal" ? ib.reality.server_names[0] : null)
+  const cert = domain ? certLine(node, domain) : null
   return (
     <>
       {ib.xhttp && !agentKnowsXHTTP(node) && (
         <p className="mb-2 text-xs text-warning">Агент ноды не поддерживает XHTTP: вход не применён и скрыт из подписок до обновления агента.</p>
+      )}
+      {ib.reality?.dest === "selfsteal" && !agentKnowsSelfsteal(node, ib.transport) && (
+        <p className="mb-2 text-xs text-warning">Агент ноды не поддерживает локальный сайт: вход не применён и скрыт из подписок до обновления агента.</p>
       )}
       {ib.tls && ep && cert && (
         <>
@@ -297,6 +301,7 @@ function InboundDetails({ ib, node }: { ib: Inbound; node: Node }) {
           </KV>
         </>
       )}
+      {ib.reality?.dest === "selfsteal" && cert && <KV label="Сертификат">{cert.text}</KV>}
       {ib.xhttp && (
         <>
           <KV label="Путь" mono>

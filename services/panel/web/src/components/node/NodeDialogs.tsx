@@ -11,6 +11,7 @@ import { accessChanges, describeChanges, isHarsh, newOldAgentLines, plansOutside
 import { useWorld } from "@/lib/world"
 import type { Group, Inbound, Node } from "@/lib/types"
 import {
+  agentKnowsSelfsteal,
   agentKnowsXHTTP,
   extraProblems,
   extraToForm,
@@ -149,6 +150,7 @@ export function InboundFormDialog({
   const [kind, setKind] = useState<InboundKind>("reality-tcp")
   const [tag, setTag] = useState("")
   const [label, setLabel] = useState("")
+  const [localSite, setLocalSite] = useState(false)
   const [dest, setDest] = useState("")
   const [sni, setSni] = useState("")
   const [sids, setSids] = useState("")
@@ -172,7 +174,8 @@ export function InboundFormDialog({
     setKind(k)
     setTag(inbound?.tag ?? "reality-tcp")
     setLabel(inbound?.label ?? "")
-    setDest(inbound?.reality?.dest ?? "")
+    setLocalSite(inbound?.reality?.dest === "selfsteal")
+    setDest(inbound?.reality?.dest === "selfsteal" ? "" : inbound?.reality?.dest ?? "")
     setSni(inbound?.reality?.server_names.join("\n") ?? "")
     setSids(inbound?.reality?.short_ids.join("\n") ?? "")
     setFp(inbound?.reality?.fingerprint ?? "chrome")
@@ -197,17 +200,21 @@ export function InboundFormDialog({
 
   const reality = kind !== "tls-xhttp"
   const xhttp = kind !== "reality-tcp"
+  const selfsteal = reality && localSite
   const tls = kind === "tls-xhttp"
   const agentBehind = xhttp && !!node && !agentKnowsXHTTP(node)
+  const keepsSelfsteal = !!inbound && inbound.reality?.dest === "selfsteal" && inbound.transport === (xhttp ? "xhttp" : "tcp")
+  const selfstealBehind = selfsteal && !!node && !keepsSelfsteal && !agentKnowsSelfsteal(node, xhttp ? "xhttp" : "tcp")
   const xrayBehind = xhttp && !!node && olderThan(node.xray_version, minXrayForXHTTP)
   const problems = [...(xhttp ? extraProblems(extra) : []), ...(tls && portProblem(port) ? ["Порт"] : [])]
   const ok =
     tag.trim() !== "" &&
-    (!reality || (dest.trim() !== "" && lines(sni).length > 0)) &&
+    (!reality || (selfsteal ? lines(sni).length === 1 : dest.trim() !== "" && lines(sni).length > 0)) &&
     (!xhttp || path.trim().startsWith("/")) &&
     (!tls || domain.trim() !== "") &&
     problems.length === 0 &&
-    !(agentBehind && !inbound)
+    !(agentBehind && !inbound) &&
+    !selfstealBehind
 
   const consequences = (
     <>
@@ -218,6 +225,7 @@ export function InboundFormDialog({
             : "Агент этой ноды не поддерживает XHTTP. Обновите агента (sylph update на ноде)."}
         </p>
       )}
+      {selfstealBehind && <p className="font-medium">Агент этой ноды не поддерживает локальный сайт для этого транспорта. Обновите агента (sylph update на ноде).</p>}
       {xrayBehind && (
         <p>
           Версия xray на ноде ({node?.xray_version}) ниже {minXrayForXHTTP}: новые поля XHTTP могут быть проигнорированы, и клиенты не подключатся. Обновите XRAY_VERSION в файле .env ноды.
@@ -237,7 +245,7 @@ export function InboundFormDialog({
       {inbound && <p>Агент пересоберёт конфигурацию xray и перезапустит его, открытые соединения ноды прервутся. Пользователи получат новые параметры при следующем обновлении подписки.</p>}
     </>
   )
-  const hasConsequences = agentBehind || xrayBehind || (tls && !inbound) || !!inbound || unpooled.length > 0
+  const hasConsequences = agentBehind || selfstealBehind || xrayBehind || (tls && !inbound) || !!inbound || unpooled.length > 0
 
   return (
     <ActionDialog
@@ -254,7 +262,7 @@ export function InboundFormDialog({
       onConfirm={async () => {
         const body: Record<string, unknown> = { tag: tag.trim(), label: label.trim() }
         if (reality) {
-          const r: Record<string, unknown> = { dest: dest.trim(), server_names: lines(sni), fingerprint: fp }
+          const r: Record<string, unknown> = { dest: selfsteal ? "selfsteal" : dest.trim(), server_names: lines(sni), fingerprint: fp }
           if (lines(sids).length > 0) r.short_ids = lines(sids)
           body.reality = r
         }
@@ -301,12 +309,24 @@ export function InboundFormDialog({
       </div>
       {reality && (
         <>
-          <Field id="dest" label="Сайт для маскировки (dest)" hint="host:port реального сайта; не допускаются localhost, внутренние адреса и адреса нод">
-            <Input id="dest" value={dest} onChange={(e) => setDest(e.target.value)} placeholder="www.example.com:443" />
-          </Field>
-          <Field id="sni" label="SNI (server names)" hint="по одному в строке; не повторяются среди входов ноды">
-            <Textarea id="sni" value={sni} onChange={(e) => setSni(e.target.value)} placeholder="www.example.com" rows={2} />
-          </Field>
+          <label className="flex items-center gap-3">
+            <Switch checked={localSite} onCheckedChange={setLocalSite} />
+            Локальный сайт (selfsteal)
+          </label>
+          {selfsteal ? (
+            <Field id="site-domain" label="Домен сайта" hint="Направьте домен на IP ноды. Caddy выпустит сертификат. Файлы сайта лежат в каталоге site/ ноды.">
+              <Input id="site-domain" value={sni} onChange={(e) => setSni(e.target.value)} placeholder="site.example.com" />
+            </Field>
+          ) : (
+            <>
+              <Field id="dest" label="Сайт для маскировки (dest)" hint="host:port реального сайта; не допускаются localhost, внутренние адреса и адреса нод">
+                <Input id="dest" value={dest} onChange={(e) => setDest(e.target.value)} placeholder="www.example.com:443" />
+              </Field>
+              <Field id="sni" label="SNI (server names)" hint="по одному в строке; не повторяются среди входов ноды">
+                <Textarea id="sni" value={sni} onChange={(e) => setSni(e.target.value)} placeholder="www.example.com" rows={2} />
+              </Field>
+            </>
+          )}
           <div className="grid gap-4 sm:grid-cols-2">
             <Field id="sids" label="shortId" hint={inbound ? "hex, от 2 до 16 символов; если не заполнено, значение не изменится" : "hex, от 2 до 16 символов; если не заполнено, значение сгенерирует ядро"}>
               <Textarea id="sids" value={sids} onChange={(e) => setSids(e.target.value)} rows={2} className="font-mono" />

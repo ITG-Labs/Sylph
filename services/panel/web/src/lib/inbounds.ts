@@ -45,6 +45,10 @@ export function agentKnowsXHTTP(n: Pick<Node, "last_sync_at" | "agent_xhttp">): 
   return !n.last_sync_at || n.agent_xhttp
 }
 
+export function agentKnowsSelfsteal(n: Pick<Node, "last_sync_at" | "agent_selfsteal" | "agent_tcp_selfsteal">, transport: string): boolean {
+  return !n.last_sync_at || (n.agent_selfsteal && (transport !== "tcp" || n.agent_tcp_selfsteal))
+}
+
 export function olderThan(version: string | null | undefined, min: string): boolean {
   if (!version) return false
   const parts = (v: string) => v.split(/[^0-9]+/).filter(Boolean).map(Number)

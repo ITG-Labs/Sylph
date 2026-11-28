@@ -52,7 +52,7 @@ func TestConcurrentRegistrationsDoNotDeadlockOnNodeBumps(t *testing.T) {
 	for _, id := range nodes {
 		wg.Go(func() {
 			for range 50 {
-				if err := s.TouchNodeSync(ctx, id, true, true); err != nil {
+				if err := s.TouchNodeSync(ctx, id, AgentCaps{PerInbound: true, XHTTP: true}); err != nil {
 					report(err)
 				}
 			}

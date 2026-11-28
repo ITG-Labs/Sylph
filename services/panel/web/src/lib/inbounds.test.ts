@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { agentKnowsXHTTP, certLine, clientEndpoint, extraProblems, extraToForm, formToExtra, kindFrom, kindLabels, kindOf, olderThan, portProblem, securityFits } from "./inbounds"
+import { agentKnowsSelfsteal, agentKnowsXHTTP, certLine, clientEndpoint, extraProblems, extraToForm, formToExtra, kindFrom, kindLabels, kindOf, olderThan, portProblem, securityFits } from "./inbounds"
 import type { InboundTLS } from "./types"
 
 const ownerExtra = {
@@ -98,6 +98,14 @@ describe("node readiness", () => {
     expect(agentKnowsXHTTP({ last_sync_at: null, agent_xhttp: false })).toBe(true)
     expect(agentKnowsXHTTP({ last_sync_at: "2026-10-30T10:00:00Z", agent_xhttp: true })).toBe(true)
     expect(agentKnowsXHTTP({ last_sync_at: "2026-10-30T10:00:00Z", agent_xhttp: false })).toBe(false)
+  })
+  it("knows which agents serve a local site on each transport", () => {
+    const synced = "2026-10-30T10:00:00Z"
+    expect(agentKnowsSelfsteal({ last_sync_at: null, agent_selfsteal: false, agent_tcp_selfsteal: false }, "tcp")).toBe(true)
+    expect(agentKnowsSelfsteal({ last_sync_at: synced, agent_selfsteal: false, agent_tcp_selfsteal: false }, "xhttp")).toBe(false)
+    expect(agentKnowsSelfsteal({ last_sync_at: synced, agent_selfsteal: true, agent_tcp_selfsteal: false }, "xhttp")).toBe(true)
+    expect(agentKnowsSelfsteal({ last_sync_at: synced, agent_selfsteal: true, agent_tcp_selfsteal: false }, "tcp")).toBe(false)
+    expect(agentKnowsSelfsteal({ last_sync_at: synced, agent_selfsteal: true, agent_tcp_selfsteal: true }, "tcp")).toBe(true)
   })
   it("compares xray versions by numbers", () => {
     expect(olderThan("26.10.10", "26.10.21")).toBe(true)

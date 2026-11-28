@@ -198,6 +198,15 @@ func TestSyncHidesXHTTPFromAgentsThatDoNotKnowIt(t *testing.T) {
 	mustStatus(t, e.call(t, http.MethodPost, path, realityBody("tcp", "www.example.com")), http.StatusOK)
 	mustStatus(t, e.call(t, http.MethodPost, path, tlsBody("cdn", "static.example.ru", "/api")), http.StatusOK)
 	mustStatus(t, e.call(t, http.MethodPost, path, xhttpRealityBody("rx", "www.other.com")), http.StatusOK)
+	local := xhttpRealityBody("local", "local.example.net")
+	local["reality"].(map[string]any)["dest"] = "selfsteal"
+	mustStatus(t, e.call(t, http.MethodPost, path, local), http.StatusOK)
+	localTCP := realityBody("localtcp", "tcp.example.net")
+	localTCP["reality"].(map[string]any)["dest"] = "selfsteal"
+	mustStatus(t, e.call(t, http.MethodPost, path, localTCP), http.StatusOK)
+	external := realityBody("external", "external.example.net")
+	external["reality"].(map[string]any)["dest"] = "local.example.net:443"
+	mustField(t, e.call(t, http.MethodPost, path, external), http.StatusBadRequest, "bad_request", "reality.dest")
 	node := e.client(t, "node-1", mtls.RoleNode)
 	tags := func(body map[string]any) []string {
 		var resp struct {
@@ -224,6 +233,38 @@ func TestSyncHidesXHTTPFromAgentsThatDoNotKnowIt(t *testing.T) {
 	}
 	if got := tags(map[string]any{"known_version": -1, "per_inbound": true, "xhttp": true}); fmt.Sprint(got) != "[cdn rx tcp]" {
 		t.Fatalf("new agent got %v", got)
+	}
+	for _, tcp := range []bool{false, true} {
+		req, err := http.NewRequest(http.MethodPost, e.ts.URL+"/v1/sync/users", strings.NewReader(`{"known_version":-1,"per_inbound":true,"xhttp":true}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Sylph-Selfsteal", "1")
+		if tcp {
+			req.Header.Set("X-Sylph-TCP-Selfsteal", "1")
+		}
+		r, err := node.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sync struct {
+			Inbounds []struct {
+				Tag string `json:"tag"`
+			} `json:"inbounds"`
+		}
+		err = json.NewDecoder(r.Body).Decode(&sync)
+		r.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := map[string]bool{}
+		for _, in := range sync.Inbounds {
+			seen[in.Tag] = true
+		}
+		if !seen["local"] || seen["localtcp"] != tcp {
+			t.Fatalf("TCP selfsteal capability %v: got %v", tcp, seen)
+		}
 	}
 }
 
@@ -372,4 +413,105 @@ func TestRealityDestMustNotBeOneOfOurTLSDomains(t *testing.T) {
 	r.decode(t, &in)
 	mustField(t, e.call(t, http.MethodPatch, fmt.Sprintf("/v1/admin/inbounds/%d", in.ID), map[string]any{"reality": map[string]any{"dest": "static.example.ru:443"}}), http.StatusBadRequest, "bad_request", "reality.dest")
 	mustField(t, e.call(t, http.MethodPost, path1, tlsBody("cdn2", "www.example.com", "/api")), http.StatusBadRequest, "bad_request", "tls.domain")
+}
+
+func syncWithCaps(t *testing.T, c *http.Client, url string, headers ...string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url+"/v1/sync/users", strings.NewReader(`{"known_version":-1,"per_inbound":true,"xhttp":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for _, h := range headers {
+		req.Header.Set(h, "1")
+	}
+	r, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("sync status %d", r.StatusCode)
+	}
+}
+
+func TestAdminSelfstealNeedsAnAgentThatKnowsIt(t *testing.T) {
+	e := newAdminEnv(t)
+	selfsteal := func(body map[string]any) map[string]any {
+		body["reality"].(map[string]any)["dest"] = "selfsteal"
+		return body
+	}
+	fresh := e.createNode(t, "node-fresh", nil)
+	mustStatus(t, e.call(t, http.MethodPost, fmt.Sprintf("/v1/admin/nodes/%d/inbounds", fresh), selfsteal(realityBody("local", "fresh.example.net"))), http.StatusOK)
+
+	nodeID := e.createNode(t, "node-old", nil)
+	agent := e.client(t, "node-old", mtls.RoleNode)
+	path := fmt.Sprintf("/v1/admin/nodes/%d/inbounds", nodeID)
+	syncWithCaps(t, agent, e.ts.URL)
+	mustField(t, e.call(t, http.MethodPost, path, selfsteal(xhttpRealityBody("lx", "x.example.net"))), http.StatusConflict, "conflict", "reality.dest")
+	mustField(t, e.call(t, http.MethodPost, path, selfsteal(realityBody("lt", "t.example.net"))), http.StatusConflict, "conflict", "reality.dest")
+	r := e.call(t, http.MethodPost, path, realityBody("tcp", "www.example.com"))
+	mustStatus(t, r, http.StatusOK)
+	var tcp inboundView
+	r.decode(t, &tcp)
+	toLocal := map[string]any{"reality": map[string]any{"dest": "selfsteal", "server_names": []string{"t.example.net"}}}
+	mustField(t, e.call(t, http.MethodPatch, fmt.Sprintf("/v1/admin/inbounds/%d", tcp.ID), toLocal), http.StatusConflict, "conflict", "reality.dest")
+
+	syncWithCaps(t, agent, e.ts.URL, "X-Sylph-Selfsteal")
+	var n struct {
+		AgentSelfsteal    bool `json:"agent_selfsteal"`
+		AgentTCPSelfsteal bool `json:"agent_tcp_selfsteal"`
+	}
+	e.node(t, nodeID, &n)
+	if !n.AgentSelfsteal || n.AgentTCPSelfsteal {
+		t.Fatalf("capabilities not remembered: %+v", n)
+	}
+	mustStatus(t, e.call(t, http.MethodPost, path, selfsteal(xhttpRealityBody("lx", "x.example.net"))), http.StatusOK)
+	mustField(t, e.call(t, http.MethodPatch, fmt.Sprintf("/v1/admin/inbounds/%d", tcp.ID), toLocal), http.StatusConflict, "conflict", "reality.dest")
+
+	syncWithCaps(t, agent, e.ts.URL, "X-Sylph-Selfsteal", "X-Sylph-TCP-Selfsteal")
+	mustStatus(t, e.call(t, http.MethodPatch, fmt.Sprintf("/v1/admin/inbounds/%d", tcp.ID), toLocal), http.StatusOK)
+	mustStatus(t, e.call(t, http.MethodPatch, fmt.Sprintf("/v1/admin/inbounds/%d", tcp.ID), map[string]any{"label": "Local"}), http.StatusOK)
+}
+
+func TestUpgradedAgentGetsSelfstealWithoutAVersionBump(t *testing.T) {
+	e := newAdminEnv(t)
+	nodeID := e.createNode(t, "node-1", nil)
+	local := realityBody("local", "local.example.net")
+	local["reality"].(map[string]any)["dest"] = "selfsteal"
+	mustStatus(t, e.call(t, http.MethodPost, fmt.Sprintf("/v1/admin/nodes/%d/inbounds", nodeID), local), http.StatusOK)
+	agent := e.client(t, "node-1", mtls.RoleNode)
+	sync := func(known int64, headers ...string) (int64, int) {
+		req, err := http.NewRequest(http.MethodPost, e.ts.URL+"/v1/sync/users", strings.NewReader(fmt.Sprintf(`{"known_version":%d,"per_inbound":true,"xhttp":true}`, known)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		for _, h := range headers {
+			req.Header.Set(h, "1")
+		}
+		r, err := agent.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		var resp struct {
+			Version  int64             `json:"version"`
+			Inbounds []json.RawMessage `json:"inbounds"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp.Version, len(resp.Inbounds)
+	}
+	version, got := sync(-1)
+	if got != 0 {
+		t.Fatalf("old agent got %d inbounds", got)
+	}
+	if _, got := sync(version, "X-Sylph-Selfsteal", "X-Sylph-TCP-Selfsteal"); got != 1 {
+		t.Fatalf("upgraded agent at the same version got %d inbounds, want the selfsteal inbound", got)
+	}
+	if _, got := sync(version, "X-Sylph-Selfsteal", "X-Sylph-TCP-Selfsteal"); got != 0 {
+		t.Fatalf("same version and capabilities must stay short, got %d inbounds", got)
+	}
 }

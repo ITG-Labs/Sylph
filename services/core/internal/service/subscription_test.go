@@ -88,7 +88,7 @@ func (f *subFixture) node(t *testing.T, cn string, groupID *int64, enabled bool,
 			t.Fatal(err)
 		}
 	}
-	if err := f.svc.store.TouchNodeSync(ctx, n.ID, true, true); err != nil {
+	if err := f.svc.store.TouchNodeSync(ctx, n.ID, store.AgentCaps{PerInbound: true, XHTTP: true}); err != nil {
 		t.Fatal(err)
 	}
 	return n
@@ -129,7 +129,7 @@ func TestSubscriptionSkipsNodeThatNeverSynced(t *testing.T) {
 	if got := f.names(t); len(got) != 0 {
 		t.Fatalf("a node whose agent never synced is offered: %v", got)
 	}
-	if err := f.svc.store.TouchNodeSync(ctx, n.ID, true, true); err != nil {
+	if err := f.svc.store.TouchNodeSync(ctx, n.ID, store.AgentCaps{PerInbound: true, XHTTP: true}); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.names(t); !slices.Equal(got, []string{"fresh"}) {
@@ -452,7 +452,7 @@ func TestSubscriptionConnectionNamesAreUnique(t *testing.T) {
 		if _, err := f.svc.CreateInbound(ctx, n.ID, spec); err != nil {
 			t.Fatal(err)
 		}
-		if err := f.svc.store.TouchNodeSync(ctx, n.ID, true, true); err != nil {
+		if err := f.svc.store.TouchNodeSync(ctx, n.ID, store.AgentCaps{PerInbound: true, XHTTP: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
