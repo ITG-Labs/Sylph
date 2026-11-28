@@ -200,5 +200,8 @@ func newMigratorFrom(pool *pgxpool.Pool, fsys fs.FS, dir string) (*migrate.Migra
 		db.Close()
 		return nil, nil, fmt.Errorf("migrate init: %w", err)
 	}
-	return m, func() { db.Close() }, nil
+	return m, func() {
+		m.Close()
+		db.Close()
+	}, nil
 }

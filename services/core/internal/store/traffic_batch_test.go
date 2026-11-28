@@ -95,6 +95,7 @@ func TestDeltaBatchForManyUsersKeepsPerUserAccounting(t *testing.T) {
 }
 
 func TestPoolCountersScaleLinearly(t *testing.T) {
+	SerialTest(t)
 	s := setupStore(t)
 	ctx := context.Background()
 	plan := mkLimitedPlan(t, s, 30, 1<<40)

@@ -67,6 +67,7 @@ func timed(t *testing.T, name string, budget time.Duration, f func() error) {
 }
 
 func TestPoolQueriesStayFastOnABigBase(t *testing.T) {
+	SerialTest(t)
 	if os.Getenv("SYLPH_TEST_BIG") == "" {
 		t.Skip("SYLPH_TEST_BIG not set")
 	}

@@ -7,6 +7,7 @@ import (
 )
 
 func TestCleanupDeltasBudgetDoesNotStarveOtherSteps(t *testing.T) {
+	SerialTest(t)
 	s := setupStore(t)
 	ctx := context.Background()
 	deltaNode(t, s)
@@ -39,6 +40,7 @@ func TestCleanupDeltasBudgetDoesNotStarveOtherSteps(t *testing.T) {
 }
 
 func TestCleanupStepAlwaysDeletesAtLeastOneChunk(t *testing.T) {
+	SerialTest(t)
 	s := setupStore(t)
 	ctx := context.Background()
 	deltaNode(t, s)
@@ -57,6 +59,7 @@ func TestCleanupStepAlwaysDeletesAtLeastOneChunk(t *testing.T) {
 }
 
 func TestCleanupDailyAndIPsRunInBudgetedChunks(t *testing.T) {
+	SerialTest(t)
 	s := setupStore(t)
 	ctx := context.Background()
 	n := deltaNode(t, s)

@@ -655,6 +655,7 @@ func TestPollRotatesThroughPendingPaymentsBeyondTheLimit(t *testing.T) {
 }
 
 func TestPollOneHungRequestDoesNotEatTheWholeBudget(t *testing.T) {
+	store.SerialTest(t)
 	svc, fp, _ := paymentsService(t)
 	ctx := context.Background()
 	var ids []string

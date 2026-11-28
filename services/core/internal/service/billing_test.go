@@ -20,14 +20,7 @@ var testPools sync.Map
 
 func setupService(t *testing.T) *Service {
 	t.Helper()
-	pool := store.TestPoolWithSchema(t, "service_test")
-	ctx := context.Background()
-	if err := store.ApplyMigrations(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.ShareForTests(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := store.TestMigratedPool(t)
 	st := store.NewStore(pool)
 	svc := NewService(st, slog.New(slog.DiscardHandler))
 	testPools.Store(svc, pool)
