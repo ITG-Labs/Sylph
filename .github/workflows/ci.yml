@@ -31,7 +31,7 @@ jobs:
       SYLPH_TEST_XRAY: 127.0.0.1:55085
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.work
       - run: make test-xray-up
@@ -45,7 +45,7 @@ jobs:
         module: [".", "services/core", "services/agent", "services/cron", "services/subs", "services/bot", "services/panel", "services/monitor", "tools/sylph"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.work
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
@@ -72,7 +72,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.work
       - run: go vet ./... ./services/core/... ./services/agent/... ./services/cron/... ./services/subs/... ./services/bot/... ./services/panel/... ./services/monitor/... ./tools/sylph/...
@@ -121,10 +121,6 @@ jobs:
             file: deploy/caddy/Dockerfile
             context: deploy/caddy
             pin: CADDY_VERSION
-          - image: sylph-xray
-            file: deploy/xray/Dockerfile
-            context: deploy/xray
-            pin: XRAY_VERSION
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -159,7 +155,6 @@ jobs:
         run: |
           tag=$(sed -n "s/^$PIN=//p" deploy/prod/node/.env.example)
           test -n "$tag"
-          echo "version=$tag" >> "$GITHUB_OUTPUT"
           ref="ghcr.io/itg-labs/$IMAGE:$tag"
           if out=$(docker buildx imagetools inspect "$ref" 2>&1); then
             echo "$ref is already published: never re-push it, nodes would recreate Caddy and xray"
@@ -177,7 +172,6 @@ jobs:
           build-args: |
             SERVICE=${{ matrix.service }}
             VERSION=${{ steps.version.outputs.value }}
-            XRAY_VERSION=${{ matrix.pin == 'XRAY_VERSION' && steps.stable.outputs.version || '' }}
           push: true
           tags: |
             ${{ steps.meta.outputs.tags }}
@@ -198,7 +192,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.work
       - id: version
