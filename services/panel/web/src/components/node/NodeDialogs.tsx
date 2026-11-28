@@ -11,6 +11,7 @@ import { accessChanges, describeChanges, isHarsh, newOldAgentLines, plansOutside
 import { useWorld } from "@/lib/world"
 import type { Group, Inbound, Node } from "@/lib/types"
 import {
+  agentKnowsSelfsteal,
   agentKnowsXHTTP,
   extraProblems,
   extraToForm,
@@ -202,6 +203,8 @@ export function InboundFormDialog({
   const selfsteal = reality && localSite
   const tls = kind === "tls-xhttp"
   const agentBehind = xhttp && !!node && !agentKnowsXHTTP(node)
+  const keepsSelfsteal = !!inbound && inbound.reality?.dest === "selfsteal" && inbound.transport === (xhttp ? "xhttp" : "tcp")
+  const selfstealBehind = selfsteal && !!node && !keepsSelfsteal && !agentKnowsSelfsteal(node, xhttp ? "xhttp" : "tcp")
   const xrayBehind = xhttp && !!node && olderThan(node.xray_version, minXrayForXHTTP)
   const problems = [...(xhttp ? extraProblems(extra) : []), ...(tls && portProblem(port) ? ["Порт"] : [])]
   const ok =
@@ -210,7 +213,8 @@ export function InboundFormDialog({
     (!xhttp || path.trim().startsWith("/")) &&
     (!tls || domain.trim() !== "") &&
     problems.length === 0 &&
-    !(agentBehind && !inbound)
+    !(agentBehind && !inbound) &&
+    !selfstealBehind
 
   const consequences = (
     <>
@@ -221,6 +225,7 @@ export function InboundFormDialog({
             : "Агент этой ноды не поддерживает XHTTP. Обновите агента (sylph update на ноде)."}
         </p>
       )}
+      {selfstealBehind && <p className="font-medium">Агент этой ноды не поддерживает локальный сайт для этого транспорта. Обновите агента (sylph update на ноде).</p>}
       {xrayBehind && (
         <p>
           Версия xray на ноде ({node?.xray_version}) ниже {minXrayForXHTTP}: новые поля XHTTP могут быть проигнорированы, и клиенты не подключатся. Обновите XRAY_VERSION в файле .env ноды.
@@ -240,7 +245,7 @@ export function InboundFormDialog({
       {inbound && <p>Агент пересоберёт конфигурацию xray и перезапустит его, открытые соединения ноды прервутся. Пользователи получат новые параметры при следующем обновлении подписки.</p>}
     </>
   )
-  const hasConsequences = agentBehind || xrayBehind || (tls && !inbound) || !!inbound || unpooled.length > 0
+  const hasConsequences = agentBehind || selfstealBehind || xrayBehind || (tls && !inbound) || !!inbound || unpooled.length > 0
 
   return (
     <ActionDialog

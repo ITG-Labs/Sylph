@@ -84,14 +84,14 @@ func TestSubscriptionHidesXHTTPFromOldSubsAndOldAgents(t *testing.T) {
 	if got := f.viewXHTTP(t, false); len(got) != 1 {
 		t.Fatalf("old subs got %+v", got)
 	}
-	if err := f.svc.store.TouchNodeSync(context.Background(), nodeID, true, false); err != nil {
+	if err := f.svc.store.TouchNodeSync(context.Background(), nodeID, AgentCaps{PerInbound: true}); err != nil {
 		t.Fatal(err)
 	}
 	got := f.viewXHTTP(t, true)
 	if _, ok := got["nl"]; len(got) != 1 || !ok {
 		t.Fatalf("node with an old agent showed %+v", got)
 	}
-	if err := f.svc.store.TouchNodeSync(context.Background(), nodeID, true, true); err != nil {
+	if err := f.svc.store.TouchNodeSync(context.Background(), nodeID, AgentCaps{PerInbound: true, XHTTP: true}); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.viewXHTTP(t, true); len(got) != 3 {

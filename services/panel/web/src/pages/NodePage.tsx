@@ -18,7 +18,7 @@ import { Button } from "@/components/ui/button"
 import { core } from "@/lib/api"
 import { fmtDate, fmtDateTime, fmtRelative, fmtUptime } from "@/lib/format"
 import { useGroups, useInvalidate } from "@/lib/queries"
-import { agentKnowsXHTTP, certLine, clientEndpoint, kindLabels, kindOf } from "@/lib/inbounds"
+import { agentKnowsSelfsteal, agentKnowsXHTTP, certLine, clientEndpoint, kindLabels, kindOf } from "@/lib/inbounds"
 import type { Inbound, Node } from "@/lib/types"
 
 type Dialog = { kind: "edit" } | { kind: "toggle" } | { kind: "newInbound" } | { kind: "editInbound"; inbound: Inbound } | { kind: "rekey"; inbound: Inbound } | { kind: "delete"; inbound: Inbound }
@@ -280,6 +280,9 @@ function InboundDetails({ ib, node }: { ib: Inbound; node: Node }) {
     <>
       {ib.xhttp && !agentKnowsXHTTP(node) && (
         <p className="mb-2 text-xs text-warning">Агент ноды не поддерживает XHTTP: вход не применён и скрыт из подписок до обновления агента.</p>
+      )}
+      {ib.reality?.dest === "selfsteal" && !agentKnowsSelfsteal(node, ib.transport) && (
+        <p className="mb-2 text-xs text-warning">Агент ноды не поддерживает локальный сайт: вход не применён и скрыт из подписок до обновления агента.</p>
       )}
       {ib.tls && ep && cert && (
         <>

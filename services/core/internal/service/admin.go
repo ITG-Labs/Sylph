@@ -602,6 +602,9 @@ func (s *Service) CreateInbound(ctx context.Context, nodeID int64, spec inbound.
 	if spec.Transport != inbound.TransportTCP && node.LastSyncAt != nil && !node.AgentXHTTP {
 		return nil, &ConflictError{Field: "transport", Message: "the agent of this node does not know xhttp yet: update the agent first"}
 	}
+	if err := selfstealSupported(node, &spec); err != nil {
+		return nil, err
+	}
 	ours, err := s.ourHosts(ctx)
 	if err != nil {
 		return nil, err
@@ -690,6 +693,25 @@ func applyInboundPatch(spec *inbound.Spec, patch InboundPatch) error {
 	return nil
 }
 
+func selfsteal(spec *inbound.Spec) bool {
+	return spec.Reality != nil && spec.Reality.Dest == "selfsteal"
+}
+
+func keepsSelfsteal(current *model.NodeInbound, spec *inbound.Spec) bool {
+	prev, err := SpecOf(current)
+	return err == nil && selfsteal(&prev) && prev.Transport == spec.Transport
+}
+
+func selfstealSupported(node *model.Node, spec *inbound.Spec) error {
+	if !selfsteal(spec) || node.LastSyncAt == nil {
+		return nil
+	}
+	if !node.AgentSelfsteal || spec.Transport == inbound.TransportTCP && !node.AgentTCPSelfsteal {
+		return &ConflictError{Field: "reality.dest", Message: "the agent of this node does not support a local site for this transport yet: update the agent first"}
+	}
+	return nil
+}
+
 func (s *Service) UpdateInbound(ctx context.Context, id int64, patch InboundPatch) (*InboundView, error) {
 	ours, err := s.ourHosts(ctx)
 	if err != nil {
@@ -709,6 +731,15 @@ func (s *Service) UpdateInbound(ctx context.Context, id int64, patch InboundPatc
 		}
 		if err := inbound.Normalize(&spec); err != nil {
 			return nil, err
+		}
+		if selfsteal(&spec) && !keepsSelfsteal(current, &spec) {
+			node, err := s.store.GetNode(ctx, current.NodeID)
+			if err != nil {
+				return nil, err
+			}
+			if err := selfstealSupported(node, &spec); err != nil {
+				return nil, err
+			}
 		}
 		if err := errors.Join(destNotOurs(&spec, ours), domainNotADest(&spec, dests), decoyNotOurs(&spec, ours)); err != nil {
 			return nil, err

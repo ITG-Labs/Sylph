@@ -118,7 +118,7 @@ func TestTouchNodeSyncKeepsVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.TouchNodeSync(ctx, n.ID, true, false); err != nil {
+	if err := s.TouchNodeSync(ctx, n.ID, AgentCaps{PerInbound: true}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.GetNodeByCN(ctx, "node-1")
