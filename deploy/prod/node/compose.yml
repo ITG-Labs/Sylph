@@ -15,7 +15,7 @@ x-locked: &locked
 services:
   perms:
     <<: *locked
-    image: alpine:3.24.4
+    image: alpine:3.25.0
     user: "0:0"
     cap_add: [CHOWN, FOWNER, DAC_OVERRIDE]
     network_mode: none
