@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -38,11 +39,12 @@ func TestBrowserGetsAPage(t *testing.T) {
 	body := rec.Body.String()
 	link := "https://sub.example.com/" + testToken
 	for _, want := range []string{
-		"Sylph VPN", "Подписка активна", "5 ГБ", "100 ГБ", "Оплачено до", "11 ноября 2026, 09:21 MSK",
+		"Sylph VPN", "Активна", ">95<", "Использовано 5 ГБ", "из 100 ГБ", "Оплачено до", "11 ноября 2026", "09:21 MSK",
 		`href="happ://add/` + link + `"`, `href="v2raytun://import/` + link + `"`,
 		"https://apps.apple.com/ru/app/happ-proxy-utility-plus/id6746188973", "https://play.google.com/store/apps/details?id=com.happproxy",
 		"https://apps.apple.com/app/id6476628951", "https://play.google.com/store/apps/details?id=com.v2raytun.android",
-		`value="` + link + `"`, "Скопировать ссылку", "https://t.me/sylph_support",
+		`value="` + link + `"`, `data-link="` + link + `"`, "Скопировать ссылку", "https://t.me/sylph_support",
+		"Трафик по дням", `data-label="11 ноя."`, "512 МБ за день", "data:image/png;base64,",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("page lacks %q:\n%s", want, body)
@@ -56,7 +58,8 @@ func TestBrowserGetsAPage(t *testing.T) {
 		t.Fatalf("headers = %v", h)
 	}
 	csp := h.Get("Content-Security-Policy")
-	if !strings.Contains(csp, "default-src 'none'") || strings.Contains(csp, "unsafe-inline") {
+	if !strings.Contains(csp, "default-src 'none'") || strings.Contains(csp, "unsafe-inline") ||
+		!strings.Contains(csp, "img-src data:") || !strings.Contains(csp, "font-src 'self'") {
 		t.Fatalf("csp = %q", csp)
 	}
 	for _, tag := range []string{"script", "style"} {
@@ -66,8 +69,8 @@ func TestBrowserGetsAPage(t *testing.T) {
 			t.Fatalf("csp %q does not allow the inline %s", csp, tag)
 		}
 	}
-	if len(core.calls) != 1 || core.calls[0].HWID != "" {
-		t.Fatalf("browser must not take a device slot: %+v", core.calls)
+	if len(core.calls) != 1 || core.calls[0].HWID != "" || !core.calls[0].Daily {
+		t.Fatalf("browser must ask for daily traffic without taking a device slot: %+v", core.calls)
 	}
 }
 
@@ -103,9 +106,11 @@ func TestClientsStillGetProfiles(t *testing.T) {
 
 func TestPageExplainsTheStatus(t *testing.T) {
 	for status, want := range map[string][]string{
-		StatusExpired:         {"Подписка истекла"},
-		StatusTrafficExceeded: {"Закончился трафик"},
-		StatusHWIDRequired:    {"Подписка активна", "Happ или v2RayTun"},
+		StatusExpired:         {"Подписка истекла", "Продли подписку"},
+		StatusTrafficExceeded: {"Трафик исчерпан"},
+		StatusHWIDRequired:    {"Активна", "Happ или v2RayTun"},
+		StatusDeviceLimit:     {"Лимит устройств"},
+		StatusTrialUsed:       {"Пробный период использован"},
 		"weird":               {"Доступ закрыт"},
 	} {
 		v := okView()
@@ -120,20 +125,64 @@ func TestPageExplainsTheStatus(t *testing.T) {
 	v := okView()
 	v.TrafficLimitBytes, v.ExpiresAt = nil, nil
 	body := browserGet(newTestServer(&fakeCore{view: v}, nil), "sub.example.com", nil).Body.String()
-	if !strings.Contains(body, "без лимита") || strings.Contains(body, "Оплачено до") {
+	if !strings.Contains(body, "без лимита") || !strings.Contains(body, "Использовано 5 ГБ") || strings.Contains(body, "Оплачено до") {
 		t.Fatalf("unlimited page:\n%s", body)
+	}
+	empty := okView()
+	empty.Daily = nil
+	if body := browserGet(newTestServer(&fakeCore{view: empty}, nil), "sub.example.com", nil).Body.String(); strings.Contains(body, "Трафик по дням") {
+		t.Fatalf("history without daily data:\n%s", body)
 	}
 }
 
 func TestPageWithAForgedHostHasNoClientButtons(t *testing.T) {
 	rec := browserGet(newTestServer(&fakeCore{view: okView()}, nil), `evil.com"><script>alert(1)</script>`, nil)
 	body := rec.Body.String()
-	if rec.Code != http.StatusOK || strings.Contains(body, "happ://") || strings.Contains(body, "alert(1)") {
+	if rec.Code != http.StatusOK || strings.Contains(body, "happ://") || strings.Contains(body, "alert(1)") || strings.Contains(body, "data:image/png;base64,") {
 		t.Fatalf("forged host page:\n%s", body)
 	}
 	plain := browserGet(newTestServer(&fakeCore{view: okView()}, nil), "localhost:8080", nil).Body.String()
 	if !strings.Contains(plain, `href="happ://add/http://localhost:8080/`+testToken+`"`) {
 		t.Fatalf("plain http host:\n%s", plain)
+	}
+}
+
+func TestQRCodeIsAPNG(t *testing.T) {
+	raw := string(qrDataURL("https://sub.example.com/" + testToken))
+	const prefix = "data:image/png;base64,"
+	if !strings.HasPrefix(raw, prefix) {
+		t.Fatalf("qr = %.40q", raw)
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(raw, prefix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := img.Bounds()
+	if b.Dx() != b.Dy() || b.Dx() < 200 {
+		t.Fatalf("qr size = %v", b)
+	}
+	if qrDataURL("") != "" {
+		t.Fatal("empty link must not produce a QR code")
+	}
+}
+
+func TestFontAssetsAreServed(t *testing.T) {
+	h := newTestServer(&fakeCore{}, nil)
+	rec := get(h, "/assets/inter-latin.woff2", nil)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "font/woff2" || rec.Body.Len() < 1000 {
+		t.Fatalf("font = %d %s %d", rec.Code, rec.Header().Get("Content-Type"), rec.Body.Len())
+	}
+	if !strings.Contains(rec.Header().Get("Cache-Control"), "immutable") || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("headers = %v", rec.Header())
+	}
+	for _, bad := range []string{"/assets/nope.woff2", "/assets/Inter-LICENSE"} {
+		if rec := get(h, bad, nil); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s = %d, want 404", bad, rec.Code)
+		}
 	}
 }
 

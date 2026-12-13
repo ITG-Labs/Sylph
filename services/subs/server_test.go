@@ -43,6 +43,11 @@ func okView() *View {
 	limit := int64(107374182400)
 	expires := time.Date(2026, 11, 11, 6, 21, 27, 0, time.UTC)
 	return &View{Status: StatusOK, TrafficUsedBytes: 5368709120, TrafficLimitBytes: &limit, ExpiresAt: &expires, Connections: goldenConnections(),
+		Daily: []DayTraffic{
+			{Day: "2026-11-09", Up: 1 << 30},
+			{Day: "2026-11-10", Up: 1610612736},
+			{Day: "2026-11-11", Up: 536870912},
+		},
 		Title: "Sylph VPN", SupportURL: "https://t.me/sylph_support"}
 }
 

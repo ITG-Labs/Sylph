@@ -40,12 +40,19 @@ type Connection struct {
 	ALPN        []string        `json:"alpn,omitempty"`
 }
 
+type DayTraffic struct {
+	Day  string `json:"day"`
+	Up   int64  `json:"up"`
+	Down int64  `json:"down"`
+}
+
 type View struct {
 	Status            string             `json:"status"`
 	TrafficUsedBytes  int64              `json:"traffic_used_bytes"`
 	TrafficLimitBytes *int64             `json:"traffic_limit_bytes"`
 	ExpiresAt         *time.Time         `json:"expires_at"`
 	Connections       []Connection       `json:"connections"`
+	Daily             []DayTraffic       `json:"daily,omitempty"`
 	Title             string             `json:"title"`
 	SupportURL        string             `json:"support_url"`
 	ClientRouting     *ClientRoutingFeed `json:"client_routing"`
@@ -64,6 +71,7 @@ type Request struct {
 	UserAgent   string `json:"user_agent"`
 	DeviceOS    string `json:"device_os"`
 	DeviceModel string `json:"device_model"`
+	Daily       bool   `json:"daily"`
 }
 
 type Core interface {

@@ -82,6 +82,7 @@ func (s *Server) Handler() http.Handler {
 			s.log.Warn("health_write_failed", "error", err.Error())
 		}
 	})
+	mux.HandleFunc("GET /assets/{name}", s.handleAsset)
 	mux.HandleFunc("GET /{token}", s.handleSubscription)
 	mux.HandleFunc("GET /{token}/{$}", s.handleSubscription)
 	return mux
