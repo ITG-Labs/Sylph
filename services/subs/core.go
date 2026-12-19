@@ -71,7 +71,7 @@ type Request struct {
 	UserAgent   string `json:"user_agent"`
 	DeviceOS    string `json:"device_os"`
 	DeviceModel string `json:"device_model"`
-	Daily       bool   `json:"daily"`
+	Daily       bool   `json:"-"`
 }
 
 type Core interface {
@@ -88,7 +88,11 @@ func NewCoreClient(api *apiclient.Client) *CoreClient {
 
 func (c *CoreClient) Subscription(ctx context.Context, req Request) (*View, error) {
 	var view View
-	err := c.api.DoWith(ctx, http.MethodPost, "/v1/subscription", http.Header{"X-Sylph-Caps": {"xhttp"}}, req, &view)
+	caps := "xhttp"
+	if req.Daily {
+		caps += ", daily"
+	}
+	err := c.api.DoWith(ctx, http.MethodPost, "/v1/subscription", http.Header{"X-Sylph-Caps": {caps}}, req, &view)
 	var apiErr *apiclient.APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
 		return nil, ErrNotFound

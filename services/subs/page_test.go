@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"image/png"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -101,6 +102,49 @@ func TestClientsStillGetProfiles(t *testing.T) {
 				t.Fatalf("got %d %s", rec.Code, rec.Header().Get("Content-Type"))
 			}
 		})
+	}
+}
+
+func TestTrafficGraphicsRespectCSP(t *testing.T) {
+	v := okView()
+	for _, tc := range []struct {
+		used, limit int64
+		want        string
+	}{
+		{0, 100 << 30, "0%"},
+		{5 << 30, 100 << 30, "5%"},
+		{125 << 30, 100 << 30, "100%"},
+		{math.MaxInt64, math.MaxInt64, "100%"},
+	} {
+		v.TrafficUsedBytes = tc.used
+		v.TrafficLimitBytes = &tc.limit
+		body := browserGet(newTestServer(&fakeCore{view: v}, nil), "sub.example.com", nil).Body.String()
+		if strings.Contains(body, ` style=`) {
+			t.Error("page contains style attributes blocked by CSP")
+		}
+		meter := between(t, body, `class="meter"`, `<div class="labels`)
+		if !strings.Contains(meter, `width="`+tc.want+`"`) {
+			t.Errorf("used %d: missing %s in %s", tc.used, tc.want, meter)
+		}
+	}
+}
+
+func TestQRPreviewScalesWithItsContainer(t *testing.T) {
+	body := browserGet(newTestServer(&fakeCore{view: okView()}, nil), "sub.example.com", nil).Body.String()
+	preview := between(t, body, `class="qrbox"`, `</button>`)
+	if !strings.Contains(preview, `<img `) || strings.Contains(preview, ` height="`) {
+		t.Fatal("QR preview must use the square PNG's intrinsic aspect ratio at every width")
+	}
+}
+
+func TestExpiredPageDoesNotAdvertiseUnlimitedTraffic(t *testing.T) {
+	v := &View{Status: StatusExpired}
+	body := browserGet(newTestServer(&fakeCore{view: v}, nil), "sub.example.com", nil).Body.String()
+	if strings.Contains(body, "без лимита") || strings.Contains(body, "Использовано") || strings.Contains(body, "Оплачено до") {
+		t.Error("expired subscription shows a current allowance")
+	}
+	if !strings.Contains(body, "Продли подписку") || !strings.Contains(body, "Скопировать ссылку") {
+		t.Error("missing renewal guidance or subscription link")
 	}
 }
 

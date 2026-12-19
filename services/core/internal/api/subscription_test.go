@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -97,9 +98,20 @@ func TestSubscriptionDailyTraffic(t *testing.T) {
 			Down int64  `json:"down"`
 		} `json:"daily"`
 	}
-	r := adminCall(t, subs, http.MethodPost, e.ts.URL+"/v1/subscription", map[string]any{"sub_token": u.SubToken, "daily": true})
-	mustStatus(t, r, http.StatusOK)
-	r.decode(t, &v)
+	req, err := http.NewRequest(http.MethodPost, e.ts.URL+"/v1/subscription", strings.NewReader(`{"sub_token":"`+u.SubToken+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Sylph-Caps", "xhttp, daily")
+	resp, err := subs.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("daily: status %d, err %v", resp.StatusCode, err)
+	}
 	if len(v.Daily) != 30 {
 		t.Fatalf("daily = %d", len(v.Daily))
 	}

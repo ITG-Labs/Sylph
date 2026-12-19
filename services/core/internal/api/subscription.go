@@ -24,7 +24,6 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		UserAgent   string `json:"user_agent"`
 		DeviceOS    string `json:"device_os"`
 		DeviceModel string `json:"device_model"`
-		Daily       bool   `json:"daily"`
 	}
 	if !decodeBody(w, r, &body) {
 		return
@@ -44,7 +43,7 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		DeviceOS:    clip(body.DeviceOS, 64),
 		DeviceModel: clip(body.DeviceModel, 64),
 		XHTTP:       hasCap(r, "xhttp"),
-		Daily:       body.Daily,
+		Daily:       hasCap(r, "daily"),
 	})
 	if err != nil {
 		s.writeServiceErrorAs(w, err, "subscription", "subscription_failed")

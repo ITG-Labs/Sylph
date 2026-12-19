@@ -49,19 +49,19 @@ h2{font-size:21px;font-weight:585;letter-spacing:-.045em}
 .card{background:var(--glass);background-image:linear-gradient(180deg,rgba(255,255,255,.08),transparent 46%);-webkit-backdrop-filter:blur(22px) saturate(185%);backdrop-filter:blur(22px) saturate(185%);border-radius:25px;padding:27px;min-width:0;box-shadow:inset 0 1px 0 0 var(--rim),inset 0 0 0 1px var(--edge),0 14px 44px -16px rgba(6,8,20,.55),0 2px 8px -3px rgba(0,0,0,.3)}
 .traffic{grid-column:1}
 .connect{grid-column:2;grid-row:1/3;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:0}
+.connect:only-child{grid-column:1/-1}
 .history{grid-column:1}
 .amount{display:flex;align-items:baseline;gap:8px;margin:11px 0 16px}
 .amount b{font-size:clamp(49px,7vw,69px);line-height:1.04;letter-spacing:-.07em;font-weight:565}
 .amount span{font-size:23px;color:#d4cde4}
-.meter{height:7px;border-radius:9px;background:rgba(255,255,255,.09);overflow:hidden}
-.meter i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#9271ec,#ccacff)}
+.meter{display:block;width:100%;height:7px;border-radius:9px;background:rgba(255,255,255,.09);overflow:hidden}
 .labels{display:flex;justify-content:space-between;gap:10px;font-size:13px;margin:8px 0 19px}
 .expiry{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;padding-top:14px;border-top:1px solid var(--border)}
 .expiry .right{display:flex;flex-direction:column;align-items:flex-end;text-align:right}
 .expiry strong{font-weight:600}
 .expiry time{font-size:13px}
 .qrbox{display:grid;place-items:center;width:min(100%,214px);margin:18px 0;padding:8px;border:0;border-radius:18px;background:#fff;overflow:hidden;cursor:zoom-in}
-.qrbox img{width:100%;display:block;border-radius:10px;image-rendering:pixelated}
+.qrbox img{width:100%;height:auto;aspect-ratio:1;display:block;border-radius:10px;image-rendering:pixelated}
 .connect p{max-width:30ch;margin-top:5px;font-size:14px}
 .soft,.primary{padding:10px 12px;border:1px solid rgba(255,255,255,.15);border-radius:12px;text-align:center;font:inherit}
 .soft{background:var(--soft);color:var(--soft-fg);cursor:pointer}
@@ -82,8 +82,8 @@ h2{font-size:21px;font-weight:585;letter-spacing:-.045em}
 .seg button[aria-pressed=true]{background:rgba(255,255,255,.16);color:#fff}
 .plot{display:flex;align-items:stretch;gap:3px;height:90px;margin-top:18px;border-bottom:1px solid var(--border);background:repeating-linear-gradient(to top,transparent 0 29px,rgba(255,255,255,.05) 29px 30px)}
 .bar{flex:1;min-width:0;display:flex;align-items:flex-end;justify-content:center;padding:0 1px;border:0;background:none;cursor:pointer}
-.bar i{display:block;width:100%;max-width:32px;border-radius:4px 4px 0 0;background:linear-gradient(#b6a1ff,#7664cc);opacity:.69}
-.bar[aria-pressed=true] i,.bar:hover i{background:linear-gradient(#c7f6ff,#7cb7de);opacity:1}
+.bar svg{display:block;width:100%;max-width:32px;border-radius:4px 4px 0 0;background:linear-gradient(#b6a1ff,#7664cc);opacity:.69}
+.bar[aria-pressed=true] svg,.bar:hover svg{background:linear-gradient(#c7f6ff,#7cb7de);opacity:1}
 .bar.old{display:none}
 .ends{display:flex;justify-content:space-between;gap:10px;margin:5px 0 10px;font-size:12px;color:var(--muted)}
 .detail{display:flex;justify-content:space-between;gap:10px;font-size:14px;color:#ece8ff}
@@ -154,7 +154,7 @@ function visible(){return bars.slice(Math.max(0,bars.length-range))}
 function scale(){
 var vis=visible(),max=0;
 vis.forEach(function(b){max=Math.max(max,+b.dataset.bytes||0)});
-bars.forEach(function(b){var v=+b.dataset.bytes||0;b.firstChild.style.height=(max>0?Math.max(v/max*100,v>0?2:0):0)+"%"});
+bars.forEach(function(b){var v=+b.dataset.bytes||0;b.firstElementChild.setAttribute("height",(max>0?Math.max(v/max*100,v>0?2:0):0)+"%")});
 }
 function select(bar){
 bars.forEach(function(b){b.setAttribute("aria-pressed",String(b===bar))});
@@ -200,23 +200,25 @@ const pageHTML = `<!doctype html>
 <p class="hint">{{.Hint}}</p>
 {{- end}}
 <div class="grid">
+{{- if .TrafficTitle}}
 <section class="card traffic">
 <h2>{{.TrafficTitle}}</h2>
 <div class="amount"><b>{{.TrafficValue}}</b><span>{{.TrafficUnit}}</span></div>
 {{- if .Limited}}
-<div class="meter" aria-hidden="true"><i style="width:{{.Percent}}%"></i></div>
+<svg class="meter" aria-hidden="true"><rect width="{{.Percent}}%" height="100%" rx="3.5" fill="url(#usage)"/><defs><linearGradient id="usage"><stop stop-color="#9271ec"/><stop offset="1" stop-color="#ccacff"/></linearGradient></defs></svg>
 {{- end}}
 <div class="labels muted"><span>Использовано {{.UsedText}}</span><span>{{.LimitText}}</span></div>
 {{- if .PaidDate}}
 <div class="expiry"><span class="muted">Оплачено до</span><span class="right"><strong>{{.PaidDate}}</strong><time class="muted" datetime="{{.PaidStamp}}">{{.PaidTime}}</time></span></div>
 {{- end}}
 </section>
+{{- end}}
 {{- if .Link}}
 <section class="card connect">
 <h2>Подключить устройство</h2>
 <p class="muted">Отсканируй QR-код или скопируй ссылку для ручного импорта.</p>
 {{- if .QR}}
-<button class="qrbox" type="button" aria-label="Увеличить QR-код"><img src="{{.QR}}" alt="QR-код подписки" width="214" height="214"></button>
+<button class="qrbox" type="button" aria-label="Увеличить QR-код"><img src="{{.QR}}" alt="QR-код подписки"></button>
 {{- end}}
 <button class="soft copy" type="button">Скопировать ссылку</button>
 <small id="feedback" role="status"></small>
@@ -232,7 +234,7 @@ const pageHTML = `<!doctype html>
 <div class="line"><h2>Трафик по дням</h2><div class="seg" aria-label="Период"><button type="button" data-days="7" aria-pressed="true">7 дн.</button><button type="button" data-days="30" aria-pressed="false">30 дн.</button></div></div>
 <div class="plot" role="group" aria-label="Выбрать день">
 {{- range .Bars}}
-<button class="bar{{if .Old}} old{{end}}" type="button" data-label="{{.Label}}" data-bytes="{{.Bytes}}" aria-label="{{.Label}}" aria-pressed="{{if .Selected}}true{{else}}false{{end}}"{{if .Old}} tabindex="-1"{{end}}><i style="height:{{.Percent}}%"></i></button>
+<button class="bar{{if .Old}} old{{end}}" type="button" data-label="{{.Label}}" data-bytes="{{.Bytes}}" aria-label="{{.Label}}" aria-pressed="{{if .Selected}}true{{else}}false{{end}}"{{if .Old}} tabindex="-1"{{end}}><svg height="{{.Percent}}%" aria-hidden="true"></svg></button>
 {{- end}}
 </div>
 <div class="ends"><span>{{.FirstDay}}</span><span>{{.LastDay}}</span></div>
@@ -425,6 +427,15 @@ func (s *Server) pageData(view *View, link string) pageData {
 		d.StatusKind, d.Status = "bad", "Доступ закрыт"
 		d.Hint = "Напиши в поддержку, если это ошибка."
 	}
+	if link != "" {
+		d.QR = qrDataURL(link)
+		for _, a := range pageApps {
+			d.Apps = append(d.Apps, pageApp{Name: a.Name, Deep: template.URL(a.Scheme + link), Stores: a.Stores})
+		}
+	}
+	if view.Status == StatusExpired {
+		return d
+	}
 	if view.TrafficLimitBytes != nil {
 		limit := *view.TrafficLimitBytes
 		d.Limited = true
@@ -433,7 +444,7 @@ func (s *Server) pageData(view *View, link string) pageData {
 		d.UsedText = formatBytes(view.TrafficUsedBytes)
 		d.LimitText = "из " + formatBytes(limit)
 		if limit > 0 {
-			d.Percent = min(view.TrafficUsedBytes, limit) * 100 / limit
+			d.Percent = int64(float64(min(view.TrafficUsedBytes, limit)) * 100 / float64(limit))
 		}
 	} else {
 		d.TrafficTitle = "Трафик"
@@ -447,12 +458,6 @@ func (s *Server) pageData(view *View, link string) pageData {
 		d.PaidDate = fmt.Sprintf("%d %s %d", expires.Day(), ruMonths[expires.Month()-1], expires.Year())
 		d.PaidTime = expires.Format("15:04") + " " + zone
 		d.PaidStamp = expires.Format(time.RFC3339)
-	}
-	if link != "" {
-		d.QR = qrDataURL(link)
-		for _, a := range pageApps {
-			d.Apps = append(d.Apps, pageApp{Name: a.Name, Deep: template.URL(a.Scheme + link), Stores: a.Stores})
-		}
 	}
 	d.Bars, d.FirstDay, d.LastDay, d.LastText = pageBars(view.Daily)
 	return d
