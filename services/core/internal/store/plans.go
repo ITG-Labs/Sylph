@@ -17,7 +17,7 @@ func poolsOf(plan string) string {
 }
 
 func freeInbounds(plan string) string {
-	return `(SELECT count(*) FROM plan_inbounds pi WHERE pi.plan_id = ` + plan + `.id AND pi.pool_id IS NULL)`
+	return `(SELECT count(*) FROM active_plan_inbounds pi WHERE pi.plan_id = ` + plan + `.id AND pi.pool_id IS NULL)`
 }
 
 var planColumns = `id, name, price_rub, period_days, location_group_id, device_limit, on_sale, hwid_required, trial, visibility, dedicated_ip, created_at, ` + poolsOf("plans") + `, ` + freeInbounds("plans")

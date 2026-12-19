@@ -387,6 +387,34 @@ func TestPeriodExhaustedOnlyWhenEveryVisibleInboundIsSpent(t *testing.T) {
 	}
 }
 
+func TestRetiredInboundDoesNotKeepSpentPlanOpen(t *testing.T) {
+	s := setupStore(t)
+	ctx := context.Background()
+	g := mkGroup(t, s, "g")
+	n := mkBareNode(t, s, "node")
+	active := mkInbound(t, s, n.ID, "active")
+	old := mkInbound(t, s, n.ID, "old")
+	setMembers(t, s, g.ID, []int64{n.ID}, nil)
+	p := mkGroupPlan(t, s, "plan", g.ID, model.PlanPool{Name: "limited", InboundIDs: []int64{active.ID}, TrafficLimitBytes: lim(100)})
+	u := tgUser(t, s, 9210)
+	now := time.Now().UTC()
+	period := pay(t, s, u.ID, p.ID, now.Add(-day)).PeriodID
+	setPoolUsed(t, s, period, p.Pools[0].ID, 100)
+	if _, err := s.pool.Exec(ctx, `UPDATE node_inbounds SET settings='{"dest":"selfsteal"}' WHERE id=$1`, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	sub, err := s.GetActiveSubscription(ctx, u.ID)
+	if err != nil || !sub.TrafficExhausted || !sub.MainIdle {
+		t.Errorf("spent plan with disabled unpooled inbound: %+v, %v", sub, err)
+	}
+	if c := candidatesByUser(t, s, now)[u.ID]; !c.Exhausted || !c.MainIdle {
+		t.Errorf("notification ignores exhausted pool: %+v", c)
+	}
+	if res := pay(t, s, u.ID, p.ID, now); !res.StartsNow {
+		t.Fatal("renewing a spent plan must immediately restore access")
+	}
+}
+
 func TestNotifyCandidatesCarryUsedPools(t *testing.T) {
 	s := setupStore(t)
 	now := time.Now()

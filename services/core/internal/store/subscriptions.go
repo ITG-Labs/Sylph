@@ -18,7 +18,7 @@ func (s *Store) CreateSubscription(ctx context.Context, sub *model.Subscription)
 	).Scan(&sub.ID, &sub.CreatedAt)
 }
 
-const poolRelevance = `rel AS MATERIALIZED (SELECT DISTINCT plan_id, pool FROM plan_inbounds)`
+const poolRelevance = `rel AS MATERIALIZED (SELECT DISTINCT plan_id, pool FROM active_plan_inbounds)`
 
 func poolCounts(plan, pool string) string {
 	return `(EXISTS (SELECT 1 FROM rel WHERE rel.plan_id = ` + plan + ` AND rel.pool = COALESCE(` + pool + `, 0))

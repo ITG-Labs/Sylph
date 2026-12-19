@@ -40,7 +40,7 @@ type NotifyMark struct {
 
 func (s *Store) NotifyCandidates(ctx context.Context, now time.Time) ([]NotifyCandidate, error) {
 	rows, err := s.pool.Query(ctx,
-		`WITH rel AS MATERIALIZED (SELECT DISTINCT plan_id, pool FROM plan_inbounds),
+		`WITH `+poolRelevance+`,
 		 cur AS (
 		     SELECT DISTINCT ON (s.user_id) s.user_id, s.id, s.plan_id, s.starts_at, s.expires_at
 		     FROM subscriptions s
