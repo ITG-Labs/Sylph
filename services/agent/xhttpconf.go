@@ -117,7 +117,6 @@ func decoyDial(u *url.URL) string {
 }
 
 type tlsSite struct {
-	local  bool
 	domain string
 	decoy  string
 	paths  []sitePathRoute
@@ -147,18 +146,14 @@ func tlsSites(sorted []Inbound) []tlsSite {
 	var sites []tlsSite
 	for i, in := range sorted {
 		if in.TLS == nil {
-			if in.Reality != nil && in.Reality.Dest == "selfsteal" {
-				sites = append(sites, tlsSite{domain: in.Reality.ServerNames[0], local: true})
-			}
 			continue
 		}
-		route := sitePathRoute{match: xrayPathMatch(in.XHTTP), port: firstInternalPort + i}
 		j := slices.IndexFunc(sites, func(s tlsSite) bool { return s.domain == in.TLS.Domain })
 		if j < 0 {
 			sites = append(sites, tlsSite{domain: in.TLS.Domain, decoy: in.TLS.Decoy})
 			j = len(sites) - 1
 		}
-		sites[j].paths = append(sites[j].paths, route)
+		sites[j].paths = append(sites[j].paths, sitePathRoute{match: xrayPathMatch(in.XHTTP), port: firstInternalPort + i})
 	}
 	return sites
 }
@@ -195,9 +190,6 @@ func buildTLSFront(sites []tlsSite, in CaddyInput) (*caddyHTTPApp, *caddyTLSApp)
 			})
 		}
 		siteHandler := decoyHandler(s.decoy, false)
-		if s.local {
-			siteHandler = map[string]any{"handler": "file_server", "root": "/srv/site"}
-		}
 		inner = append(inner, map[string]any{"handle": []map[string]any{siteHandler}})
 		routes = append(routes, map[string]any{
 			"match":    []map[string]any{{"vars": map[string][]string{"{http.request.tls.server_name}": {s.domain}}}},

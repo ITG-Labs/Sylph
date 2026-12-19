@@ -353,17 +353,12 @@ func destNotOurs(spec *inbound.Spec, ours []string) error {
 }
 
 func domainNotADest(spec *inbound.Spec, dests []string) error {
-	var domain, field string
-	if spec.TLS != nil {
-		domain, field = spec.TLS.Domain, "tls.domain"
-	} else if spec.Reality != nil && spec.Reality.Dest == "selfsteal" {
-		domain, field = spec.Reality.ServerNames[0], "reality.server_names"
-	} else {
+	if spec.TLS == nil {
 		return nil
 	}
 	for _, d := range dests {
-		if inbound.DestHost(d) == domain {
-			return fieldErr(field, "is used as reality.dest of an inbound: REALITY would loop into the node")
+		if inbound.DestHost(d) == spec.TLS.Domain {
+			return fieldErr("tls.domain", "is used as reality.dest of an inbound: REALITY would loop into the node")
 		}
 	}
 	return nil
@@ -602,9 +597,6 @@ func (s *Service) CreateInbound(ctx context.Context, nodeID int64, spec inbound.
 	if spec.Transport != inbound.TransportTCP && node.LastSyncAt != nil && !node.AgentXHTTP {
 		return nil, &ConflictError{Field: "transport", Message: "the agent of this node does not know xhttp yet: update the agent first"}
 	}
-	if err := selfstealSupported(node, &spec); err != nil {
-		return nil, err
-	}
 	ours, err := s.ourHosts(ctx)
 	if err != nil {
 		return nil, err
@@ -693,25 +685,6 @@ func applyInboundPatch(spec *inbound.Spec, patch InboundPatch) error {
 	return nil
 }
 
-func selfsteal(spec *inbound.Spec) bool {
-	return spec.Reality != nil && spec.Reality.Dest == "selfsteal"
-}
-
-func keepsSelfsteal(current *model.NodeInbound, spec *inbound.Spec) bool {
-	prev, err := SpecOf(current)
-	return err == nil && selfsteal(&prev) && prev.Transport == spec.Transport
-}
-
-func selfstealSupported(node *model.Node, spec *inbound.Spec) error {
-	if !selfsteal(spec) || node.LastSyncAt == nil {
-		return nil
-	}
-	if !node.AgentSelfsteal || spec.Transport == inbound.TransportTCP && !node.AgentTCPSelfsteal {
-		return &ConflictError{Field: "reality.dest", Message: "the agent of this node does not support a local site for this transport yet: update the agent first"}
-	}
-	return nil
-}
-
 func (s *Service) UpdateInbound(ctx context.Context, id int64, patch InboundPatch) (*InboundView, error) {
 	ours, err := s.ourHosts(ctx)
 	if err != nil {
@@ -726,19 +699,19 @@ func (s *Service) UpdateInbound(ctx context.Context, id int64, patch InboundPatc
 		if err != nil {
 			return nil, err
 		}
+		var localNames []string
+		if spec.Reality != nil && spec.Reality.Dest == "selfsteal" {
+			localNames = spec.Reality.ServerNames
+		}
 		if err := applyInboundPatch(&spec, patch); err != nil {
 			return nil, err
 		}
 		if err := inbound.Normalize(&spec); err != nil {
 			return nil, err
 		}
-		if selfsteal(&spec) && !keepsSelfsteal(current, &spec) {
-			node, err := s.store.GetNode(ctx, current.NodeID)
-			if err != nil {
-				return nil, err
-			}
-			if err := selfstealSupported(node, &spec); err != nil {
-				return nil, err
+		for _, name := range localNames {
+			if slices.Contains(spec.Reality.ServerNames, name) {
+				return nil, fieldErr("reality.server_names", "replace the local domain with the external site's SNI")
 			}
 		}
 		if err := errors.Join(destNotOurs(&spec, ours), domainNotADest(&spec, dests), decoyNotOurs(&spec, ours)); err != nil {

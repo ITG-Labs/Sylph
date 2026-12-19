@@ -33,7 +33,15 @@ func scanInbound(row pgxRow) (*model.NodeInbound, error) {
 }
 
 func listInbounds(ctx context.Context, q querier, nodeID int64) ([]model.NodeInbound, error) {
-	rows, err := q.Query(ctx, `SELECT `+inboundColumns+` FROM node_inbounds WHERE node_id = $1 ORDER BY tag`, nodeID)
+	return queryInbounds(ctx, q, `SELECT `+inboundColumns+` FROM node_inbounds WHERE node_id = $1 ORDER BY tag`, nodeID)
+}
+
+func (s *Store) ListActiveNodeInbounds(ctx context.Context, nodeID int64) ([]model.NodeInbound, error) {
+	return queryInbounds(ctx, s.pool, `SELECT `+inboundColumns+` FROM active_node_inbounds WHERE node_id = $1 ORDER BY tag`, nodeID)
+}
+
+func queryInbounds(ctx context.Context, q querier, query string, nodeID int64) ([]model.NodeInbound, error) {
+	rows, err := q.Query(ctx, query, nodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -234,11 +242,10 @@ func (s *Store) ListPeriodEndpoints(ctx context.Context, periodID int64) ([]Endp
 		 FROM subscriptions sub
 		 JOIN plan_inbounds pi ON pi.plan_id = sub.plan_id
 		 JOIN period_pools x ON x.period_id = sub.id AND x.pool_id IS NOT DISTINCT FROM pi.pool_id
-		 JOIN node_inbounds i ON i.id = pi.inbound_id
+		 JOIN active_node_inbounds i ON i.id = pi.inbound_id
 		 JOIN nodes n ON n.id = i.node_id
 		 WHERE sub.id = $1 AND n.enabled AND n.address <> '' AND n.last_sync_at IS NOT NULL
 		   AND (n.applied_inbounds IS NULL OR i.tag = ANY(n.applied_inbounds))
-		   AND (i.settings->>'dest' IS DISTINCT FROM 'selfsteal' OR i.settings->'server_names'->>0 = ANY(n.tls_ready))
 		   AND (i.security <> 'tls' OR i.settings->'tls'->>'domain' = ANY(n.tls_ready))
 		   AND (x.limit_bytes IS NULL OR x.used_bytes < x.limit_bytes)
 		 ORDER BY n.name, n.id, i.tag`,
@@ -269,7 +276,7 @@ func (s *Store) NodeAddresses(ctx context.Context) ([]string, error) {
 }
 
 func (s *Store) RealityDests(ctx context.Context) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `SELECT settings->>'dest' FROM node_inbounds WHERE settings->>'dest' <> 'selfsteal'`)
+	rows, err := s.pool.Query(ctx, `SELECT settings->>'dest' FROM active_node_inbounds WHERE settings->>'dest' IS NOT NULL`)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +284,7 @@ func (s *Store) RealityDests(ctx context.Context) ([]string, error) {
 }
 
 func (s *Store) TLSDomains(ctx context.Context) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `SELECT DISTINCT settings->'tls'->>'domain' FROM node_inbounds WHERE settings->'tls'->>'domain' IS NOT NULL
+	rows, err := s.pool.Query(ctx, `SELECT settings->'tls'->>'domain' FROM node_inbounds WHERE settings->'tls'->>'domain' IS NOT NULL
          UNION SELECT settings->'server_names'->>0 FROM node_inbounds WHERE settings->>'dest' = 'selfsteal'`)
 	if err != nil {
 		return nil, err

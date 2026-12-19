@@ -33,8 +33,58 @@ func TestApplyMigrations(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name <> 'schema_migrations'`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 39 {
-		t.Fatalf("tables = %d, want 39", count)
+	if count != 40 {
+		t.Fatalf("tables = %d, want 40", count)
+	}
+}
+
+func TestMigration028KeepsSelfstealAndRefreshesAffectedNodes(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	m, closeDB, err := newMigrator(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeDB()
+	if err := m.Migrate(27); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO nodes (cert_cn, name) VALUES ('source','source'), ('target','target'), ('other','other');
+		INSERT INTO node_links (from_node_id, to_node_id, key_uuid)
+			SELECT a.id, b.id, 'link' FROM nodes a, nodes b WHERE a.name='source' AND b.name='target';
+		INSERT INTO node_inbounds (node_id, tag, port, protocol, transport, security, settings)
+			SELECT id, 'local', 443, 'vless', 'tcp', 'reality', '{"dest":"selfsteal","private_key":"keep"}'
+			FROM nodes WHERE name='target';
+		UPDATE nodes SET users_version=42, agent_selfsteal=true, agent_tcp_selfsteal=true`); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatal(err)
+	}
+	var changed []string
+	if err := pool.QueryRow(ctx, `SELECT ARRAY(SELECT name FROM nodes WHERE users_version <> 42 ORDER BY name)`).Scan(&changed); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(changed, []string{"source", "target"}) {
+		t.Fatalf("nodes requesting a fresh sync: %v", changed)
+	}
+	var advertised bool
+	if err := pool.QueryRow(ctx, `SELECT bool_or(agent_selfsteal OR agent_tcp_selfsteal) FROM nodes`).Scan(&advertised); err != nil || advertised {
+		t.Fatalf("v0.6.0 rollback: advertised = %v, err = %v", advertised, err)
+	}
+	if err := m.Steps(-1); err != nil {
+		t.Fatal(err)
+	}
+	var key string
+	if err := pool.QueryRow(ctx, `SELECT settings->>'private_key' FROM node_inbounds WHERE settings->>'dest'='selfsteal'`).Scan(&key); err != nil || key != "keep" {
+		t.Fatalf("rolled back key = %q, err = %v", key, err)
+	}
+	if !columnExists(t, pool, "nodes", "agent_selfsteal") || !columnExists(t, pool, "nodes", "agent_tcp_selfsteal") {
+		t.Fatal("rollback lost capability columns")
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -422,7 +422,7 @@ func TestInstallOverOldNodeWarnsAboutCaddy(t *testing.T) {
 	}
 }
 
-func TestNodeSiteSurvivesDeployUpdates(t *testing.T) {
+func TestNodeDeployLeavesSiteDirectoryAlone(t *testing.T) {
 	dir := t.TempDir()
 	node, _ := role.Get("node")
 	deploy := func() {
@@ -432,22 +432,18 @@ func TestNodeSiteSurvivesDeployUpdates(t *testing.T) {
 		}
 	}
 	deploy()
-	index := filepath.Join(dir, "site", "index.html")
-	if b, err := os.ReadFile(index); err != nil || len(b) == 0 {
-		t.Fatalf("starter page: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "site")); !os.IsNotExist(err) {
+		t.Fatal("node deploy created a site directory")
 	}
+	if err := os.Mkdir(filepath.Join(dir, "site"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(dir, "site", "index.html")
 	if err := os.WriteFile(index, []byte("custom"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	deploy()
 	if b, err := os.ReadFile(index); err != nil || string(b) != "custom" {
 		t.Fatal("custom page overwritten")
-	}
-	if err := os.Remove(index); err != nil {
-		t.Fatal(err)
-	}
-	deploy()
-	if _, err := os.Stat(index); !os.IsNotExist(err) {
-		t.Fatal("starter page recreated")
 	}
 }

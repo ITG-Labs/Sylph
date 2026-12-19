@@ -18,7 +18,7 @@ import { Button } from "@/components/ui/button"
 import { core } from "@/lib/api"
 import { fmtDate, fmtDateTime, fmtRelative, fmtUptime } from "@/lib/format"
 import { useGroups, useInvalidate } from "@/lib/queries"
-import { agentKnowsSelfsteal, agentKnowsXHTTP, certLine, clientEndpoint, kindLabels, kindOf } from "@/lib/inbounds"
+import { agentKnowsXHTTP, certLine, clientEndpoint, kindLabels, kindOf, needsRealitySetup } from "@/lib/inbounds"
 import type { Inbound, Node } from "@/lib/types"
 
 type Dialog = { kind: "edit" } | { kind: "toggle" } | { kind: "newInbound" } | { kind: "editInbound"; inbound: Inbound } | { kind: "rekey"; inbound: Inbound } | { kind: "delete"; inbound: Inbound }
@@ -161,7 +161,7 @@ export function NodePage() {
                       <Button variant="ghost" size="icon-sm" aria-label="Изменить вход" onClick={() => setDialog({ kind: "editInbound", inbound: ib })}>
                         <Pencil />
                       </Button>
-                      {ib.reality && (
+                      {ib.reality && !needsRealitySetup(ib) && (
                         <Button variant="ghost" size="icon-sm" aria-label="Новые ключи" onClick={() => setDialog({ kind: "rekey", inbound: ib })}>
                           <KeyRound />
                         </Button>
@@ -274,15 +274,15 @@ function inboundWhere(ib: Inbound) {
 function InboundDetails({ ib, node }: { ib: Inbound; node: Node }) {
   const extra = Object.keys(ib.xhttp?.extra ?? {}).length
   const ep = ib.tls ? clientEndpoint(ib.tls) : null
-  const domain = ib.tls?.domain ?? (ib.reality?.dest === "selfsteal" ? ib.reality.server_names[0] : null)
+  const domain = ib.tls?.domain ?? null
   const cert = domain ? certLine(node, domain) : null
   return (
     <>
+      {needsRealitySetup(ib) && (
+        <p className="mb-2 text-xs text-warning">Вход отключён: локальные сайты больше не поддерживаются. Чтобы вернуть вход в подписки, укажите внешний сайт (dest) и его SNI.</p>
+      )}
       {ib.xhttp && !agentKnowsXHTTP(node) && (
         <p className="mb-2 text-xs text-warning">Агент ноды не поддерживает XHTTP: вход не применён и скрыт из подписок до обновления агента.</p>
-      )}
-      {ib.reality?.dest === "selfsteal" && !agentKnowsSelfsteal(node, ib.transport) && (
-        <p className="mb-2 text-xs text-warning">Агент ноды не поддерживает локальный сайт: вход не применён и скрыт из подписок до обновления агента.</p>
       )}
       {ib.tls && ep && cert && (
         <>
@@ -301,7 +301,6 @@ function InboundDetails({ ib, node }: { ib: Inbound; node: Node }) {
           </KV>
         </>
       )}
-      {ib.reality?.dest === "selfsteal" && cert && <KV label="Сертификат">{cert.text}</KV>}
       {ib.xhttp && (
         <>
           <KV label="Путь" mono>

@@ -353,7 +353,7 @@ func (s *Service) cascadeTarget(ctx context.Context, from, to int64) (*noderoute
 	case !netaddr.PublicHost(n.Address):
 		return nil, "private_address", nil
 	}
-	list, err := s.store.ListNodeInbounds(ctx, to)
+	list, err := s.store.ListActiveNodeInbounds(ctx, to)
 	if err != nil {
 		return nil, "", err
 	}
