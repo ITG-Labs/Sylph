@@ -37,6 +37,7 @@ type RenderInput struct {
 	Profile     *Profile
 	ServiceKeys []string
 	GeoFile     func(source string) string
+	ManagedGeo  bool
 	Egress      []Egress
 }
 
@@ -93,7 +94,7 @@ func (p *Profile) target(rule map[string]any, tag string) {
 }
 
 func Render(in RenderInput) (Static, error) {
-	p := in.Profile
+	p := in.Profile.clone()
 	if err := ValidateResolved(p); err != nil {
 		return Static{}, err
 	}
@@ -124,17 +125,28 @@ func Render(in RenderInput) (Static, error) {
 		rules = append(rules, map[string]any{"ruleTag": ServiceRuleTag, "user": in.ServiceKeys, "outboundTag": ServiceOutboundTag})
 	}
 	strategy := "AsIs"
-	if slices.ContainsFunc(p.Rules, func(r Rule) bool { return !r.IsPlanRule() && len(r.IP) > 0 }) {
-		strategy = "IPIfNonMatch"
-	}
-	for _, e := range in.Egress {
-		rules = append(rules, p.egressRules(e, in.GeoFile)...)
-	}
 	for i, r := range p.Rules {
-		if r.IsPlanRule() {
+		if r.Disabled || r.IsPlanRule() {
 			continue
 		}
-		rule := p.matchRule(r, in.GeoFile)
+		if err := in.resolveGeo(r.Domain, i, "domain"); err != nil {
+			return Static{}, err
+		}
+		if err := in.resolveGeo(r.IP, i, "ip"); err != nil {
+			return Static{}, err
+		}
+		if len(r.IP) > 0 {
+			strategy = "IPIfNonMatch"
+		}
+	}
+	for _, e := range in.Egress {
+		rules = append(rules, p.egressRules(e)...)
+	}
+	for i, r := range p.Rules {
+		if r.Disabled || r.IsPlanRule() {
+			continue
+		}
+		rule := matchRule(r)
 		rule["ruleTag"] = fmt.Sprintf("sylph-r%d", i+1)
 		p.target(rule, r.To)
 		rules = append(rules, rule)
@@ -176,13 +188,13 @@ func Render(in RenderInput) (Static, error) {
 	return out, nil
 }
 
-func (p *Profile) matchRule(r Rule, geoFile func(string) string) map[string]any {
+func matchRule(r Rule) map[string]any {
 	rule := map[string]any{}
 	if len(r.Domain) > 0 {
-		rule["domain"] = geoRefs(r.Domain, geoFile, "geosite")
+		rule["domain"] = r.Domain
 	}
 	if len(r.IP) > 0 {
-		rule["ip"] = geoRefs(r.IP, geoFile, "geoip")
+		rule["ip"] = r.IP
 	}
 	if r.Port != "" {
 		rule["port"] = r.Port
@@ -199,7 +211,7 @@ func (p *Profile) matchRule(r Rule, geoFile func(string) string) map[string]any 
 	return rule
 }
 
-func (p *Profile) egressRules(e Egress, geoFile func(string) string) []any {
+func (p *Profile) egressRules(e Egress) []any {
 	direct := p.DirectTags()
 	to := func(rule map[string]any, tag string) {
 		if slices.Contains(direct, tag) {
@@ -219,10 +231,10 @@ func (p *Profile) egressRules(e Egress, geoFile func(string) string) []any {
 		slices.Sort(users)
 		prefix := fmt.Sprintf("sylph-e%s-p%d-", e.Name, plan)
 		for i, r := range p.Rules {
-			if r.IsPlanRule() {
+			if r.Disabled || r.IsPlanRule() {
 				continue
 			}
-			rule := p.matchRule(r, geoFile)
+			rule := matchRule(r)
 			rule["ruleTag"] = fmt.Sprintf("%sr%d", prefix, i+1)
 			rule["user"] = users
 			to(rule, r.To)
@@ -231,7 +243,7 @@ func (p *Profile) egressRules(e Egress, geoFile func(string) string) []any {
 		last := map[string]any{"ruleTag": prefix + "default", "user": users, "network": "tcp,udp"}
 		target := p.Default
 		for i, r := range p.Rules {
-			if r.IsPlanRule() && slices.Contains(r.Plans, plan) {
+			if !r.Disabled && r.IsPlanRule() && slices.Contains(r.Plans, plan) {
 				last["ruleTag"] = fmt.Sprintf("%sr%d", prefix, i+1)
 				target = r.To
 				break
@@ -239,27 +251,6 @@ func (p *Profile) egressRules(e Egress, geoFile func(string) string) []any {
 		}
 		to(last, target)
 		out = append(out, last)
-	}
-	return out
-}
-
-func geoRefs(list []string, geoFile func(string) string, builtin string) []string {
-	out := make([]string, 0, len(list))
-	for _, v := range list {
-		if _, err := netip.ParsePrefix(v); err == nil {
-			out = append(out, v)
-			continue
-		}
-		if _, err := netip.ParseAddr(v); err == nil {
-			out = append(out, v)
-			continue
-		}
-		prefix, rest, ok := splitPrefix(v)
-		if ok && !slices.Contains(builtinDomain, prefix) && prefix != builtin && geoFile != nil {
-			out = append(out, "ext:"+geoFile(prefix)+":"+rest)
-			continue
-		}
-		out = append(out, v)
 	}
 	return out
 }
@@ -338,7 +329,7 @@ func renderProxy(tag string, x *Proxy) map[string]any {
 func Tail(p *Profile, planUsers map[int64][]string, generation int64) []TailRule {
 	var out []TailRule
 	for i, r := range p.Rules {
-		if !r.IsPlanRule() {
+		if r.Disabled || !r.IsPlanRule() {
 			continue
 		}
 		var users []string
@@ -365,5 +356,5 @@ func Tail(p *Profile, planUsers map[int64][]string, generation int64) []TailRule
 }
 
 func HasPlanRules(p *Profile) bool {
-	return slices.ContainsFunc(p.Rules, Rule.IsPlanRule)
+	return slices.ContainsFunc(p.Rules, func(r Rule) bool { return !r.Disabled && r.IsPlanRule() })
 }

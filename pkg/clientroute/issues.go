@@ -71,6 +71,9 @@ func numericDomain(r Rule) bool {
 }
 
 func Issues(r Rule) []Issue {
+	if r.Disabled {
+		return nil
+	}
 	var out []Issue
 	for _, c := range Clients {
 		if issue, ok := issueOf(r, c); ok {
@@ -112,6 +115,9 @@ func issueOf(r Rule, c Client) (Issue, bool) {
 }
 
 func skipped(r Rule, c Client) bool {
+	if r.Disabled {
+		return true
+	}
 	issue, ok := issueOf(r, c)
 	return ok && issue.Skip
 }
@@ -137,10 +143,13 @@ func matchValues(r Rule) []string {
 func Overlaps(rules []Rule) []Overlap {
 	var out []Overlap
 	for i, r := range rules {
+		if r.Disabled {
+			continue
+		}
 		seen := map[int]bool{}
 		for _, v := range matchValues(r) {
 			for j := i - 1; j >= 0; j-- {
-				if sameAction(rules[j].Action, r.Action) || !containsValue(rules[j], v) {
+				if rules[j].Disabled || sameAction(rules[j].Action, r.Action) || !containsValue(rules[j], v) {
 					continue
 				}
 				if !seen[j] {

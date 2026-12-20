@@ -47,7 +47,12 @@ func Validate(rules []Rule, tags *Tags) ([]Rule, error) {
 		}
 		out[i] = norm
 	}
-	raw, err := json.Marshal(out)
+	content := slices.Clone(out)
+	for i := range content {
+		content[i].Disabled = false
+		content[i].DisabledReason = ""
+	}
+	raw, err := json.Marshal(content)
 	if err != nil {
 		return nil, err
 	}
@@ -58,6 +63,9 @@ func Validate(rules []Rule, tags *Tags) ([]Rule, error) {
 }
 
 func validateRule(field string, r Rule, tags *Tags) (Rule, error) {
+	if r.DisabledReason != "" && r.DisabledReason != "missing_geo" {
+		return Rule{}, fieldErr(field+".disabled_reason", "must be empty or missing_geo")
+	}
 	if n := utf8.RuneCountInString(r.Name); n == 0 || n > MaxName {
 		return Rule{}, fieldErr(field+".name", "must be 1-%d characters", MaxName)
 	}
@@ -67,7 +75,7 @@ func validateRule(field string, r Rule, tags *Tags) (Rule, error) {
 	if !slices.Contains(actions, r.Action) {
 		return Rule{}, fieldErr(field+".action", "must be one of %s", strings.Join(actions, ", "))
 	}
-	if (r.Action == ActionNode) != (r.NodeID > 0) {
+	if r.NodeID < 0 || (r.Action == ActionNode) != (r.NodeID > 0) {
 		return Rule{}, fieldErr(field+".node_id", "is required for the node action and only for it")
 	}
 	if len(r.Domain) > 0 && len(r.IP) > 0 {
@@ -76,12 +84,12 @@ func validateRule(field string, r Rule, tags *Tags) (Rule, error) {
 	if len(r.Domain) == 0 && len(r.IP) == 0 && r.Port == "" {
 		return Rule{}, fieldErr(field, "needs domains, IPs or a port")
 	}
-	out := Rule{Name: r.Name, Action: r.Action, NodeID: r.NodeID, Port: r.Port, Network: r.Network}
+	out := r
 	var err error
-	if out.Domain, err = normalizeList(field+".domain", r.Domain, noderoute.NormalizeDomain, domainPrefixes, tags); err != nil {
+	if out.Domain, err = normalizeList(field+".domain", r.Domain, noderoute.NormalizeDomain, domainPrefixes, tags, r.Disabled); err != nil {
 		return Rule{}, err
 	}
-	if out.IP, err = normalizeList(field+".ip", r.IP, noderoute.NormalizeIP, []string{"geoip"}, tags); err != nil {
+	if out.IP, err = normalizeList(field+".ip", r.IP, noderoute.NormalizeIP, []string{"geoip"}, tags, r.Disabled); err != nil {
 		return Rule{}, err
 	}
 	if r.Port != "" {
@@ -100,7 +108,7 @@ func validateRule(field string, r Rule, tags *Tags) (Rule, error) {
 	return out, nil
 }
 
-func normalizeList(field string, in []string, normalize func(string) (string, error), prefixes []string, tags *Tags) ([]string, error) {
+func normalizeList(field string, in []string, normalize func(string) (string, error), prefixes []string, tags *Tags, disabled bool) ([]string, error) {
 	if len(in) == 0 {
 		return nil, nil
 	}
@@ -125,7 +133,7 @@ func normalizeList(field string, in []string, normalize func(string) (string, er
 				return nil, fieldErr(field, "%q: negations and attributes are not supported", v)
 			}
 		}
-		if category(norm) {
+		if category(norm) && !disabled {
 			if !tags.Loaded() {
 				return nil, fieldErr(field, "%q: the runetfreedom category list is not loaded yet, try again later", v)
 			}
