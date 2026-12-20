@@ -132,6 +132,24 @@ func serviceBlock(t *testing.T, compose, name string) string {
 	return m[1]
 }
 
+func TestGeoVolume(t *testing.T) {
+	data, err := fs.ReadFile(Files, "core/compose.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compose := string(data)
+	core, perms := serviceBlock(t, compose, "core"), serviceBlock(t, compose, "perms")
+	if !strings.Contains(core, "    <<: *locked\n") || !strings.Contains(compose, "x-locked: &locked\n  read_only: true\n") ||
+		strings.Contains(core, "read_only: false") || !strings.Contains(core, "      - ./data/geo:/var/lib/sylph/geo\n") {
+		t.Error("core needs a writable geo bind mount under its read-only root")
+	}
+	if !strings.Contains(core, "      perms:\n        condition: service_completed_successfully") ||
+		!strings.Contains(perms, "      - ./data/geo:/geo\n") || !strings.Contains(perms, "chown -R 65532:65532 /geo") ||
+		!strings.Contains(perms, "chmod -R u=rwX,go= /geo") {
+		t.Error("perms must prepare private writable geo storage for UID 65532 before core starts")
+	}
+}
+
 func TestNodeXrayRunsWithoutKernelSplice(t *testing.T) {
 	prod, err := fs.ReadFile(Files, "node/compose.yml")
 	if err != nil {

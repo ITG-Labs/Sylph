@@ -36,13 +36,19 @@ type NodeKey struct {
 }
 
 type GeoSource struct {
-	ID        int64     `json:"id"`
-	Name      string    `json:"name"`
-	Kind      string    `json:"kind"`
-	URL       string    `json:"url"`
-	SHA256URL string    `json:"sha256_url"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID        int64      `json:"id"`
+	Scope     string     `json:"scope"`
+	Name      string     `json:"name"`
+	Label     string     `json:"label"`
+	Kind      string     `json:"kind"`
+	URL       string     `json:"url"`
+	SHA256URL string     `json:"sha256_url"`
+	Revision  int64      `json:"revision"`
+	ActiveID  *int64     `json:"active_id"`
+	CheckedAt *time.Time `json:"checked_at"`
+	LastError string     `json:"last_error"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
 }
 
 const profileColumns = `p.id, p.name, p.doc, p.revision, (SELECT count(*) FROM nodes n WHERE n.profile_id = p.id), p.created_at, p.updated_at`
@@ -348,11 +354,13 @@ func (s *Store) listNodeKeys(ctx context.Context, nodeID int64, everyInbound boo
 	return keys, rows.Err()
 }
 
-const geoColumns = `id, name, kind, url, sha256_url, created_at, updated_at`
+const geoColumns = `id, scope, name, label, kind, url, sha256_url, revision, active_id, checked_at, last_error, created_at, updated_at`
+const customGeo = `scope = 'server' AND name NOT IN ('geoip', 'geosite')`
 
 func scanGeo(row pgxRow) (*GeoSource, error) {
 	var g GeoSource
-	err := row.Scan(&g.ID, &g.Name, &g.Kind, &g.URL, &g.SHA256URL, &g.CreatedAt, &g.UpdatedAt)
+	err := row.Scan(&g.ID, &g.Scope, &g.Name, &g.Label, &g.Kind, &g.URL, &g.SHA256URL, &g.Revision,
+		&g.ActiveID, &g.CheckedAt, &g.LastError, &g.CreatedAt, &g.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -364,12 +372,12 @@ func scanGeo(row pgxRow) (*GeoSource, error) {
 
 func (s *Store) CreateGeoSource(ctx context.Context, g GeoSource) (*GeoSource, error) {
 	return scanGeo(s.pool.QueryRow(ctx,
-		`INSERT INTO geo_sources (name, kind, url, sha256_url) VALUES ($1, $2, $3, $4) RETURNING `+geoColumns,
-		g.Name, g.Kind, g.URL, g.SHA256URL))
+		`INSERT INTO geo_sources (name, kind, url, sha256_url, label) VALUES ($1, $2, $3, $4, COALESCE(NULLIF($5, ''), $1)) RETURNING `+geoColumns,
+		g.Name, g.Kind, g.URL, g.SHA256URL, g.Label))
 }
 
 func (s *Store) GetGeoSource(ctx context.Context, id int64) (*GeoSource, error) {
-	return scanGeo(s.pool.QueryRow(ctx, `SELECT `+geoColumns+` FROM geo_sources WHERE id = $1`, id))
+	return scanGeo(s.pool.QueryRow(ctx, `SELECT `+geoColumns+` FROM geo_sources WHERE id = $1 AND `+customGeo, id))
 }
 
 func (s *Store) UpdateGeoSource(ctx context.Context, g GeoSource, bumpProfileIDs []int64) (*GeoSource, error) {
@@ -377,7 +385,9 @@ func (s *Store) UpdateGeoSource(ctx context.Context, g GeoSource, bumpProfileIDs
 	err := s.withTx(ctx, func(tx pgx.Tx) error {
 		var err error
 		out, err = scanGeo(tx.QueryRow(ctx,
-			`UPDATE geo_sources SET name = $2, kind = $3, url = $4, sha256_url = $5, updated_at = now() WHERE id = $1 RETURNING `+geoColumns,
+			`UPDATE geo_sources SET name = $2, kind = $3, url = $4, sha256_url = $5, updated_at = now(),
+			 label = CASE WHEN label = name THEN $2 ELSE label END, revision = revision + 1
+			 WHERE id = $1 AND `+customGeo+` RETURNING `+geoColumns,
 			g.ID, g.Name, g.Kind, g.URL, g.SHA256URL))
 		if err != nil || len(bumpProfileIDs) == 0 {
 			return err
@@ -392,7 +402,7 @@ func (s *Store) UpdateGeoSource(ctx context.Context, g GeoSource, bumpProfileIDs
 }
 
 func (s *Store) DeleteGeoSource(ctx context.Context, id int64) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM geo_sources WHERE id = $1`, id)
+	tag, err := s.pool.Exec(ctx, `DELETE FROM geo_sources WHERE id = $1 AND `+customGeo, id)
 	if err != nil {
 		return err
 	}
@@ -403,7 +413,7 @@ func (s *Store) DeleteGeoSource(ctx context.Context, id int64) error {
 }
 
 func (s *Store) ListGeoSources(ctx context.Context) ([]GeoSource, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+geoColumns+` FROM geo_sources ORDER BY name`)
+	rows, err := s.pool.Query(ctx, `SELECT `+geoColumns+` FROM geo_sources WHERE `+customGeo+` ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}

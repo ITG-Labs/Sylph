@@ -42,6 +42,6 @@ func (s *Store) GetClientGeoTags(ctx context.Context) (json.RawMessage, error) {
 }
 
 func (s *Store) PutClientGeoTags(ctx context.Context, tags json.RawMessage) error {
-	_, err := s.pool.Exec(ctx, `UPDATE settings SET client_geo_tags = $1`, tags)
+	_, err := s.pool.Exec(ctx, `UPDATE settings SET client_geo_tags = $1, client_srs_checked_at = now(), client_srs_error = ''`, tags)
 	return err
 }

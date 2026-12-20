@@ -33,8 +33,110 @@ func TestApplyMigrations(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name <> 'schema_migrations'`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 41 {
-		t.Fatalf("tables = %d, want 41", count)
+	if count != 44 {
+		t.Fatalf("tables = %d, want 44", count)
+	}
+}
+
+func TestGeoMigration(t *testing.T) {
+	pool := testPool(t)
+	ctx := t.Context()
+	m, closeDB, err := newMigrator(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeDB()
+	if err := m.Migrate(28); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO geo_sources (name, kind, url, sha256_url) VALUES
+			('local', 'domain', 'https://example.org/a.dat', 'https://example.org/a.sha'),
+			('extra', 'ip', 'https://example.org/b.dat', '');
+		INSERT INTO routing_profiles (name, doc, revision)
+			VALUES ('p', '{"rules":[{"domain":["local:abc","geosite:xyz"],"outbound":"block"}]}', 7);
+		INSERT INTO nodes (name, cert_cn, profile_id, users_version) SELECT 'n','n',id,42 FROM routing_profiles;
+		UPDATE settings SET client_geo_tags='{"geosite":["abc"],"geoip":["ru"],"release":"r1"}',
+			client_rules='[{"action":"direct","ip":["geoip:ru"]}]', client_rules_revision=6`); err != nil {
+		t.Fatal(err)
+	}
+	legacy := func() string {
+		t.Helper()
+		var data string
+		err := pool.QueryRow(ctx, `SELECT jsonb_build_array(
+			(SELECT jsonb_agg(jsonb_build_array(id,name,kind,url,sha256_url,created_at,updated_at) ORDER BY id)
+			 FROM geo_sources WHERE name IN ('local','extra')),
+			p, n.id, n.profile_id, n.users_version, s.client_geo_tags, s.client_rules, s.client_rules_revision)::text
+			FROM nodes n JOIN routing_profiles p ON p.id=n.profile_id CROSS JOIN settings s`).Scan(&data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	before := legacy()
+	if err := m.Steps(1); err != nil {
+		t.Fatal(err)
+	}
+	if legacy() != before {
+		t.Fatal("029 changed legacy sources, assignments, profiles or client routing")
+	}
+	var slots []string
+	err = pool.QueryRow(ctx, `SELECT array_agg(scope||':'||name||':'||kind ORDER BY scope,name)
+		FROM geo_sources WHERE url='https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/'||name||'.dat'
+		AND sha256_url=url||'.sha256sum' AND label<>'' AND active_id IS NULL AND checked_at IS NULL`).Scan(&slots)
+	if err != nil || !slices.Equal(slots, []string{"client:geoip:ip", "client:geosite:domain", "server:geoip:ip", "server:geosite:domain"}) {
+		t.Fatalf("standard slots = %v, %v", slots, err)
+	}
+	var jobs, pending int
+	err = pool.QueryRow(ctx, `SELECT count(*), (SELECT count(*) FROM geo_scopes WHERE activated_at IS NULL)
+		FROM geo_jobs j JOIN geo_sources g ON g.id=j.source_id
+		WHERE j.operation='initial' AND j.state='queued' AND j.expected_revision=g.revision
+		AND j.url=g.url AND j.sha256_url=g.sha256_url`).Scan(&jobs, &pending)
+	if err != nil || jobs != 6 || pending != 2 {
+		t.Fatalf("initial jobs = %d, pending scopes = %d, %v", jobs, pending, err)
+	}
+	s := NewStore(pool)
+	custom, err := s.ListGeoSources(ctx)
+	if err != nil || len(custom) != 2 || custom[0].Name != "extra" || custom[1].Name != "local" {
+		t.Fatalf("legacy sources = %+v, %v", custom, err)
+	}
+	var id int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM geo_sources WHERE scope='server' AND name='geoip'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetGeoSource(ctx, id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("legacy read standard: %v", err)
+	}
+	if _, err := s.UpdateGeoSource(ctx, GeoSource{ID: id, Name: "renamed", Kind: "ip", URL: "https://example.org"}, nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("legacy update standard: %v", err)
+	}
+	if err := s.DeleteGeoSource(ctx, id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("legacy delete standard: %v", err)
+	}
+	for _, q := range []string{
+		`INSERT INTO geo_sources(scope,name,kind,label,url) VALUES ('client','extra','ip','test','https://example.org')`,
+		`UPDATE geo_sources SET kind='ip' WHERE name='geosite'`,
+		`DELETE FROM geo_sources WHERE name='geoip'`,
+	} {
+		if _, err := pool.Exec(ctx, q); err == nil {
+			t.Fatalf("accepted %s", q)
+		}
+	}
+	if err := m.Steps(-1); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM geo_sources`).Scan(&n); err != nil || n != 2 || legacy() != before {
+		t.Fatalf("rollback: sources=%d, %v", n, err)
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE geo_scopes SET activated_at=now() WHERE scope='client'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Steps(-1); err == nil || !strings.Contains(err.Error(), "restore") {
+		t.Fatalf("rollback after activation: %v", err)
 	}
 }
 
