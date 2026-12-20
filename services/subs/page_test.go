@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
+	"image/png"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -38,11 +41,12 @@ func TestBrowserGetsAPage(t *testing.T) {
 	body := rec.Body.String()
 	link := "https://sub.example.com/" + testToken
 	for _, want := range []string{
-		"Sylph VPN", "Подписка активна", "5 ГБ", "100 ГБ", "Оплачено до", "11 ноября 2026, 09:21 MSK",
+		"Sylph VPN", "Активна", ">95<", "Использовано 5 ГБ", "из 100 ГБ", "Оплачено до", "11 ноября 2026", "09:21 MSK",
 		`href="happ://add/` + link + `"`, `href="v2raytun://import/` + link + `"`,
 		"https://apps.apple.com/ru/app/happ-proxy-utility-plus/id6746188973", "https://play.google.com/store/apps/details?id=com.happproxy",
 		"https://apps.apple.com/app/id6476628951", "https://play.google.com/store/apps/details?id=com.v2raytun.android",
-		`value="` + link + `"`, "Скопировать ссылку", "https://t.me/sylph_support",
+		`value="` + link + `"`, `data-link="` + link + `"`, "Скопировать ссылку", "https://t.me/sylph_support",
+		"Трафик по дням", `data-label="11 ноя."`, "512 МБ за день", "data:image/png;base64,",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("page lacks %q:\n%s", want, body)
@@ -56,7 +60,8 @@ func TestBrowserGetsAPage(t *testing.T) {
 		t.Fatalf("headers = %v", h)
 	}
 	csp := h.Get("Content-Security-Policy")
-	if !strings.Contains(csp, "default-src 'none'") || strings.Contains(csp, "unsafe-inline") {
+	if !strings.Contains(csp, "default-src 'none'") || strings.Contains(csp, "unsafe-inline") ||
+		!strings.Contains(csp, "img-src data:") || !strings.Contains(csp, "font-src 'self'") {
 		t.Fatalf("csp = %q", csp)
 	}
 	for _, tag := range []string{"script", "style"} {
@@ -66,8 +71,8 @@ func TestBrowserGetsAPage(t *testing.T) {
 			t.Fatalf("csp %q does not allow the inline %s", csp, tag)
 		}
 	}
-	if len(core.calls) != 1 || core.calls[0].HWID != "" {
-		t.Fatalf("browser must not take a device slot: %+v", core.calls)
+	if len(core.calls) != 1 || core.calls[0].HWID != "" || !core.calls[0].Daily {
+		t.Fatalf("browser must ask for daily traffic without taking a device slot: %+v", core.calls)
 	}
 }
 
@@ -101,11 +106,103 @@ func TestClientsStillGetProfiles(t *testing.T) {
 	}
 }
 
+func TestTrafficGraphicsRespectCSP(t *testing.T) {
+	v := okView()
+	for _, tc := range []struct {
+		used, limit int64
+		want        string
+	}{
+		{0, 100 << 30, "0%"},
+		{5 << 30, 100 << 30, "5%"},
+		{125 << 30, 100 << 30, "100%"},
+		{math.MaxInt64, math.MaxInt64, "100%"},
+	} {
+		v.TrafficUsedBytes = tc.used
+		v.TrafficLimitBytes = &tc.limit
+		body := browserGet(newTestServer(&fakeCore{view: v}, nil), "sub.example.com", nil).Body.String()
+		if strings.Contains(body, ` style=`) {
+			t.Error("page contains style attributes blocked by CSP")
+		}
+		meter := between(t, body, `class="meter"`, `<div class="labels`)
+		if !strings.Contains(meter, `width="`+tc.want+`"`) {
+			t.Errorf("used %d: missing %s in %s", tc.used, tc.want, meter)
+		}
+	}
+}
+
+func TestPageShowsQuotaLeftAfterOnePoolOverruns(t *testing.T) {
+	var v View
+	if err := json.Unmarshal([]byte(`{"status":"ok","traffic_limit_bytes":214748364800,"traffic_used_bytes":214748364800,"traffic_remaining_bytes":10737418240}`), &v); err != nil {
+		t.Fatal(err)
+	}
+	body := browserGet(newTestServer(&fakeCore{view: &v}, nil), "sub.example.com", nil).Body.String()
+	card := between(t, body, `class="card traffic"`, "</section>")
+	for _, want := range []string{"<b>10</b>", `width="95%"`, "Использовано 190 ГБ", "из 200 ГБ"} {
+		if !strings.Contains(card, want) {
+			t.Errorf("missing %s in %s", want, card)
+		}
+	}
+}
+
+func TestDailySelectionUsesTheSameUnitsAsInitialRender(t *testing.T) {
+	v := okView()
+	v.Daily = []DayTraffic{{Day: "2026-11-11", Up: 1 << 20, Down: 768 << 10}}
+	body := browserGet(newTestServer(&fakeCore{view: v}, nil), "sub.example.com", nil).Body.String()
+	if !strings.Contains(body, `data-text="1 МБ за день"`) || !strings.Contains(body, `<span>1 МБ за день</span>`) {
+		t.Fatal("selected day and initial detail must use the same whole megabytes")
+	}
+}
+
+func TestPageOffersManualImportAndDownloads(t *testing.T) {
+	body := browserGet(newTestServer(&fakeCore{view: okView()}, nil), "sub.example.com", nil).Body.String()
+	apps := between(t, body, `<div class="apps">`, `</div>`+"\n"+`<details class="stores">`)
+	for _, name := range []string{"SimpleXray", "ITG Ray"} {
+		if !strings.Contains(apps, `>`+name+`</button>`) {
+			t.Errorf("missing manual import button for %s", name)
+		}
+	}
+	for _, repo := range []string{"SimpleXray", "ITG_Ray"} {
+		if !strings.Contains(body, `href="https://github.com/IvanTopGaming/`+repo+`/releases"`) {
+			t.Errorf("missing release link for %s", repo)
+		}
+	}
+}
+
+func TestTrafficBarsExposeDateAndUsage(t *testing.T) {
+	body := browserGet(newTestServer(&fakeCore{view: okView()}, nil), "sub.example.com", nil).Body.String()
+	for _, label := range []string{"9 ноя. · 1 ГБ", "10 ноя. · 1,5 ГБ", "11 ноя. · 512 МБ"} {
+		if !strings.Contains(body, `aria-label="`+label+`"`) {
+			t.Errorf("missing accessible traffic label %q", label)
+		}
+	}
+}
+
+func TestQRPreviewScalesWithItsContainer(t *testing.T) {
+	body := browserGet(newTestServer(&fakeCore{view: okView()}, nil), "sub.example.com", nil).Body.String()
+	preview := between(t, body, `class="qrbox"`, `</button>`)
+	if !strings.Contains(preview, `<img `) || strings.Contains(preview, ` height="`) {
+		t.Fatal("QR preview must use the square PNG's intrinsic aspect ratio at every width")
+	}
+}
+
+func TestExpiredPageDoesNotAdvertiseUnlimitedTraffic(t *testing.T) {
+	v := &View{Status: StatusExpired}
+	body := browserGet(newTestServer(&fakeCore{view: v}, nil), "sub.example.com", nil).Body.String()
+	if strings.Contains(body, "без лимита") || strings.Contains(body, "Использовано") || strings.Contains(body, "Оплачено до") {
+		t.Error("expired subscription shows a current allowance")
+	}
+	if !strings.Contains(body, "Продли подписку") || !strings.Contains(body, "Скопировать ссылку") {
+		t.Error("missing renewal guidance or subscription link")
+	}
+}
+
 func TestPageExplainsTheStatus(t *testing.T) {
 	for status, want := range map[string][]string{
-		StatusExpired:         {"Подписка истекла"},
-		StatusTrafficExceeded: {"Закончился трафик"},
-		StatusHWIDRequired:    {"Подписка активна", "Happ или v2RayTun"},
+		StatusExpired:         {"Подписка истекла", "Продли подписку"},
+		StatusTrafficExceeded: {"Трафик исчерпан"},
+		StatusHWIDRequired:    {"Активна", "HWID"},
+		StatusDeviceLimit:     {"Лимит устройств"},
+		StatusTrialUsed:       {"Пробный период использован"},
 		"weird":               {"Доступ закрыт"},
 	} {
 		v := okView()
@@ -120,20 +217,70 @@ func TestPageExplainsTheStatus(t *testing.T) {
 	v := okView()
 	v.TrafficLimitBytes, v.ExpiresAt = nil, nil
 	body := browserGet(newTestServer(&fakeCore{view: v}, nil), "sub.example.com", nil).Body.String()
-	if !strings.Contains(body, "без лимита") || strings.Contains(body, "Оплачено до") {
+	if !strings.Contains(body, "без лимита") || !strings.Contains(body, "Использовано 5 ГБ") || strings.Contains(body, "Оплачено до") {
 		t.Fatalf("unlimited page:\n%s", body)
+	}
+	empty := okView()
+	empty.Daily = nil
+	if body := browserGet(newTestServer(&fakeCore{view: empty}, nil), "sub.example.com", nil).Body.String(); strings.Contains(body, "Трафик по дням") {
+		t.Fatalf("history without daily data:\n%s", body)
 	}
 }
 
 func TestPageWithAForgedHostHasNoClientButtons(t *testing.T) {
 	rec := browserGet(newTestServer(&fakeCore{view: okView()}, nil), `evil.com"><script>alert(1)</script>`, nil)
 	body := rec.Body.String()
-	if rec.Code != http.StatusOK || strings.Contains(body, "happ://") || strings.Contains(body, "alert(1)") {
+	if rec.Code != http.StatusOK || strings.Contains(body, "happ://") || strings.Contains(body, "alert(1)") || strings.Contains(body, "data:image/png;base64,") {
 		t.Fatalf("forged host page:\n%s", body)
 	}
 	plain := browserGet(newTestServer(&fakeCore{view: okView()}, nil), "localhost:8080", nil).Body.String()
 	if !strings.Contains(plain, `href="happ://add/http://localhost:8080/`+testToken+`"`) {
 		t.Fatalf("plain http host:\n%s", plain)
+	}
+}
+
+func TestQRCodeIsAPNG(t *testing.T) {
+	raw := string(qrDataURL("https://sub.example.com/" + testToken))
+	const prefix = "data:image/png;base64,"
+	if !strings.HasPrefix(raw, prefix) {
+		t.Fatalf("qr = %.40q", raw)
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(raw, prefix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := img.Bounds()
+	if b.Dx() != b.Dy() || b.Dx() < 200 {
+		t.Fatalf("qr size = %v", b)
+	}
+	if qrDataURL("") != "" {
+		t.Fatal("empty link must not produce a QR code")
+	}
+}
+
+func TestFontAssetsAreServed(t *testing.T) {
+	h := newTestServer(&fakeCore{}, nil)
+	rec := get(h, "/assets/inter-latin.woff2", nil)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "font/woff2" || rec.Body.Len() < 1000 {
+		t.Fatalf("font = %d %s %d", rec.Code, rec.Header().Get("Content-Type"), rec.Body.Len())
+	}
+	if !strings.Contains(rec.Header().Get("Cache-Control"), "immutable") || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("headers = %v", rec.Header())
+	}
+	license := get(h, "/assets/Inter-LICENSE", nil)
+	if license.Code != http.StatusOK || !strings.HasPrefix(license.Header().Get("Content-Type"), "text/plain") ||
+		!strings.Contains(license.Body.String(), "Copyright 2016 The Inter Project Authors") ||
+		!strings.Contains(license.Body.String(), "SIL OPEN FONT LICENSE Version 1.1") {
+		t.Fatal("missing Inter copyright or font license")
+	}
+	for _, bad := range []string{"/assets/nope.woff2", "/assets/other.txt"} {
+		if rec := get(h, bad, nil); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s = %d, want 404", bad, rec.Code)
+		}
 	}
 }
 

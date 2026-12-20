@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -66,6 +67,69 @@ func TestSubscriptionEndpoint(t *testing.T) {
 	mustField(t, adminCall(t, subs, http.MethodPost, e.ts.URL+"/v1/subscription", map[string]string{"sub_token": u.SubToken, "hwid": strings.Repeat("h", 257)}), http.StatusBadRequest, "bad_request", "hwid")
 	mustStatus(t, adminCall(t, subs, http.MethodPost, e.ts.URL+"/v1/subscription", map[string]string{"sub_token": u.SubToken, "token": "typo"}), http.StatusBadRequest)
 	mustStatus(t, adminCall(t, subs, http.MethodPost, e.ts.URL+"/v1/devices", map[string]string{"sub_token": u.SubToken}), http.StatusNotFound)
+}
+
+func TestSubscriptionDailyTraffic(t *testing.T) {
+	e := newAdminEnv(t)
+	ctx := context.Background()
+	subs := e.client(t, "subs", mtls.RoleSubs)
+	nodeID := e.createNode(t, "node-daily", nil)
+	p := &model.Plan{Name: "m", PriceRub: 100, PeriodDays: 30, LocationGroupID: sharedGroup(t, e.svc)}
+	if err := e.svc.CreatePlan(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	u, _, err := e.svc.RegisterUser(ctx, 4300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.RenewSubscription(ctx, u.ID, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(ctx,
+		`INSERT INTO traffic_daily (user_id, node_id, day, bytes_up, bytes_down) VALUES
+		 ($1, $2, (now() AT TIME ZONE 'Europe/Moscow')::date, 100, 200),
+		 ($1, $2, (now() AT TIME ZONE 'Europe/Moscow')::date - 2, 50, 0)`, u.ID, nodeID); err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Daily []struct {
+			Day  string `json:"day"`
+			Up   int64  `json:"up"`
+			Down int64  `json:"down"`
+		} `json:"daily"`
+	}
+	req, err := http.NewRequest(http.MethodPost, e.ts.URL+"/v1/subscription", strings.NewReader(`{"sub_token":"`+u.SubToken+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Sylph-Caps", "xhttp, daily")
+	resp, err := subs.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("daily: status %d, err %v", resp.StatusCode, err)
+	}
+	if len(v.Daily) != 30 {
+		t.Fatalf("daily = %d", len(v.Daily))
+	}
+	if today := v.Daily[len(v.Daily)-1]; today.Up != 100 || today.Down != 200 {
+		t.Fatalf("today = %+v", today)
+	}
+	if ago := v.Daily[len(v.Daily)-3]; ago.Up != 50 || ago.Down != 0 {
+		t.Fatalf("two days ago = %+v", ago)
+	}
+	plain := adminCall(t, subs, http.MethodPost, e.ts.URL+"/v1/subscription", map[string]any{"sub_token": u.SubToken})
+	mustStatus(t, plain, http.StatusOK)
+	var noDaily struct {
+		Daily []any `json:"daily"`
+	}
+	plain.decode(t, &noDaily)
+	if len(noDaily.Daily) != 0 {
+		t.Fatalf("daily without opt-in: %v", noDaily.Daily)
+	}
 }
 
 func TestSubscriptionLogsWithoutSecrets(t *testing.T) {
