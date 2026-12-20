@@ -153,6 +153,30 @@ func TestDailySelectionUsesTheSameUnitsAsInitialRender(t *testing.T) {
 	}
 }
 
+func TestPageOffersManualImportAndDownloads(t *testing.T) {
+	body := browserGet(newTestServer(&fakeCore{view: okView()}, nil), "sub.example.com", nil).Body.String()
+	apps := between(t, body, `<div class="apps">`, `</div>`+"\n"+`<details class="stores">`)
+	for _, name := range []string{"SimpleXray", "ITG Ray"} {
+		if !strings.Contains(apps, `>`+name+`</button>`) {
+			t.Errorf("missing manual import button for %s", name)
+		}
+	}
+	for _, repo := range []string{"SimpleXray", "ITG_Ray"} {
+		if !strings.Contains(body, `href="https://github.com/IvanTopGaming/`+repo+`/releases"`) {
+			t.Errorf("missing release link for %s", repo)
+		}
+	}
+}
+
+func TestTrafficBarsExposeDateAndUsage(t *testing.T) {
+	body := browserGet(newTestServer(&fakeCore{view: okView()}, nil), "sub.example.com", nil).Body.String()
+	for _, label := range []string{"9 ноя. · 1 ГБ", "10 ноя. · 1,5 ГБ", "11 ноя. · 512 МБ"} {
+		if !strings.Contains(body, `aria-label="`+label+`"`) {
+			t.Errorf("missing accessible traffic label %q", label)
+		}
+	}
+}
+
 func TestQRPreviewScalesWithItsContainer(t *testing.T) {
 	body := browserGet(newTestServer(&fakeCore{view: okView()}, nil), "sub.example.com", nil).Body.String()
 	preview := between(t, body, `class="qrbox"`, `</button>`)
@@ -176,7 +200,7 @@ func TestPageExplainsTheStatus(t *testing.T) {
 	for status, want := range map[string][]string{
 		StatusExpired:         {"Подписка истекла", "Продли подписку"},
 		StatusTrafficExceeded: {"Трафик исчерпан"},
-		StatusHWIDRequired:    {"Активна", "Happ или v2RayTun"},
+		StatusHWIDRequired:    {"Активна", "HWID"},
 		StatusDeviceLimit:     {"Лимит устройств"},
 		StatusTrialUsed:       {"Пробный период использован"},
 		"weird":               {"Доступ закрыт"},

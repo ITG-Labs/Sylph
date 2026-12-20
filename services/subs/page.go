@@ -68,19 +68,21 @@ h2{font-size:21px;font-weight:585;letter-spacing:-.045em}
 .primary{background:var(--primary);color:var(--primary-fg);font-weight:650;text-decoration:none}
 .copy{width:min(100%,260px)}
 #feedback{display:block;min-height:1px;margin-top:8px;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
-.apps{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:12px;font-size:13px}
-.apps a{padding:7px 11px;border:1px solid rgba(255,255,255,.15);border-radius:10px;background:rgba(255,255,255,.05);color:var(--soft-fg);text-decoration:none}
+.apps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:min(100%,260px);gap:8px;margin-top:12px;font-size:13px}
+.apps a,.apps button{padding:7px 8px;border:1px solid rgba(255,255,255,.15);border-radius:10px;background:rgba(255,255,255,.05);color:var(--soft-fg);text-decoration:none;font:inherit;text-align:center;cursor:pointer}
+.apps a:hover,.apps button:hover{background:rgba(255,255,255,.12)}
 .stores{max-width:100%;margin-top:12px;font-size:13px;color:var(--muted)}
 .stores summary{cursor:pointer}
 .stores p{margin-top:8px;line-height:1.9}
-.manual{width:min(100%,260px);margin-top:12px;font-size:13px;color:var(--muted);text-align:left}
+.manual{width:min(100%,260px);margin-top:12px;font-size:13px;color:var(--muted)}
 .manual summary{cursor:pointer}
 .manual input{width:100%;margin-top:8px;padding:10px;border:1px solid var(--border);border-radius:10px;background:rgba(0,0,0,.25);color:var(--fg);font:12px ui-monospace,Menlo,monospace}
 .line{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .seg{display:flex;padding:3px;border-radius:10px;background:rgba(10,9,25,.4)}
 .seg button{padding:5px 9px;border:0;border-radius:8px;background:none;color:#c6c1d7;font:inherit;font-size:12px;cursor:pointer}
 .seg button[aria-pressed=true]{background:rgba(255,255,255,.16);color:#fff}
-.plot{display:flex;align-items:stretch;gap:3px;height:90px;margin-top:18px;border-bottom:1px solid var(--border);background:repeating-linear-gradient(to top,transparent 0 29px,rgba(255,255,255,.05) 29px 30px)}
+.plot{position:relative;display:flex;align-items:stretch;gap:3px;height:90px;margin-top:18px;border-bottom:1px solid var(--border);background:repeating-linear-gradient(to top,transparent 0 29px,rgba(255,255,255,.05) 29px 30px)}
+.tip{position:absolute;z-index:1;pointer-events:none;white-space:nowrap;transform:translateY(calc(-100% - 6px));padding:5px 9px;border:1px solid var(--rim);border-radius:9px;background:#28263e;box-shadow:0 4px 14px #0005;font-size:12px;font-weight:550}
 .bar{flex:1;min-width:0;display:flex;align-items:flex-end;justify-content:center;padding:0 1px;border:0;background:none;cursor:pointer}
 .bar svg{display:block;width:100%;max-width:32px;border-radius:4px 4px 0 0;background:linear-gradient(#b6a1ff,#7664cc);opacity:.69}
 .bar[aria-pressed=true] svg,.bar:hover svg{background:linear-gradient(#c7f6ff,#7cb7de);opacity:1}
@@ -116,8 +118,7 @@ header{padding:17px 0 14px}
 .qrbox{grid-column:2;grid-row:1/3;width:100%;margin:0;padding:6px}
 .copy,.manual,#feedback,.apps,.stores{grid-column:1/-1}
 .copy{width:100%;margin-top:14px}
-.apps{justify-content:flex-start}
-.manual{width:100%}
+.apps,.manual{width:100%}
 .plot{gap:2px}
 .bar{padding:0}
 }
@@ -129,18 +130,32 @@ var page=document.getElementById("page");
 var link=page?page.getAttribute("data-link")||"":"";
 var copy=document.querySelector(".copy");
 var feedback=document.getElementById("feedback");
-if(copy){
-copy.addEventListener("click",function(){
-function done(ok){copy.textContent=ok?"Скопировано ✓":"Скопировать ссылку";if(feedback)feedback.textContent=ok?"Ссылка скопирована":link}
+function copyLink(app){
+function done(ok){
+copy.textContent=ok?"Скопировано ✓":"Скопировать ссылку";
+feedback.textContent=ok?"Ссылка скопирована":"Скопируй ссылку вручную: "+link;
+if(app)feedback.textContent+=". В "+app+" выбери «Подписки» → «Добавить подписку» и вставь ссылку.";
+}
 function fallback(){var t=document.createElement("textarea");t.value=link;t.style.position="fixed";t.style.opacity="0";document.body.appendChild(t);t.select();var ok=false;try{ok=document.execCommand("copy")}catch(e){}t.remove();done(ok)}
 if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(link).then(function(){done(true)},fallback)}else{fallback()}
-})}
+}
+if(copy)copy.addEventListener("click",function(){copyLink()});
+document.querySelectorAll(".apps button").forEach(function(b){b.addEventListener("click",function(){copyLink(b.textContent)})});
 var dialog=document.querySelector("dialog");
 var qr=document.querySelector(".qrbox");
 if(dialog&&qr&&typeof dialog.showModal==="function"){qr.addEventListener("click",function(){dialog.showModal()});dialog.querySelector(".close").addEventListener("click",function(){dialog.close()})}
 var plot=document.querySelector(".plot");
 if(!plot)return;
-var bars=Array.prototype.slice.call(plot.children);
+var bars=Array.prototype.slice.call(plot.querySelectorAll(".bar"));
+var tip=plot.querySelector(".tip");
+function hideTip(){tip.hidden=true}
+function showTip(bar){
+tip.textContent=bar.getAttribute("aria-label");
+tip.hidden=false;
+var x=bar.offsetLeft+(bar.offsetWidth-tip.offsetWidth)/2;
+tip.style.left=Math.max(0,Math.min(x,plot.clientWidth-tip.offsetWidth))+"px";
+tip.style.top=(bar.offsetHeight-bar.firstElementChild.getBoundingClientRect().height)+"px";
+}
 var segs=Array.prototype.slice.call(document.querySelectorAll(".seg button"));
 var ends=document.querySelectorAll(".ends span");
 var detail=document.querySelector(".detail");
@@ -160,6 +175,7 @@ var sum=document.createElement("span");sum.textContent=bar.dataset.text;
 detail.appendChild(name);detail.appendChild(sum);
 }
 function render(n){
+hideTip();
 range=n;scale();
 segs.forEach(function(b){b.setAttribute("aria-pressed",String(+b.dataset.days===n))});
 bars.forEach(function(b,i){var old=i<bars.length-n;b.classList.toggle("old",old);b.tabIndex=old?-1:0});
@@ -167,7 +183,15 @@ var vis=visible();
 if(vis.length){if(ends.length>1){ends[0].textContent=vis[0].dataset.label;ends[1].textContent=vis[vis.length-1].dataset.label}select(vis[vis.length-1])}
 }
 segs.forEach(function(b){b.addEventListener("click",function(){render(+b.dataset.days)})});
-bars.forEach(function(b){b.addEventListener("click",function(){select(b)})});
+bars.forEach(function(b){
+b.addEventListener("mouseenter",function(){showTip(b)});
+b.addEventListener("mouseleave",hideTip);
+b.addEventListener("focus",function(){showTip(b)});
+b.addEventListener("blur",hideTip);
+b.addEventListener("click",function(){select(b)});
+});
+document.addEventListener("keydown",function(e){if(e.key==="Escape")hideTip()});
+window.addEventListener("resize",hideTip);
 render(7);
 })();
 `
@@ -218,7 +242,7 @@ const pageHTML = `<!doctype html>
 <button class="soft copy" type="button">Скопировать ссылку</button>
 <small id="feedback" role="status"></small>
 {{- if .Apps}}
-<div class="apps">{{range .Apps}}<a href="{{.Deep}}">{{.Name}}</a>{{end}}</div>
+<div class="apps">{{range .Apps}}{{if .Deep}}<a href="{{.Deep}}">{{.Name}}</a>{{else}}<button type="button" title="Скопировать ссылку для {{.Name}}">{{.Name}}</button>{{end}}{{end}}</div>
 <details class="stores"><summary>Нет приложения?</summary><p>{{range $i, $a := .Apps}}{{if $i}}<br>{{end}}<b>{{$a.Name}}:</b> {{range $j, $s := $a.Stores}}{{if $j}} · {{end}}<a href="{{$s.URL}}">{{$s.Name}}</a>{{end}}{{end}}</p></details>
 {{- end}}
 <details class="manual"><summary>Показать ссылку</summary><input id="link" readonly value="{{.Link}}" aria-label="Ссылка подписки" spellcheck="false"></details>
@@ -229,8 +253,9 @@ const pageHTML = `<!doctype html>
 <div class="line"><h2>Трафик по дням</h2><div class="seg" aria-label="Период"><button type="button" data-days="7" aria-pressed="true">7 дн.</button><button type="button" data-days="30" aria-pressed="false">30 дн.</button></div></div>
 <div class="plot" role="group" aria-label="Выбрать день">
 {{- range .Bars}}
-<button class="bar{{if .Old}} old{{end}}" type="button" data-label="{{.Label}}" data-bytes="{{.Bytes}}" data-text="{{.Text}}" aria-label="{{.Label}}" aria-pressed="{{if .Selected}}true{{else}}false{{end}}"{{if .Old}} tabindex="-1"{{end}}><svg height="{{.Percent}}%" aria-hidden="true"></svg></button>
+<button class="bar{{if .Old}} old{{end}}" type="button" data-label="{{.Label}}" data-bytes="{{.Bytes}}" data-text="{{.Text}} за день" aria-label="{{.Label}} · {{.Text}}" aria-pressed="{{if .Selected}}true{{else}}false{{end}}"{{if .Old}} tabindex="-1"{{end}}><svg height="{{.Percent}}%" aria-hidden="true"></svg></button>
 {{- end}}
+<span class="tip" role="tooltip" hidden></span>
 </div>
 <div class="ends"><span>{{.FirstDay}}</span><span>{{.LastDay}}</span></div>
 <div class="detail"><b>{{.LastDay}}</b><span>{{.LastText}}</span></div>
@@ -279,6 +304,12 @@ var pageApps = []app{
 	{Name: "v2RayTun", Scheme: "v2raytun://import/", Stores: []store{
 		{"App Store", "https://apps.apple.com/app/id6476628951"},
 		{"Google Play", "https://play.google.com/store/apps/details?id=com.v2raytun.android"},
+	}},
+	{Name: "SimpleXray", Stores: []store{
+		{"Android (APK)", "https://github.com/IvanTopGaming/SimpleXray/releases"},
+	}},
+	{Name: "ITG Ray", Stores: []store{
+		{"Windows и Linux", "https://github.com/IvanTopGaming/ITG_Ray/releases"},
 	}},
 }
 
@@ -406,7 +437,7 @@ func (s *Server) pageData(view *View, link string) pageData {
 		d.StatusKind, d.Status = "ok", "Активна"
 	case StatusHWIDRequired:
 		d.StatusKind, d.Status = "ok", "Активна"
-		d.Hint = "Подключение — только в Happ или v2RayTun: тариф проверяет устройство."
+		d.Hint = "Тариф проверяет устройство. Разреши приложению передавать идентификатор устройства (HWID)."
 	case StatusExpired:
 		d.StatusKind, d.Status = "bad", "Подписка истекла"
 		d.Hint = "Продли подписку, чтобы вернуть доступ."
@@ -426,7 +457,11 @@ func (s *Server) pageData(view *View, link string) pageData {
 	if link != "" {
 		d.QR = qrDataURL(link)
 		for _, a := range pageApps {
-			d.Apps = append(d.Apps, pageApp{Name: a.Name, Deep: template.URL(a.Scheme + link), Stores: a.Stores})
+			entry := pageApp{Name: a.Name, Stores: a.Stores}
+			if a.Scheme != "" {
+				entry.Deep = template.URL(a.Scheme + link)
+			}
+			d.Apps = append(d.Apps, entry)
 		}
 	}
 	if view.Status == StatusExpired {
@@ -472,7 +507,7 @@ func pageBars(days []DayTraffic) ([]pageBar, string, string, string) {
 	var maxBytes int64
 	for _, day := range days {
 		bytes := sumBytes(day.Up, day.Down)
-		bars = append(bars, pageBar{Label: dayLabel(day.Day), Bytes: bytes, Text: formatBytes(bytes) + " за день"})
+		bars = append(bars, pageBar{Label: dayLabel(day.Day), Bytes: bytes, Text: formatBytes(bytes)})
 		maxBytes = max(maxBytes, bytes)
 	}
 	for i := range bars {
@@ -484,7 +519,7 @@ func pageBars(days []DayTraffic) ([]pageBar, string, string, string) {
 	last := bars[len(bars)-1]
 	bars[len(bars)-1].Selected = true
 	firstVisible := max(len(bars)-7, 0)
-	return bars, bars[firstVisible].Label, last.Label, last.Text
+	return bars, bars[firstVisible].Label, last.Label, last.Text + " за день"
 }
 
 func dayLabel(day string) string {
