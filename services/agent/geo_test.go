@@ -295,18 +295,35 @@ func TestGeoKeepsTheOldBaseWhenTagsOfTheRulesAreGone(t *testing.T) {
 }
 
 func TestGeoKeepsOldFileOnInvalidRecord(t *testing.T) {
+	invalidRegex, err := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{{
+		Code:   "RU",
+		Domain: []*geodata.Domain{{Type: geodata.Domain_Regex, Value: "["}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	v1 := siteDat(t, "example.ru")
-	srv := newGeoServer(t, map[string][]byte{"ru.dat": v1})
-	g := testGeo(t, srv)
-	geo := &SyncGeo{Generation: 1, Sources: []GeoSource{{Name: "ru", Kind: "domain", URL: srv.URL + "/ru.dat?token=SECRET"}}}
-	g.Ensure(t.Context(), geo, nil)
-	srv.files["ru.dat"] = append(siteDat(t, "new.example"), siteDatCode(t, "EMPTY", "")...)
-	geo.Generation++
-	g.Ensure(t.Context(), geo, nil)
-	got, err := os.ReadFile(g.path("ru"))
-	st := g.Status()["ru"]
-	if err != nil || !bytes.Equal(got, v1) || st.SHA256 != sumOf(v1) || st.Error == "" || strings.Contains(st.Error, "SECRET") {
-		t.Fatalf("bad refresh: %v, %+v", err, st)
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"empty domain", append(siteDat(t, "new.example"), siteDatCode(t, "EMPTY", "")...)},
+		{"invalid regex", invalidRegex},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newGeoServer(t, map[string][]byte{"ru.dat": v1})
+			g := testGeo(t, srv)
+			geo := &SyncGeo{Generation: 1, Sources: []GeoSource{{Name: "ru", Kind: "domain", URL: srv.URL + "/ru.dat?token=SECRET"}}}
+			g.Ensure(t.Context(), geo, nil)
+			srv.files["ru.dat"] = tc.data
+			geo.Generation++
+			g.Ensure(t.Context(), geo, nil)
+			got, err := os.ReadFile(g.path("ru"))
+			st := g.Status()["ru"]
+			if err != nil || !bytes.Equal(got, v1) || st.SHA256 != sumOf(v1) || st.Error == "" || strings.Contains(st.Error, "SECRET") {
+				t.Fatalf("bad refresh: %v, %+v", err, st)
+			}
+		})
 	}
 }
 

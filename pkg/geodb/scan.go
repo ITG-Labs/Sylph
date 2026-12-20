@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -205,14 +206,16 @@ func validCIDR(buf []byte) bool {
 }
 
 func scanDomain(buf []byte) (string, bool) {
-	var value bool
+	var typ uint64
+	var value []byte
 	var attrs []string
 	for len(buf) > 0 {
 		f := next(&buf)
 		switch {
 		case f.num == 1 && f.typ == protowire.VarintType && f.v <= 3:
+			typ = f.v
 		case f.num == 2 && f.text():
-			value = true
+			value = f.b
 		case f.num == 3 && f.typ == protowire.BytesType:
 			key := attributeKey(f.b)
 			if key == "" {
@@ -223,8 +226,13 @@ func scanDomain(buf []byte) (string, bool) {
 			return "", false
 		}
 	}
+	if typ == 1 {
+		if _, err := regexp.Compile(string(value)); err != nil {
+			return "", false
+		}
+	}
 	slices.Sort(attrs)
-	return strings.Join(slices.Compact(attrs), "@"), value
+	return strings.Join(slices.Compact(attrs), "@"), len(value) != 0
 }
 
 func attributeKey(buf []byte) string {

@@ -78,3 +78,20 @@ func TestScanGeo(t *testing.T) {
 		t.Errorf("unexpected IP catalog: %+v", ips)
 	}
 }
+
+func TestScanGeoRegex(t *testing.T) {
+	valid := message(2, number(1, 1), message(2, []byte(`^example\.org$`)))
+	sites := scanData(t, "domain", entry("RU", valid, domain("[")))
+	if sites.Categories["ru"].Count != 2 {
+		t.Fatal("expected a valid regex and a literal substring")
+	}
+
+	invalid := message(2, message(2, []byte("[")), number(1, 1))
+	path := filepath.Join(t.TempDir(), "geosite.dat")
+	if err := os.WriteFile(path, entry("RU", valid, invalid), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Scan("domain", path); err == nil {
+		t.Fatal("accepted invalid regex with value before type")
+	}
+}
