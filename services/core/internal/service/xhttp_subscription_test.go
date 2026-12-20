@@ -99,6 +99,34 @@ func TestSubscriptionHidesXHTTPFromOldSubsAndOldAgents(t *testing.T) {
 	}
 }
 
+func TestCascadeSkipsLegacySelfsteal(t *testing.T) {
+	f := setupCascade(t)
+	ctx := context.Background()
+	list, err := f.svc.store.ListNodeInbounds(ctx, f.y.ID)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("exit inbounds: %v, %v", list, err)
+	}
+	old := list[0]
+	old.Tag = "a-local"
+	spec, err := SpecOf(&old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Reality.Dest = "selfsteal"
+	spec.Reality.ServerNames = []string{"old.example.com"}
+	legacy, err := modelOf(f.y.ID, &spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.store.CreateInbound(ctx, legacy, nil); err != nil {
+		t.Fatal(err)
+	}
+	proxy, problem, err := f.svc.cascadeTarget(ctx, f.x.ID, f.y.ID)
+	if err != nil || proxy == nil || proxy.SNI != "www.microsoft.com" {
+		t.Fatalf("cascade target = %+v, problem = %q, err = %v", proxy, problem, err)
+	}
+}
+
 func TestCascadeGoesOnlyToTCPReality(t *testing.T) {
 	f := setupCascade(t)
 	ctx := context.Background()

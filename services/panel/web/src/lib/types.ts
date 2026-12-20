@@ -268,8 +268,6 @@ export interface Node {
   last_sync_at: string | null
   agent_per_inbound: boolean
   agent_xhttp: boolean
-  agent_selfsteal: boolean
-  agent_tcp_selfsteal: boolean
   tls_status: Record<string, CertStatus> | null
   status: NodeStatus
   inbounds: number

@@ -322,7 +322,7 @@ func (s *Store) listNodeKeys(ctx context.Context, nodeID int64, everyInbound boo
 		     WHERE NOT EXISTS (SELECT 1 FROM spent WHERE spent.period_id = cur.id AND spent.pool = pi.pool))
 		 SELECT uk.uuid, o.plan_id, COALESCE(na.ip, ''), array_agg(i.tag ORDER BY i.tag)
 		 FROM open o
-		 JOIN node_inbounds i ON i.id = o.inbound_id
+		 JOIN active_node_inbounds i ON i.id = o.inbound_id
 		 JOIN users u ON u.id = o.user_id
 		 JOIN user_keys uk ON uk.user_id = u.id
 		 JOIN plans p ON p.id = o.plan_id
@@ -330,7 +330,7 @@ func (s *Store) listNodeKeys(ctx context.Context, nodeID int64, everyInbound boo
 		 LEFT JOIN node_addresses na ON na.id = aa.address_id AND na.status = 'ok'
 		 WHERE u.status = 'active' AND uk.revoked_at IS NULL
 		 GROUP BY uk.uuid, o.plan_id, na.ip
-		 HAVING NOT $2 OR count(*) FILTER (WHERE i.transport = 'tcp') = (SELECT count(*) FROM node_inbounds WHERE node_id = $1 AND transport = 'tcp')
+		 HAVING NOT $2 OR count(*) FILTER (WHERE i.transport = 'tcp') = (SELECT count(*) FROM active_node_inbounds WHERE node_id = $1 AND transport = 'tcp')
 		 ORDER BY uk.uuid`,
 		nodeID, everyInbound)
 	if err != nil {

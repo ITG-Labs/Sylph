@@ -33,8 +33,110 @@ func TestApplyMigrations(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name <> 'schema_migrations'`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 39 {
-		t.Fatalf("tables = %d, want 39", count)
+	if count != 41 {
+		t.Fatalf("tables = %d, want 41", count)
+	}
+}
+
+func TestMigration028KeepsSelfstealAndRefreshesAffectedNodes(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	m, closeDB, err := newMigrator(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeDB()
+	if err := m.Migrate(27); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO nodes (cert_cn, name) VALUES ('source','source'), ('target','target'), ('other','other');
+		INSERT INTO node_links (from_node_id, to_node_id, key_uuid)
+			SELECT a.id, b.id, 'link' FROM nodes a, nodes b WHERE a.name='source' AND b.name='target';
+		INSERT INTO node_inbounds (node_id, tag, port, protocol, transport, security, settings)
+			SELECT id, 'local', 443, 'vless', 'tcp', 'reality', '{"dest":"selfsteal","private_key":"keep","server_names":["local.example.com"],"short_ids":["ab12"]}'
+			FROM nodes WHERE name='target';
+		INSERT INTO location_groups (name) VALUES ('legacy');
+		INSERT INTO group_inbounds (group_id, inbound_id)
+			SELECT g.id, i.id FROM location_groups g, node_inbounds i WHERE g.name='legacy';
+		INSERT INTO plans (name, price_rub, period_days, location_group_id)
+			SELECT 'legacy', 100, 30, id FROM location_groups WHERE name='legacy';
+		INSERT INTO plan_pools (plan_id, position, name) SELECT id, 0, 'saved' FROM plans WHERE name='legacy';
+		INSERT INTO plan_pool_inbounds (plan_id, pool_id, inbound_id)
+			SELECT pp.plan_id, pp.id, i.id FROM plan_pools pp, node_inbounds i WHERE pp.name='saved';
+		UPDATE nodes SET users_version=42, agent_selfsteal=true, agent_tcp_selfsteal=true`); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() string {
+		t.Helper()
+		var saved string
+		err := pool.QueryRow(ctx, `
+			SELECT jsonb_build_array(i.id, i.settings, pi.plan_id, pi.pool_id, l.from_node_id, l.to_node_id, l.key_uuid)::text
+			FROM node_inbounds i JOIN plan_inbounds pi ON pi.inbound_id=i.id
+			JOIN node_links l ON l.to_node_id=i.node_id WHERE i.tag='local' AND pi.pool_id IS NOT NULL`).Scan(&saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return saved
+	}
+	before := snapshot()
+	if err := m.Steps(1); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot() != before {
+		t.Fatal("upgrade changed the saved inbound, pool or cascade")
+	}
+	var changed []string
+	if err := pool.QueryRow(ctx, `SELECT ARRAY(SELECT name FROM nodes WHERE users_version <> 42 ORDER BY name)`).Scan(&changed); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(changed, []string{"source", "target"}) {
+		t.Fatalf("nodes requesting a fresh sync: %v", changed)
+	}
+	var advertised bool
+	if err := pool.QueryRow(ctx, `SELECT bool_or(agent_selfsteal OR agent_tcp_selfsteal) FROM nodes`).Scan(&advertised); err != nil || advertised {
+		t.Fatalf("v0.6.0 rollback: advertised = %v, err = %v", advertised, err)
+	}
+	if err := m.Steps(-1); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot() != before {
+		t.Fatal("rollback changed the saved inbound, pool or cascade")
+	}
+	if !columnExists(t, pool, "nodes", "agent_selfsteal") || !columnExists(t, pool, "nodes", "agent_tcp_selfsteal") {
+		t.Fatal("rollback lost capability columns")
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStartupAfterBinaryRollbackRefreshesLegacyNodesOnce(t *testing.T) {
+	pool := TestMigratedPool(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO nodes (cert_cn, name) VALUES ('source','source'), ('target','target');
+		INSERT INTO node_links (from_node_id, to_node_id, key_uuid)
+			SELECT a.id, b.id, 'link' FROM nodes a, nodes b WHERE a.name='source' AND b.name='target';
+		INSERT INTO node_inbounds (node_id, tag, port, protocol, transport, security, settings)
+			SELECT id, 'local', 443, 'vless', 'tcp', 'reality', '{"dest":"selfsteal"}'
+			FROM nodes WHERE name='target';
+		UPDATE nodes SET users_version=42, agent_selfsteal=(name='target')`); err != nil {
+		t.Fatal(err)
+	}
+	var versions []int64
+	for range 2 {
+		if err := ApplyMigrations(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
+		var got []int64
+		if err := pool.QueryRow(ctx, `SELECT array_agg(users_version ORDER BY id) FROM nodes WHERE NOT agent_selfsteal`).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || slices.Contains(got, 42) || versions != nil && !slices.Equal(versions, got) {
+			t.Fatalf("versions = %v, previous = %v", got, versions)
+		}
+		versions = got
 	}
 }
 

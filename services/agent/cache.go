@@ -6,20 +6,46 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/ITG-Labs/sylph/pkg/noderoute"
 )
 
 type Cache struct {
-	TCPSelfsteal bool               `json:"tcp_selfsteal"`
-	Version      int64              `json:"version"`
-	PerInbound   bool               `json:"per_inbound"`
-	XHTTP        bool               `json:"xhttp"`
-	Users        []SyncUser         `json:"users"`
-	Inbounds     []Inbound          `json:"inbounds"`
-	Routing      *noderoute.Profile `json:"routing,omitempty"`
-	ServiceKeys  []string           `json:"service_keys,omitempty"`
-	Geo          *SyncGeo           `json:"geo,omitempty"`
+	Version     int64              `json:"version"`
+	PerInbound  bool               `json:"per_inbound"`
+	XHTTP       bool               `json:"xhttp"`
+	Users       []SyncUser         `json:"users"`
+	Inbounds    []Inbound          `json:"inbounds"`
+	Routing     *noderoute.Profile `json:"routing,omitempty"`
+	ServiceKeys []string           `json:"service_keys,omitempty"`
+	Geo         *SyncGeo           `json:"geo,omitempty"`
+}
+
+func (c *Cache) removeRetiredInbounds() bool {
+	retired := make(map[string]bool)
+	c.Inbounds = slices.DeleteFunc(c.Inbounds, func(in Inbound) bool {
+		if in.Reality == nil || in.Reality.Dest != "selfsteal" {
+			return false
+		}
+		retired[in.Tag] = true
+		return true
+	})
+	if len(retired) == 0 {
+		return false
+	}
+	users := c.Users[:0]
+	for _, u := range c.Users {
+		if len(u.Inbounds) > 0 {
+			u.Inbounds = slices.DeleteFunc(u.Inbounds, func(tag string) bool { return retired[tag] })
+			if len(u.Inbounds) == 0 {
+				continue
+			}
+		}
+		users = append(users, u)
+	}
+	c.Users = users
+	return true
 }
 
 func LoadCache(path string) (*Cache, error) {

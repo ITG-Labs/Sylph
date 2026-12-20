@@ -18,7 +18,7 @@ func (s *Store) CreateSubscription(ctx context.Context, sub *model.Subscription)
 	).Scan(&sub.ID, &sub.CreatedAt)
 }
 
-const poolRelevance = `rel AS MATERIALIZED (SELECT DISTINCT plan_id, pool FROM plan_inbounds)`
+const poolRelevance = `rel AS MATERIALIZED (SELECT DISTINCT plan_id, pool FROM active_plan_inbounds)`
 
 func poolCounts(plan, pool string) string {
 	return `(EXISTS (SELECT 1 FROM rel WHERE rel.plan_id = ` + plan + ` AND rel.pool = COALESCE(` + pool + `, 0))
@@ -44,7 +44,7 @@ func (s *Store) GetActiveSubscription(ctx context.Context, userID int64) (*model
 		`WITH `+poolRelevance+`
 		 SELECT s.id, s.user_id, s.plan_id, s.starts_at, s.expires_at, s.canceled, s.traffic_used_bytes, s.created_at,
 		        (SELECT max(q.expires_at) FROM subscriptions q WHERE q.user_id = s.user_id AND NOT q.canceled AND q.expires_at > now()),
-		        period_exhausted(s.id), `+mainIdle("s.plan_id")+`, `+periodPools("s")+`
+		        active_period_exhausted(s.id), `+mainIdle("s.plan_id")+`, `+periodPools("s")+`
 		 FROM subscriptions s JOIN plans p ON p.id = s.plan_id
 		 WHERE s.user_id = $1 AND NOT s.canceled AND s.starts_at <= now() AND s.expires_at > now()
 		 ORDER BY s.starts_at DESC, s.id DESC LIMIT 1`, userID)
@@ -141,7 +141,7 @@ func applyPaymentTx(ctx context.Context, tx pgx.Tx, userID int64, planID int64, 
 
 func lockTimeline(ctx context.Context, tx pgx.Tx, userID int64, now time.Time) ([]period, error) {
 	rows, err := tx.Query(ctx,
-		`SELECT s.id, s.plan_id, s.starts_at, s.expires_at, period_exhausted(s.id)
+		`SELECT s.id, s.plan_id, s.starts_at, s.expires_at, active_period_exhausted(s.id)
 		 FROM subscriptions s
 		 WHERE s.user_id = $1 AND NOT s.canceled AND s.expires_at > $2
 		 ORDER BY s.starts_at, s.id FOR UPDATE`, userID, now)

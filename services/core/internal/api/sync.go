@@ -92,10 +92,8 @@ func (s *Server) handleSyncUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caps := service.AgentCaps{
-		PerInbound:   body.PerInbound,
-		XHTTP:        body.XHTTP,
-		Selfsteal:    r.Header.Get("X-Sylph-Selfsteal") == "1",
-		TCPSelfsteal: r.Header.Get("X-Sylph-TCP-Selfsteal") == "1",
+		PerInbound: body.PerInbound,
+		XHTTP:      body.XHTTP,
 	}
 	resp, err := s.svc.SyncNodeUsers(r.Context(), cn, body.KnownVersion, caps)
 	if err != nil {

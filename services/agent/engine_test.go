@@ -243,7 +243,7 @@ func TestXrayRestartReappliesUsers(t *testing.T) {
 func TestLoadStateRestoresUsersAndInboundsWithoutTouchingXray(t *testing.T) {
 	fx := newFakeXray()
 	cachePath := filepath.Join(t.TempDir(), "c.json")
-	if err := SaveCache(cachePath, &Cache{Version: 9, PerInbound: true, XHTTP: true, TCPSelfsteal: true, Users: users("cached-user"), Inbounds: mainIn}); err != nil {
+	if err := SaveCache(cachePath, &Cache{Version: 9, PerInbound: true, XHTTP: true, Users: users("cached-user"), Inbounds: mainIn}); err != nil {
 		t.Fatal(err)
 	}
 	e := deadEngine(t, fx, cachePath)
@@ -261,6 +261,49 @@ func TestLoadStateRestoresUsersAndInboundsWithoutTouchingXray(t *testing.T) {
 	}
 	if !fx.hasUser("main", "cached-user") {
 		t.Fatal("cached user not applied")
+	}
+}
+
+func TestLoadStateDropsSelfstealAndForcesFullSync(t *testing.T) {
+	for _, keep := range [][]Inbound{{}, mainIn} {
+		path := filepath.Join(t.TempDir(), "cache.json")
+		old := testInbound("local")
+		old.Reality.Dest = "selfsteal"
+		cache := &Cache{Version: 9, PerInbound: true, XHTTP: true, Inbounds: append([]Inbound{old}, keep...)}
+		if err := SaveCache(path, cache); err != nil {
+			t.Fatal(err)
+		}
+		e := deadEngine(t, newFakeXray(), path)
+		if err := e.LoadState(path); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(e.Inbounds(), keep) || e.version != -1 {
+			t.Fatalf("cached inbounds = %+v, version = %d", e.Inbounds(), e.version)
+		}
+	}
+}
+
+func TestLoadStateRemovesOnlyRetiredKeyAssignments(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.json")
+	in := testInbounds("main", "old", "other")
+	in[1].Reality.Dest = "selfsteal"
+	cache := &Cache{Version: 9, PerInbound: true, XHTTP: true, Inbounds: in, Users: []SyncUser{
+		{UUID: "old-only", PlanID: 1, Inbounds: []string{"old"}},
+		{UUID: "both", PlanID: 1, Inbounds: []string{"old", "main"}},
+		{UUID: "legacy"},
+	}}
+	if err := SaveCache(path, cache); err != nil {
+		t.Fatal(err)
+	}
+	e := deadEngine(t, newFakeXray(), path)
+	if err := e.LoadState(path); err != nil {
+		t.Fatal(err)
+	}
+	if e.ActiveUsers()["old-only"] || !reflect.DeepEqual(e.PlanUsers()[1], []string{userEmail("both", "main")}) {
+		t.Fatalf("cached access: %+v, plan users: %+v", e.ActiveUsers(), e.PlanUsers())
+	}
+	if got := e.desiredOn("other"); len(got) != 1 || got[userEmail("legacy", "other")] != "legacy" {
+		t.Fatalf("access on other: %+v", got)
 	}
 }
 

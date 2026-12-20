@@ -45,7 +45,12 @@ type MigrationStatus struct {
 }
 
 func ApplyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
-	return applyMigrations(ctx, pool, migrationsFS, "migrations")
+	if err := applyMigrations(ctx, pool, migrationsFS, "migrations"); err != nil {
+		return err
+	}
+	_, err := pool.Exec(ctx, `SELECT retire_selfsteal() WHERE EXISTS (
+		SELECT 1 FROM nodes WHERE agent_selfsteal OR agent_tcp_selfsteal)`)
+	return err
 }
 
 func applyMigrations(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir string) error {

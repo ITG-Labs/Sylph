@@ -197,7 +197,7 @@ func (s *Store) UserCard(ctx context.Context, userID int64) (*UserCard, error) {
 }
 
 var periodRowColumns = `s.id, s.user_id, s.plan_id, s.starts_at, s.expires_at, s.canceled, s.traffic_used_bytes, s.created_at, p.name, pay.payment_id,
-	period_exhausted(s.id), ` + mainIdle("s.plan_id") + `, ` + periodPools("s")
+	active_period_exhausted(s.id), ` + mainIdle("s.plan_id") + `, ` + periodPools("s")
 
 const periodRowFrom = ` FROM subscriptions s JOIN plans p ON p.id = s.plan_id LEFT JOIN payments pay ON pay.period_id = s.id`
 

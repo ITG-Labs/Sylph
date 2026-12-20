@@ -41,12 +41,12 @@ export function kindOf(ib: Pick<Inbound, "transport" | "security">): InboundKind
   return "reality-tcp"
 }
 
-export function agentKnowsXHTTP(n: Pick<Node, "last_sync_at" | "agent_xhttp">): boolean {
-  return !n.last_sync_at || n.agent_xhttp
+export function needsRealitySetup(ib?: Pick<Inbound, "reality">): boolean {
+  return ib?.reality?.dest === "selfsteal"
 }
 
-export function agentKnowsSelfsteal(n: Pick<Node, "last_sync_at" | "agent_selfsteal" | "agent_tcp_selfsteal">, transport: string): boolean {
-  return !n.last_sync_at || (n.agent_selfsteal && (transport !== "tcp" || n.agent_tcp_selfsteal))
+export function agentKnowsXHTTP(n: Pick<Node, "last_sync_at" | "agent_xhttp">): boolean {
+  return !n.last_sync_at || n.agent_xhttp
 }
 
 export function olderThan(version: string | null | undefined, min: string): boolean {

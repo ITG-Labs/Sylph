@@ -126,11 +126,7 @@ func Normalize(s *Spec) error {
 	if s.Reality == nil {
 		return fieldErr("reality", "is required for security reality")
 	}
-	if s.Reality.Dest == "selfsteal" {
-		if len(s.Reality.ServerNames) != 1 || !netaddr.PublicHost(strings.ToLower(s.Reality.ServerNames[0])) {
-			return fieldErr("reality.dest", "selfsteal requires one public domain")
-		}
-	} else if err := normalizeDest(s.Reality); err != nil {
+	if err := normalizeDest(s.Reality); err != nil {
 		return err
 	}
 	return normalizeReality(s.Reality)

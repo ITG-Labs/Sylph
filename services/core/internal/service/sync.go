@@ -70,7 +70,7 @@ func (s *Service) SyncNodeUsers(ctx context.Context, nodeCN string, knownVersion
 }
 
 func (s *Service) syncResponse(ctx context.Context, node *model.Node, knownVersion int64, caps AgentCaps) (*SyncResponse, error) {
-	if node.UsersVersion == knownVersion && node.AgentXHTTP == caps.XHTTP && node.AgentSelfsteal == caps.Selfsteal && node.AgentTCPSelfsteal == caps.TCPSelfsteal {
+	if node.UsersVersion == knownVersion && node.AgentXHTTP == caps.XHTTP {
 		return &SyncResponse{Version: node.UsersVersion}, nil
 	}
 	perInbound := caps.PerInbound
@@ -90,7 +90,7 @@ func (s *Service) syncResponse(ctx context.Context, node *model.Node, knownVersi
 		}
 		nodeUsers = append(nodeUsers, u)
 	}
-	stored, err := s.store.ListNodeInbounds(ctx, node.ID)
+	stored, err := s.store.ListActiveNodeInbounds(ctx, node.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -99,9 +99,6 @@ func (s *Service) syncResponse(ctx context.Context, node *model.Node, knownVersi
 		spec, err := SpecOf(&stored[i])
 		if err != nil {
 			return nil, err
-		}
-		if spec.Reality != nil && spec.Reality.Dest == "selfsteal" && (!caps.Selfsteal || spec.Transport == inbound.TransportTCP && !caps.TCPSelfsteal) {
-			continue
 		}
 		if spec.Transport != inbound.TransportTCP && !caps.XHTTP {
 			continue
