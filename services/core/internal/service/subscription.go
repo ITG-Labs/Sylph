@@ -60,6 +60,7 @@ type SubscriptionView struct {
 	Status            string             `json:"status"`
 	TrafficUsedBytes  int64              `json:"traffic_used_bytes"`
 	TrafficLimitBytes *int64             `json:"traffic_limit_bytes"`
+	RemainingBytes    *int64             `json:"traffic_remaining_bytes,omitempty"`
 	ExpiresAt         *time.Time         `json:"expires_at"`
 	Connections       []Connection       `json:"connections"`
 	Daily             []store.DayTraffic `json:"daily,omitempty"`
@@ -120,6 +121,13 @@ func (s *Service) subscriptionView(ctx context.Context, u *model.User, req Subsc
 	view.ExpiresAt = sub.PaidUntil
 	view.TrafficUsedBytes, view.TrafficLimitBytes = TrafficTotals(sub)
 	if req.Daily {
+		if view.TrafficLimitBytes != nil {
+			var remaining int64
+			for _, pool := range sub.Pools {
+				remaining = satSum(remaining, max(*pool.TrafficLimitBytes-pool.UsedBytes, 0))
+			}
+			view.RemainingBytes = &remaining
+		}
 		daily, err := s.store.UserDailyTraffic(ctx, u.ID, trafficHistoryDays)
 		if err != nil {
 			s.log.LogAttrs(ctx, slog.LevelWarn, "daily_traffic_unavailable",

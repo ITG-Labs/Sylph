@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"image/png"
 	"math"
 	"net/http"
@@ -129,6 +130,29 @@ func TestTrafficGraphicsRespectCSP(t *testing.T) {
 	}
 }
 
+func TestPageShowsQuotaLeftAfterOnePoolOverruns(t *testing.T) {
+	var v View
+	if err := json.Unmarshal([]byte(`{"status":"ok","traffic_limit_bytes":214748364800,"traffic_used_bytes":214748364800,"traffic_remaining_bytes":10737418240}`), &v); err != nil {
+		t.Fatal(err)
+	}
+	body := browserGet(newTestServer(&fakeCore{view: &v}, nil), "sub.example.com", nil).Body.String()
+	card := between(t, body, `class="card traffic"`, "</section>")
+	for _, want := range []string{"<b>10</b>", `width="95%"`, "Использовано 190 ГБ", "из 200 ГБ"} {
+		if !strings.Contains(card, want) {
+			t.Errorf("missing %s in %s", want, card)
+		}
+	}
+}
+
+func TestDailySelectionUsesTheSameUnitsAsInitialRender(t *testing.T) {
+	v := okView()
+	v.Daily = []DayTraffic{{Day: "2026-11-11", Up: 1 << 20, Down: 768 << 10}}
+	body := browserGet(newTestServer(&fakeCore{view: v}, nil), "sub.example.com", nil).Body.String()
+	if !strings.Contains(body, `data-text="1 МБ за день"`) || !strings.Contains(body, `<span>1 МБ за день</span>`) {
+		t.Fatal("selected day and initial detail must use the same whole megabytes")
+	}
+}
+
 func TestQRPreviewScalesWithItsContainer(t *testing.T) {
 	body := browserGet(newTestServer(&fakeCore{view: okView()}, nil), "sub.example.com", nil).Body.String()
 	preview := between(t, body, `class="qrbox"`, `</button>`)
@@ -223,7 +247,13 @@ func TestFontAssetsAreServed(t *testing.T) {
 	if !strings.Contains(rec.Header().Get("Cache-Control"), "immutable") || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("headers = %v", rec.Header())
 	}
-	for _, bad := range []string{"/assets/nope.woff2", "/assets/Inter-LICENSE"} {
+	license := get(h, "/assets/Inter-LICENSE", nil)
+	if license.Code != http.StatusOK || !strings.HasPrefix(license.Header().Get("Content-Type"), "text/plain") ||
+		!strings.Contains(license.Body.String(), "Copyright 2016 The Inter Project Authors") ||
+		!strings.Contains(license.Body.String(), "SIL OPEN FONT LICENSE Version 1.1") {
+		t.Fatal("missing Inter copyright or font license")
+	}
+	for _, bad := range []string{"/assets/nope.woff2", "/assets/other.txt"} {
 		if rec := get(h, bad, nil); rec.Code != http.StatusNotFound {
 			t.Fatalf("%s = %d, want 404", bad, rec.Code)
 		}

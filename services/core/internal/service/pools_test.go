@@ -192,6 +192,44 @@ func TestSubscriptionTotalsFollowPoolsAndFreeInbounds(t *testing.T) {
 	}
 }
 
+func TestSubscriptionRemainingKeepsIndependentPoolAllowances(t *testing.T) {
+	f := newSubFixture(t, nil, nil)
+	ctx := context.Background()
+	n := f.node(t, "alpha", &f.group.ID, true, "main", "spare")
+	views, err := f.svc.ListInbounds(ctx, n.ID)
+	if err != nil || len(views) != 2 {
+		t.Fatalf("inbounds = %+v, %v", views, err)
+	}
+	limit := int64(100 << 30)
+	pools := []model.PlanPool{
+		{Name: "A", InboundIDs: []int64{views[0].ID}, TrafficLimitBytes: &limit},
+		{Name: "B", InboundIDs: []int64{views[1].ID}, TrafficLimitBytes: &limit},
+	}
+	if _, err := f.svc.UpdatePlan(ctx, f.plan.ID, PlanPatch{Pools: &pools}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.RecordNodeDeltas(ctx, n.CertCN, model.NewToken(), []model.TrafficDelta{
+		{KeyUUID: f.key, Inbound: "main", BytesUp: 110 << 30},
+		{KeyUUID: f.key, Inbound: "spare", BytesUp: 90 << 30},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := f.svc.Subscription(ctx, SubscriptionRequest{SubToken: f.user.SubToken, Daily: true})
+	if err != nil || v.Status != StatusOK || v.TrafficUsedBytes != 200<<30 || v.TrafficLimitBytes == nil || *v.TrafficLimitBytes != 200<<30 {
+		t.Fatalf("actual traffic = %+v, %v", v, err)
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		Remaining int64 `json:"traffic_remaining_bytes"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil || response.Remaining != 10<<30 {
+		t.Fatalf("remaining = %d, want 10 GiB, err = %v", response.Remaining, err)
+	}
+}
+
 func TestSyncRemembersWhetherTheAgentKnowsInbounds(t *testing.T) {
 	svc := setupService(t)
 	ctx := context.Background()

@@ -50,6 +50,7 @@ type View struct {
 	Status            string             `json:"status"`
 	TrafficUsedBytes  int64              `json:"traffic_used_bytes"`
 	TrafficLimitBytes *int64             `json:"traffic_limit_bytes"`
+	RemainingBytes    *int64             `json:"traffic_remaining_bytes,omitempty"`
 	ExpiresAt         *time.Time         `json:"expires_at"`
 	Connections       []Connection       `json:"connections"`
 	Daily             []DayTraffic       `json:"daily,omitempty"`

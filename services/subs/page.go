@@ -144,11 +144,6 @@ var bars=Array.prototype.slice.call(plot.children);
 var segs=Array.prototype.slice.call(document.querySelectorAll(".seg button"));
 var ends=document.querySelectorAll(".ends span");
 var detail=document.querySelector(".detail");
-function size(n){
-var units=[[1099511627776,"ТБ"],[1073741824,"ГБ"],[1048576,"МБ"]];
-for(var i=0;i<units.length;i++){if(n>=units[i][0]){return (n/units[i][0]).toLocaleString("ru-RU",{maximumFractionDigits:1})+" "+units[i][1]}}
-return Math.round(n/1048576)+" МБ";
-}
 var range=7;
 function visible(){return bars.slice(Math.max(0,bars.length-range))}
 function scale(){
@@ -161,7 +156,7 @@ bars.forEach(function(b){b.setAttribute("aria-pressed",String(b===bar))});
 if(!detail)return;
 detail.textContent="";
 var name=document.createElement("b");name.textContent=bar.dataset.label;
-var sum=document.createElement("span");sum.textContent=size(+bar.dataset.bytes||0)+" за день";
+var sum=document.createElement("span");sum.textContent=bar.dataset.text;
 detail.appendChild(name);detail.appendChild(sum);
 }
 function render(n){
@@ -234,7 +229,7 @@ const pageHTML = `<!doctype html>
 <div class="line"><h2>Трафик по дням</h2><div class="seg" aria-label="Период"><button type="button" data-days="7" aria-pressed="true">7 дн.</button><button type="button" data-days="30" aria-pressed="false">30 дн.</button></div></div>
 <div class="plot" role="group" aria-label="Выбрать день">
 {{- range .Bars}}
-<button class="bar{{if .Old}} old{{end}}" type="button" data-label="{{.Label}}" data-bytes="{{.Bytes}}" aria-label="{{.Label}}" aria-pressed="{{if .Selected}}true{{else}}false{{end}}"{{if .Old}} tabindex="-1"{{end}}><svg height="{{.Percent}}%" aria-hidden="true"></svg></button>
+<button class="bar{{if .Old}} old{{end}}" type="button" data-label="{{.Label}}" data-bytes="{{.Bytes}}" data-text="{{.Text}}" aria-label="{{.Label}}" aria-pressed="{{if .Selected}}true{{else}}false{{end}}"{{if .Old}} tabindex="-1"{{end}}><svg height="{{.Percent}}%" aria-hidden="true"></svg></button>
 {{- end}}
 </div>
 <div class="ends"><span>{{.FirstDay}}</span><span>{{.LastDay}}</span></div>
@@ -295,6 +290,7 @@ type pageApp struct {
 
 type pageBar struct {
 	Label    string
+	Text     string
 	Bytes    int64
 	Percent  int64
 	Old      bool
@@ -438,13 +434,18 @@ func (s *Server) pageData(view *View, link string) pageData {
 	}
 	if view.TrafficLimitBytes != nil {
 		limit := *view.TrafficLimitBytes
+		remaining := max(limit-view.TrafficUsedBytes, 0)
+		if view.RemainingBytes != nil {
+			remaining = min(limit, max(*view.RemainingBytes, 0))
+		}
+		used := limit - remaining
 		d.Limited = true
 		d.TrafficTitle = "Остаток трафика"
-		d.TrafficValue, d.TrafficUnit = trafficParts(max(limit-view.TrafficUsedBytes, 0))
-		d.UsedText = formatBytes(view.TrafficUsedBytes)
+		d.TrafficValue, d.TrafficUnit = trafficParts(remaining)
+		d.UsedText = formatBytes(used)
 		d.LimitText = "из " + formatBytes(limit)
 		if limit > 0 {
-			d.Percent = int64(float64(min(view.TrafficUsedBytes, limit)) * 100 / float64(limit))
+			d.Percent = int64(float64(used) * 100 / float64(limit))
 		}
 	} else {
 		d.TrafficTitle = "Трафик"
@@ -471,7 +472,7 @@ func pageBars(days []DayTraffic) ([]pageBar, string, string, string) {
 	var maxBytes int64
 	for _, day := range days {
 		bytes := sumBytes(day.Up, day.Down)
-		bars = append(bars, pageBar{Label: dayLabel(day.Day), Bytes: bytes})
+		bars = append(bars, pageBar{Label: dayLabel(day.Day), Bytes: bytes, Text: formatBytes(bytes) + " за день"})
 		maxBytes = max(maxBytes, bytes)
 	}
 	for i := range bars {
@@ -483,7 +484,7 @@ func pageBars(days []DayTraffic) ([]pageBar, string, string, string) {
 	last := bars[len(bars)-1]
 	bars[len(bars)-1].Selected = true
 	firstVisible := max(len(bars)-7, 0)
-	return bars, bars[firstVisible].Label, last.Label, formatBytes(last.Bytes) + " за день"
+	return bars, bars[firstVisible].Label, last.Label, last.Text
 }
 
 func dayLabel(day string) string {
