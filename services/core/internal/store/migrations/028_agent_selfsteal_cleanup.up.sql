@@ -4,7 +4,7 @@ CREATE VIEW active_node_inbounds AS
 CREATE VIEW active_plan_inbounds AS
     SELECT pi.* FROM plan_inbounds pi JOIN active_node_inbounds i ON i.id = pi.inbound_id;
 
-CREATE OR REPLACE FUNCTION period_exhausted(period BIGINT) RETURNS BOOLEAN AS $$
+CREATE FUNCTION active_period_exhausted(period BIGINT) RETURNS BOOLEAN AS $$
     WITH rel AS (
         SELECT DISTINCT pi.pool FROM active_plan_inbounds pi JOIN subscriptions s ON s.plan_id = pi.plan_id WHERE s.id = period)
     SELECT EXISTS (SELECT 1 FROM rel)

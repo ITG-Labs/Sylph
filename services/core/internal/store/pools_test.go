@@ -410,6 +410,13 @@ func TestRetiredInboundDoesNotKeepSpentPlanOpen(t *testing.T) {
 	if c := candidatesByUser(t, s, now)[u.ID]; !c.Exhausted || !c.MainIdle {
 		t.Errorf("notification ignores exhausted pool: %+v", c)
 	}
+	var exhaustedOnRollback bool
+	if err := s.pool.QueryRow(ctx, `SELECT period_exhausted($1)`, period).Scan(&exhaustedOnRollback); err != nil {
+		t.Fatal(err)
+	}
+	if exhaustedOnRollback {
+		t.Error("after a binary rollback the old Core must still see the unlimited selfsteal inbound")
+	}
 	if res := pay(t, s, u.ID, p.ID, now); !res.StartsNow {
 		t.Fatal("renewing a spent plan must immediately restore access")
 	}
