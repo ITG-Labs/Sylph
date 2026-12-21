@@ -119,6 +119,61 @@ func TestGeoPublish(t *testing.T) {
 	}
 }
 
+func TestGeoPublishLegacyNegatedDomains(t *testing.T) {
+	ctx := t.Context()
+	s := setupService(t)
+	n, _ := realityNode(t, s, "legacy")
+	g, err := s.CreateGeoSource(ctx, GeoSourceInput{Name: "countries", Kind: "ip", URL: "https://example.org/countries.dat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := basicDoc()
+	d["rules"] = []noderoute.Rule{
+		{Domain: []string{"geosite:!cn", "example.com"}, To: "direct"},
+		{Domain: []string{"my-src:!ru"}, To: "block"},
+		{Protocol: []string{"bittorrent"}, To: "block"},
+		{Domain: []string{"geosite:google@ads"}, To: "block"},
+		{IP: []string{"geoip:!ru", "countries:!ru"}, To: "direct"},
+	}
+	row, err := s.store.CreateProfile(ctx, "legacy", docOf(t, d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poolOf(s).Exec(ctx, `UPDATE nodes SET profile_id=$2,agent_geo_v2=true WHERE id=$1`, n.ID, row.ID); err != nil {
+		t.Fatal(err)
+	}
+	initialGeo(t, s, false)
+	if active, err := s.store.GeoActive(ctx, "server"); err != nil || active {
+		t.Fatalf("negated IP dependency was skipped: %v %v", active, err)
+	}
+	id := geoReplacement(t, s, "server", g.Name, g.URL)
+	if err := s.store.PublishGeo(ctx, id, geoCandidate("c", "ip", false)); err != nil {
+		t.Fatal(err)
+	}
+	if active, err := s.store.GeoActive(ctx, "server"); err != nil || !active {
+		t.Fatalf("ignored legacy domain blocked activation: %v %v", active, err)
+	}
+	v, err := s.GetProfile(ctx, row.ID)
+	if err != nil || v.Revision != row.Revision+1 || len(v.Missing) != 5 ||
+		len(v.Missing[0])+len(v.Missing[1])+len(v.Missing[2])+len(v.Missing[4]) != 0 || !slices.Equal(v.Missing[3], []string{"geosite:google@ads"}) {
+		t.Fatalf("unexpected migrated selectors: %+v %v", v, err)
+	}
+	p, err := parseProfile(v.Doc)
+	if err != nil || len(p.Rules) != 5 || p.Rules[0].Disabled || p.Rules[1].Disabled || p.Rules[2].Disabled ||
+		p.Rules[4].Disabled || !slices.Equal(p.Rules[4].IP, []string{"geoip:!ru", "countries:!ru"}) ||
+		!p.Rules[3].Disabled || p.Rules[3].DisabledReason != "missing_geo" ||
+		!slices.Equal(p.Rules[0].Domain, []string{"geosite:!cn", "example.com"}) || !slices.Equal(p.Rules[1].Domain, []string{"my-src:!ru"}) {
+		t.Fatalf("legacy rules changed or wrong index disabled: %+v %v", p, err)
+	}
+	other, _ := realityNode(t, s, "other")
+	if err := s.store.TouchNodeSync(ctx, other.ID, store.AgentCaps{GeoV2: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateNode(ctx, other.ID, NodePatch{ProfileID: Optional[int64]{Set: true, Value: &row.ID}}); err != nil {
+		t.Fatalf("assigning migrated profile: %v", err)
+	}
+}
+
 func TestGeoPublishClient(t *testing.T) {
 	ctx := t.Context()
 	s := setupService(t)

@@ -80,7 +80,7 @@ func (s *Store) CreateProfile(ctx context.Context, name string, doc json.RawMess
 		if err != nil {
 			return err
 		}
-		doc, err = prepareProfileGeo(ctx, tx, doc, nil, active)
+		doc, err = prepareProfileWrite(ctx, tx, doc, nil, active)
 		if err != nil {
 			return err
 		}
@@ -92,10 +92,15 @@ func (s *Store) CreateProfile(ctx context.Context, name string, doc json.RawMess
 	return s.GetProfile(ctx, id)
 }
 
-func prepareProfileGeo(ctx context.Context, tx pgx.Tx, doc json.RawMessage, prev *noderoute.Profile, active bool) (json.RawMessage, error) {
+func prepareProfileWrite(ctx context.Context, tx pgx.Tx, doc json.RawMessage, prev *geoProfile, active bool) (json.RawMessage, error) {
 	var p noderoute.Profile
 	if err := json.Unmarshal(doc, &p); err != nil {
 		return nil, err
+	}
+	if prev != nil {
+		if err := checkCascadeOwners(ctx, tx, prev.ID, &p); err != nil {
+			return nil, err
+		}
 	}
 	if !active {
 		p.DropNegatedDomains()
@@ -108,13 +113,32 @@ func prepareProfileGeo(ctx context.Context, tx pgx.Tx, doc json.RawMessage, prev
 	}
 	for i, r := range p.Rules {
 		p.Rules[i].DisabledReason = ""
-		if r.Disabled && r.DisabledReason == "missing_geo" && prev != nil && slices.ContainsFunc(prev.Rules, func(old noderoute.Rule) bool {
+		if r.Disabled && r.DisabledReason == "missing_geo" && prev != nil && slices.ContainsFunc(prev.Doc.Rules, func(old noderoute.Rule) bool {
 			return old.Disabled && old.DisabledReason == "missing_geo" && slices.Equal(old.Domain, r.Domain) && slices.Equal(old.IP, r.IP)
 		}) {
 			p.Rules[i].DisabledReason = "missing_geo"
 		}
 	}
 	return json.Marshal(p)
+}
+
+func checkCascadeOwners(ctx context.Context, tx pgx.Tx, profileID int64, p *noderoute.Profile) error {
+	targets := p.CascadeNodes()
+	if len(targets) == 0 {
+		return nil
+	}
+	var owners []int64
+	if err := tx.QueryRow(ctx, `SELECT ARRAY(SELECT id FROM nodes WHERE profile_id=$1 AND id=ANY($2) ORDER BY id)`,
+		profileID, targets).Scan(&owners); err != nil {
+		return err
+	}
+	for i, o := range p.Outbounds {
+		if o.Kind == noderoute.KindCascade && o.Cascade != nil && slices.Contains(owners, o.Cascade.NodeID) {
+			return &noderoute.FieldError{Field: fmt.Sprintf("doc.outbounds[%d].cascade.node_id", i),
+				Message: "this node uses the profile itself: it cannot cascade to itself"}
+		}
+	}
+	return nil
 }
 
 func validateProfileGeo(ctx context.Context, tx pgx.Tx, p *noderoute.Profile, active bool) error {
@@ -198,8 +222,8 @@ func (s *Store) UpdateProfile(ctx context.Context, id int64, name string, doc js
 		return nil, err
 	}
 	var current int64
-	var prev noderoute.Profile
-	err = tx.QueryRow(ctx, `SELECT revision,doc FROM routing_profiles WHERE id = $1 FOR UPDATE`, id).Scan(&current, &prev)
+	prev := geoProfile{ID: id}
+	err = tx.QueryRow(ctx, `SELECT revision,doc FROM routing_profiles WHERE id = $1 FOR UPDATE`, id).Scan(&current, &prev.Doc)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -209,7 +233,7 @@ func (s *Store) UpdateProfile(ctx context.Context, id int64, name string, doc js
 	if current != revision {
 		return nil, ErrStaleRevision
 	}
-	doc, err = prepareProfileGeo(ctx, tx, doc, &prev, active)
+	doc, err = prepareProfileWrite(ctx, tx, doc, &prev, active)
 	if err != nil {
 		return nil, err
 	}

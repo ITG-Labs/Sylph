@@ -86,6 +86,7 @@ func geoCatalogs(ctx context.Context, q querier, scope string, activeOnly bool) 
 func (c GeoCatalogs) Missing(r noderoute.Rule) []string {
 	out := []string{}
 	p := noderoute.Profile{Rules: []noderoute.Rule{r}}
+	p.DropNegatedDomains()
 	for key, selectors := range p.GeoRefs() {
 		for _, selector := range selectors {
 			if !c[key].Catalog.Has(selector) {
@@ -265,7 +266,9 @@ func applyGeo(ctx context.Context, tx pgx.Tx, scope, changed string) error {
 	var affected []int64
 	var targets []geoProfile
 	for _, p := range profiles {
-		refs := p.Doc.Active().GeoRefs()
+		active := p.Doc.Active()
+		active.DropNegatedDomains()
+		refs := active.GeoRefs()
 		if len(refs) == 0 || changed != "" && len(refs[changed]) == 0 {
 			continue
 		}

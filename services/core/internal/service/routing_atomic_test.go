@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/ITG-Labs/sylph/services/core/internal/store"
 )
@@ -77,6 +79,65 @@ func TestProfileUpdateIsAllOrNothing(t *testing.T) {
 	}
 	if _, err := svc.store.LinkKey(ctx, x.ID, y.ID); err != nil {
 		t.Fatalf("the repeated request did not build the link: %v", err)
+	}
+}
+
+func TestGeoRaceCascadeAssignment(t *testing.T) {
+	s := setupService(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	initialGeo(t, s, true)
+	n, _ := realityNode(t, s, "holder")
+	if err := s.store.TouchNodeSync(ctx, n.ID, store.AgentCaps{GeoV2: true}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.CreateProfile(ctx, "bridge", docOf(t, basicDoc()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := poolOf(s)
+	gate, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Rollback(ctx)
+	if _, err := gate.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('sylph_node_links'))`); err != nil {
+		t.Fatal(err)
+	}
+	waitBlocked := func(want int) {
+		t.Helper()
+		for {
+			var waiting int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'`).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+			if waiting == want {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	assigned, edited := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := s.UpdateNode(ctx, n.ID, NodePatch{ProfileID: Optional[int64]{Set: true, Value: &p.ID}})
+		assigned <- err
+	}()
+	waitBlocked(1)
+	doc := docOf(t, cascadeDocTo(n.ID))
+	go func() {
+		_, err := s.UpdateProfile(ctx, p.ID, p.Name, doc, p.Revision)
+		edited <- err
+	}()
+	waitBlocked(2)
+	if err := gate.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-assigned; err != nil {
+		t.Fatal(err)
+	}
+	mustField(t, <-edited, "doc.outbounds[2].cascade.node_id")
+	if current, err := s.GetProfile(ctx, p.ID); err != nil || current.Revision != p.Revision || !slices.Equal(current.NodeIDs, []int64{n.ID}) {
+		t.Fatalf("self-cascade committed: %+v %v", current, err)
 	}
 }
 

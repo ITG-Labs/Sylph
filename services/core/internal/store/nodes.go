@@ -167,6 +167,7 @@ func checkAssignment(ctx context.Context, tx pgx.Tx, nodeID, profileID int64) er
 	if slices.Contains(p.CascadeNodes(), nodeID) {
 		return ErrConflict
 	}
+	p.DropNegatedDomains()
 	return validateProfileGeo(ctx, tx, &p, true)
 }
 
