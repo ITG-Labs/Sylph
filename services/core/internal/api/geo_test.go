@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -35,6 +36,19 @@ func TestProfileGeoHeadroom(t *testing.T) {
 	mustStatus(t, r, 200)
 	var p profileResp
 	r.decode(t, &p)
+	normalized, _ := json.Marshal(p.Doc)
+	url := fmt.Sprintf("%s/%d", path, p.ID)
+	body["revision"] = p.Revision
+	raw, _ = json.Marshal(body)
+	keyword := "keyword:" + strings.Repeat("x", 228) + "&&<>"
+	req := strings.ReplaceAll(string(raw), rules[0].Domain[0], keyword)
+	if len(req) != 64744 {
+		t.Fatalf("legacy PUT: %d bytes", len(req))
+	}
+	r = e.call(t, "PUT", url, req)
+	mustStatus(t, r, 200)
+	r.decode(t, &p)
+	delete(body, "revision")
 	var id int64
 	if err := e.pool.QueryRow(ctx, `SELECT id FROM geo_sources WHERE scope='server' AND name='geoip'`).Scan(&id); err != nil {
 		t.Fatal(err)
@@ -49,7 +63,6 @@ func TestProfileGeoHeadroom(t *testing.T) {
 	if err := st.PublishGeo(ctx, j.ID, geodb.Snapshot{SHA256: strings.Repeat("c", 64), Size: 100, Catalog: geodb.Catalog{Kind: "ip", Categories: map[string]geodb.Category{"de": {Count: 1}}}}); err != nil {
 		t.Fatal(err)
 	}
-	url := fmt.Sprintf("%s/%d", path, p.ID)
 	e.call(t, "GET", url, nil).decode(t, &p)
 	got := p.Doc["rules"].([]any)
 	for _, v := range got {
@@ -73,10 +86,22 @@ func TestProfileGeoHeadroom(t *testing.T) {
 	if len(got) != 200 || got[0].(map[string]any)["disabled"] != nil || got[199].(map[string]any)["disabled"] != true {
 		t.Fatal("wrong state after repair")
 	}
-	put["revision"] = p.Revision
-	for i := range rules {
-		rules[i].Name += strings.Repeat("x", 10)
+	for i, v := range got {
+		domains := v.(map[string]any)["domain"].([]any)
+		if len(domains) != 1 || domains[0] != keyword {
+			t.Fatalf("rule %d changed: %v", i, domains)
+		}
 	}
+	put["revision"] = p.Revision
+	extra := (64 << 10) - len(normalized)
+	for i := range rules {
+		rules[i].IP = []string{"geoip:de"}
+		rules[i].Name += strings.Repeat("x", min(10, extra))
+		extra -= min(10, extra)
+	}
+	body["name"] = "exact limit"
+	mustStatus(t, e.call(t, "POST", path, body), 200)
+	rules[0].Name += "x"
 	body["name"] = "too big"
 	mustField(t, e.call(t, "POST", path, body), 400, "bad_request", "doc")
 	put["doc"] = doc
@@ -88,6 +113,136 @@ func TestNoGeoCron(t *testing.T) {
 	e := newAPIEnv(t)
 	c := e.client(t, "cron", mtls.RoleCron)
 	mustStatus(t, adminCall(t, c, "POST", e.ts.URL+"/v1/maintenance/geo-tags", `{"geosite":["foo"],"geoip":["ru"]}`), 404)
+}
+
+func TestGeoSourceStatus(t *testing.T) {
+	ctx := t.Context()
+	env, a, shas := geoSyncEnv(t, true)
+	e := &adminEnv{env, env.client(t, "panel", mtls.RolePanel)}
+	st := store.NewStore(e.pool)
+	doc := profileDoc()
+	doc["rules"] = []noderoute.Rule{
+		{To: "direct", Domain: []string{"geosite:ru"}},
+		{To: "block", IP: []string{"geoip:de"}, Disabled: true},
+	}
+	r := e.call(t, "POST", "/v1/admin/profiles", map[string]any{"name": "other", "doc": doc})
+	mustStatus(t, r, 200)
+	var p profileResp
+	r.decode(t, &p)
+	var b int64
+	if err := e.pool.QueryRow(ctx, `UPDATE nodes SET profile_id=$1,last_heartbeat=now(),geo_status=$2 WHERE cert_cn='node-b' RETURNING id`,
+		p.ID, map[string]any{"geosite": map[string]string{"applied_sha256": shas["server/geosite"]}}).Scan(&b); err != nil {
+		t.Fatal(err)
+	}
+	view, err := st.GeoOverview(ctx, "server", 0)
+	if err != nil || len(view.Nodes) != 2 {
+		t.Fatalf("overview nodes: %d %v", len(view.Nodes), err)
+	}
+	for _, n := range view.Nodes {
+		if n.CertCN != "" || len(n.GroupIDs) != 0 {
+			t.Fatal("geo overview loaded node certificates or memberships")
+		}
+	}
+	list, err := env.svc.GeoList(ctx, "server", 0)
+	if err != nil || len(list.Sources) != 2 || !list.Ready {
+		t.Fatalf("overview: %+v %v", list, err)
+	}
+	for _, src := range list.Sources {
+		if len(src.Nodes) != 1 {
+			t.Fatalf("delivery for %s: %+v", src.Name, src.Nodes)
+		}
+		if src.Name == "geoip" {
+			if src.Nodes[0].NodeID != a.ID || len(src.Dependencies) != 2 {
+				t.Fatal(src)
+			}
+			d := src.Dependencies[1]
+			if !d.Disabled || d.ProfileID != p.ID || len(d.NodeIDs) != 1 || d.NodeIDs[0] != b || len(d.Missing) != 1 || d.Missing[0] != "geoip:de" {
+				t.Fatal(d)
+			}
+		} else if src.Nodes[0].NodeID != b || src.Nodes[0].State != "applied" {
+			t.Fatal(src)
+		}
+	}
+	src := list.Sources[0]
+	path := fmt.Sprintf("%s/%d", geoBase, src.ID)
+	status := path + "?status=1"
+	mustStatus(t, adminCall(t, e.client(t, "cron", mtls.RoleCron), "GET", e.ts.URL+status, nil), 403)
+	mustStatus(t, e.call(t, "GET", geoBase+"/0?status=1", nil), 400)
+	mustStatus(t, e.call(t, "GET", geoBase+"/99999?status=1", nil), 404)
+	for _, q := range []string{"status=", "status=0", "status=true", "status=%zz", "status=1&status=1", "status=1&extra=1"} {
+		mustStatus(t, e.call(t, "GET", path+"?"+q, nil), 400)
+	}
+	mustStatus(t, e.call(t, "PATCH", path, `{"revision":2,"url":"https://example.org/a?token=secret"}`), 202)
+	detail := e.call(t, "GET", path, nil)
+	mustStatus(t, detail, 200)
+	var full map[string]any
+	detail.decode(t, &full)
+	want := map[string]any{}
+	for _, key := range []string{"id", "kind", "label", "active_id", "last_error", "job"} {
+		want[key] = full[key]
+	}
+	if !strings.Contains(string(detail.body), "secret") || full["job"].(map[string]any)["state"] != "queued" {
+		t.Fatalf("detail lost candidate: %s", detail.body)
+	}
+	if _, err := e.pool.Exec(ctx, `ALTER TABLE geo_snapshots RENAME TO hidden_snapshots;
+		ALTER TABLE routing_profiles RENAME TO hidden_profiles; ALTER TABLE nodes RENAME TO hidden_nodes`); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		r := e.call(t, "GET", status, nil)
+		mustStatus(t, r, 200)
+		var got map[string]any
+		r.decode(t, &got)
+		if !reflect.DeepEqual(got, want) || strings.Contains(string(r.body), "secret") {
+			t.Fatalf("poll: %s want %+v", r.body, want)
+		}
+		t.Logf("detail %d bytes, poll %d bytes", len(detail.body), len(r.body))
+	}
+	check()
+	j, err := st.ClaimGeo(ctx)
+	if err != nil || j == nil || j.SourceID != src.ID {
+		t.Fatalf("claim: %v %v", j, err)
+	}
+	if err := st.FailGeo(ctx, j.ID, "Geo publication failed"); err != nil {
+		t.Fatal(err)
+	}
+	want["last_error"] = "Geo publication failed"
+	want["job"] = map[string]any{"id": float64(j.ID), "state": "failed", "error": "Geo publication failed"}
+	check()
+}
+
+func TestGeoSourceStatusClient(t *testing.T) {
+	ctx := t.Context()
+	e := newAdminEnv(t)
+	var id int64
+	if err := e.pool.QueryRow(ctx, `UPDATE geo_sources SET last_error='https://example.org/?secret'
+		WHERE scope='client' AND name='geoip' RETURNING id`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(ctx, `UPDATE geo_jobs SET state='failed',error='private?secret' WHERE source_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(ctx, `ALTER TABLE settings RENAME TO hidden_settings`); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("%s/%d?status=1", geoBase, id)
+	r := e.call(t, "GET", path, nil)
+	mustStatus(t, r, 200)
+	var got map[string]any
+	r.decode(t, &got)
+	if active, ok := got["active_id"]; !ok || active != nil || got["job"].(map[string]any)["state"] != "failed" || strings.Contains(string(r.body), "secret") {
+		t.Fatalf("client status: %s", r.body)
+	}
+	if _, err := e.pool.Exec(ctx, `DELETE FROM geo_jobs WHERE source_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	r = e.call(t, "GET", path, nil)
+	mustStatus(t, r, 200)
+	r.decode(t, &got)
+	if job, ok := got["job"]; !ok || job != nil {
+		t.Fatalf("no job: %s", r.body)
+	}
 }
 
 func TestGeoAdminAPI(t *testing.T) {

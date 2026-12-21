@@ -177,11 +177,13 @@ func (s *Service) checkProfile(ctx context.Context, p *noderoute.Profile, profil
 		content.Rules[i].Disabled = false
 		content.Rules[i].DisabledReason = ""
 	}
-	raw, err := json.Marshal(content)
-	if err != nil {
+	var raw bytes.Buffer
+	enc := json.NewEncoder(&raw)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(content); err != nil {
 		return err
 	}
-	if len(raw) > noderoute.MaxProfileBytes {
+	if len(bytes.TrimSuffix(raw.Bytes(), []byte("\n"))) > noderoute.MaxProfileBytes {
 		return fieldErr("doc", "normalized profile exceeds 64 KiB")
 	}
 	for i, r := range p.Rules {

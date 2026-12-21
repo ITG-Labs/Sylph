@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"net/url"
 
 	"github.com/ITG-Labs/sylph/services/core/internal/service"
 )
@@ -28,6 +29,20 @@ func (s *Server) handleGeoList(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGeoGet(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
 	if !ok {
+		return
+	}
+	if r.URL.RawQuery != "" {
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || len(q) != 1 || len(q["status"]) != 1 || q.Get("status") != "1" {
+			writeFieldError(w, http.StatusBadRequest, "bad_request", "status", "only status=1 is supported")
+			return
+		}
+		status, err := s.svc.GeoSourceStatus(r.Context(), id)
+		if err != nil {
+			s.writeServiceError(w, err, "geo source")
+			return
+		}
+		writeJSON(w, http.StatusOK, status)
 		return
 	}
 	list, err := s.svc.GeoList(r.Context(), "", id)

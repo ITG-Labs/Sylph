@@ -55,6 +55,26 @@ type GeoList struct {
 
 func protectedGeo(name string) bool { return name == "geoip" || name == "geosite" }
 
+func (s *Service) GeoSourceStatus(ctx context.Context, id int64) (store.GeoSourceStatus, error) {
+	v, err := s.store.GeoSourceStatus(ctx, id)
+	if err != nil {
+		return store.GeoSourceStatus{}, err
+	}
+	v.LastError = publicGeoError(v.LastError)
+	if v.Job != nil {
+		v.Job.Error = publicGeoError(v.Job.Error)
+	}
+	return v, nil
+}
+
+func publicGeoError(reason string) string {
+	switch reason {
+	case geoDownloadFailed, geoPublicationFailed, geoRevisionChanged, "interrupted":
+		return reason
+	}
+	return ""
+}
+
 func (s *Service) GeoList(ctx context.Context, scope string, id int64) (*GeoList, error) {
 	if id == 0 && scope != "client" && scope != "server" {
 		return nil, fieldErr("scope", "must be server or client")

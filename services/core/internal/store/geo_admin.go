@@ -17,6 +17,15 @@ type GeoJobStatus struct {
 	Error string `json:"error"`
 }
 
+type GeoSourceStatus struct {
+	ID        int64         `json:"id"`
+	Kind      string        `json:"kind"`
+	Label     string        `json:"label"`
+	ActiveID  *int64        `json:"active_id"`
+	LastError string        `json:"last_error"`
+	Job       *GeoJobStatus `json:"job"`
+}
+
 type GeoRecord struct {
 	GeoSource
 	SHA256             string        `json:"sha256"`
@@ -97,6 +106,19 @@ func (s *Store) GeoRecord(ctx context.Context, id int64) (GeoRecord, error) {
 	return rows[0], nil
 }
 
+func (s *Store) GeoSourceStatus(ctx context.Context, id int64) (GeoSourceStatus, error) {
+	var v GeoSourceStatus
+	err := s.pool.QueryRow(ctx, `SELECT g.id,g.kind,g.label,g.active_id,g.last_error,
+		(SELECT jsonb_build_object('id',id,'state',state,'error',error)
+		 FROM geo_jobs WHERE source_id=g.id ORDER BY id DESC LIMIT 1)
+		FROM geo_sources g WHERE g.id=$1`, id).
+		Scan(&v.ID, &v.Kind, &v.Label, &v.ActiveID, &v.LastError, &v.Job)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return v, err
+}
+
 func (s *Store) GeoOverview(ctx context.Context, scope string, id int64) (GeoOverview, error) {
 	var v GeoOverview
 	err := s.readGeo(ctx, func(tx pgx.Tx) error {
@@ -126,17 +148,18 @@ func (s *Store) GeoOverview(ctx context.Context, scope string, id int64) (GeoOve
 		if err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT `+nodeColumns+` FROM nodes WHERE profile_id IS NOT NULL ORDER BY id`)
+		rows, err := tx.Query(ctx, `SELECT id,name,profile_id,agent_geo_v2,last_heartbeat,geo_status,config_error,routing_error
+			FROM nodes WHERE profile_id IS NOT NULL ORDER BY id`)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			node, err := s.scanNode(rows)
-			if err != nil {
+			var n model.Node
+			if err := rows.Scan(&n.ID, &n.Name, &n.ProfileID, &n.AgentGeoV2, &n.LastHeartbeat, &n.GeoStatus, &n.ConfigError, &n.RoutingError); err != nil {
 				return err
 			}
-			v.Nodes = append(v.Nodes, *node)
+			v.Nodes = append(v.Nodes, n)
 		}
 		return rows.Err()
 	})
