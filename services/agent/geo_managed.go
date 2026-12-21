@@ -1,0 +1,275 @@
+package agent
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"reflect"
+	"slices"
+	"time"
+
+	"github.com/ITG-Labs/sylph/pkg/apiclient"
+	"github.com/ITG-Labs/sylph/pkg/geodb"
+	"github.com/ITG-Labs/sylph/pkg/noderoute"
+)
+
+type geoSet struct {
+	manifest *SyncGeo
+	profile  *noderoute.Profile
+	version  int64
+	refs     map[string][]string
+	files    map[string]os.FileInfo
+	failed   string
+	err      error
+}
+
+func newGeoSet(geo *SyncGeo, profile *noderoute.Profile) *geoSet {
+	s := &geoSet{manifest: geo, profile: profile, files: map[string]os.FileInfo{}}
+	var domains, ips []string
+	if active := profile.Active(); active != nil {
+		s.refs = active.GeoRefs()
+		domains, ips = active.Sources()
+	}
+	seen := map[string]bool{}
+	for _, src := range geo.Sources {
+		domain := src.Name == "geosite" || slices.Contains(domains, src.Name)
+		ip := src.Name == "geoip" || slices.Contains(ips, src.Name)
+		if !noderoute.SourcePattern.MatchString(src.Name) || seen[src.Name] || len(s.refs[src.Name]) == 0 ||
+			domain == ip || domain && src.Kind != "domain" || ip && src.Kind != "ip" ||
+			!validGeoFile(src.SHA256, src.Size) || src.URL != "" || src.SHA256URL != "" {
+			s.err = fmt.Errorf("invalid managed geo source %q", src.Name)
+			return s
+		}
+		seen[src.Name] = true
+	}
+	for name := range s.refs {
+		if !seen[name] {
+			s.err = fmt.Errorf("missing managed geo source %q", name)
+			break
+		}
+	}
+	return s
+}
+
+func (s *geoSet) ready(g *GeoManager, geo *SyncGeo, profile *noderoute.Profile) bool {
+	if s == nil || s.err != nil || !reflect.DeepEqual(s.manifest, geo) || len(s.files) != len(geo.Sources) {
+		return false
+	}
+	if !reflect.DeepEqual(s.profile, profile) {
+		return false
+	}
+	for _, src := range geo.Sources {
+		info, err := os.Lstat(g.path(src.SHA256))
+		old := s.files[src.Name]
+		if err != nil || old == nil || !os.SameFile(info, old) || info.Size() != src.Size || !info.ModTime().Equal(old.ModTime()) {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *GeoManager) reuse(e *Engine) bool {
+	s := g.managed
+	if !s.ready(g, e.geo, e.routing) {
+		return false
+	}
+	if s.version != e.version {
+		for _, src := range e.geo.Sources {
+			if !geoMatches(g.path(src.SHA256), src) {
+				return false
+			}
+		}
+		s.version = e.version
+	}
+	return true
+}
+
+func (g *GeoManager) prepare(ctx context.Context, core *CoreClient, s *geoSet) {
+	if s.err != nil {
+		return
+	}
+	for _, src := range s.manifest.Sources {
+		if err := ctx.Err(); err != nil {
+			s.err = err
+			return
+		}
+		info, err := g.ensureFile(ctx, core, src, s.refs[src.Name])
+		if err != nil {
+			s.failed = src.Name
+			s.err = fmt.Errorf("%s: %w", src.Name, err)
+			return
+		}
+		s.files[src.Name] = info
+	}
+}
+
+func geoMatches(path string, src GeoSource) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != src.Size {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	hash := sha256.New()
+	n, err := io.Copy(hash, io.LimitReader(f, src.Size+1))
+	return err == nil && n == src.Size && hex.EncodeToString(hash.Sum(nil)) == src.SHA256
+}
+
+func checkGeoCodes(path, kind string, selectors []string) error {
+	catalog, err := geodb.Scan(kind, path)
+	if err != nil {
+		return err
+	}
+	for _, selector := range selectors {
+		if !catalog.Has(selector) {
+			return fmt.Errorf("missing geo selector %q", selector)
+		}
+	}
+	return nil
+}
+
+func (g *GeoManager) ensureFile(ctx context.Context, core *CoreClient, src GeoSource, selectors []string) (os.FileInfo, error) {
+	path := g.path(src.SHA256)
+	if geoMatches(path, src) {
+		if err := checkGeoCodes(path, src.Kind, selectors); err != nil {
+			return nil, err
+		}
+		return os.Lstat(path)
+	}
+	if core == nil {
+		return nil, errors.New("missing or corrupt geo file")
+	}
+	if err := os.MkdirAll(g.dir, 0o755); err != nil {
+		return nil, err
+	}
+	tmp, err := os.CreateTemp(g.dir, ".geo-*.tmp")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(tmp.Name())
+	err = core.DownloadGeo(ctx, src.SHA256, tmp, src.Size)
+	if err == nil {
+		err = checkGeoCodes(tmp.Name(), src.Kind, selectors)
+	}
+	if err == nil {
+		err = tmp.Chmod(0o644)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := publishSynced(tmp.Name(), path); err != nil {
+		return nil, err
+	}
+	return os.Lstat(path)
+}
+
+func (g *GeoManager) setManaged(s *geoSet) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.managed = s
+	g.applyError = ""
+}
+
+func (g *GeoManager) managedStatus() map[string]GeoStatus {
+	out := map[string]GeoStatus{}
+	for _, src := range g.managed.manifest.Sources {
+		st := GeoStatus{Error: g.applyError}
+		if info := g.managed.files[src.Name]; info != nil {
+			st.SHA256, st.Size = src.SHA256, info.Size()
+			st.DownloadedAt = info.ModTime().UTC().Format(time.RFC3339)
+		}
+		if g.managed.err != nil && (g.managed.failed == "" || g.managed.failed == src.Name) {
+			st.Error = truncate(g.managed.err.Error(), 300)
+		}
+		out[src.Name] = st
+	}
+	if g.applied != nil {
+		for _, src := range g.applied.Sources {
+			st := out[src.Name]
+			st.AppliedSHA256 = src.SHA256
+			out[src.Name] = st
+		}
+	}
+	return out
+}
+
+type geoJob struct {
+	version int64
+	cancel  context.CancelFunc
+	done    chan *geoSet
+	result  *geoSet
+}
+
+func (l *Loop) geoSyncVersion() int64 {
+	if job := l.geoJob; job != nil {
+		select {
+		case job.result = <-job.done:
+		default:
+		}
+		var apiErr *apiclient.APIError
+		if job.result != nil && errors.As(job.result.err, &apiErr) && (apiErr.StatusCode == http.StatusForbidden || apiErr.StatusCode == http.StatusNotFound) {
+			return -1
+		}
+	}
+	return l.engine.version
+}
+
+func (l *Loop) syncGeo(ctx context.Context) {
+	g, e := l.node.geo, l.engine
+	if g == nil {
+		return
+	}
+	if job := l.geoJob; job != nil {
+		current := job.version == e.version && e.geo.managed() && reflect.DeepEqual(g.managed.manifest, e.geo)
+		if current && job.result == nil {
+			return
+		}
+		job.cancel()
+		l.geoJob = nil
+		if current {
+			g.setManaged(job.result)
+			if job.result.err != nil {
+				l.logger.Error("geo_download_failed", "error", job.result.err.Error())
+				return
+			}
+		}
+	}
+	if !e.geo.managed() {
+		g.setManaged(nil)
+		return
+	}
+	if g.reuse(e) {
+		return
+	}
+	s := newGeoSet(e.geo, e.routing)
+	s.version = e.version
+	g.setManaged(s)
+	if s.err != nil || len(e.geo.Sources) == 0 {
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	job := &geoJob{version: e.version, cancel: cancel, done: make(chan *geoSet, 1)}
+	l.geoJob = job
+	go func(staged geoSet) {
+		staged.files = map[string]os.FileInfo{}
+		g.prepare(ctx, l.core, &staged)
+		job.done <- &staged
+	}(*s)
+}

@@ -43,18 +43,21 @@ type missingTagsError string
 func (e missingTagsError) Error() string { return string(e) }
 
 type GeoManager struct {
-	dir       string
-	statePath string
-	client    *http.Client
-	allowHost func(string) bool
-	logger    *slog.Logger
-	maxBytes  int64
-	retry     time.Duration
-	now       func() time.Time
-	mu        sync.Mutex
-	busy      atomic.Bool
-	state     map[string]geoEntry
-	wanted    []string
+	dir        string
+	statePath  string
+	client     *http.Client
+	allowHost  func(string) bool
+	logger     *slog.Logger
+	maxBytes   int64
+	retry      time.Duration
+	now        func() time.Time
+	mu         sync.Mutex
+	busy       atomic.Bool
+	state      map[string]geoEntry
+	wanted     []string
+	managed    *geoSet
+	applied    *SyncGeo
+	applyError string
 }
 
 func NewGeoManager(dir, statePath string, logger *slog.Logger) *GeoManager {
@@ -89,7 +92,7 @@ func (g *GeoManager) Load() error {
 }
 
 func (g *GeoManager) Start(ctx context.Context, geo *SyncGeo, need map[string][]string) {
-	if geo == nil || !g.busy.CompareAndSwap(false, true) {
+	if geo == nil || geo.managed() || !g.busy.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
@@ -117,7 +120,7 @@ func (g *GeoManager) path(name string) string {
 }
 
 func (g *GeoManager) Ensure(ctx context.Context, geo *SyncGeo, need map[string][]string) {
-	if geo == nil {
+	if geo == nil || geo.managed() {
 		return
 	}
 	wanted := make([]string, 0, len(geo.Sources))
@@ -256,6 +259,9 @@ func (g *GeoManager) Commit(names []string) {
 func (g *GeoManager) Status() map[string]GeoStatus {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.managed != nil {
+		return g.managedStatus()
+	}
 	out := map[string]GeoStatus{}
 	for name, e := range g.state {
 		if g.wanted != nil && !slices.Contains(g.wanted, name) {

@@ -39,6 +39,10 @@ func ipDat(t *testing.T) []byte {
 	return data
 }
 
+func managedSource(name, kind string, data []byte) GeoSource {
+	return GeoSource{Name: name, Kind: kind, SHA256: sumOf(data), Size: int64(len(data))}
+}
+
 type geoServer struct {
 	*httptest.Server
 	files map[string][]byte

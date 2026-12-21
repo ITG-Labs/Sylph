@@ -41,6 +41,8 @@ type Loop struct {
 	egress  []AddressStatus
 	checker *EgressChecker
 	held    bool
+	geoJob  *geoJob
+	synced  bool
 
 	xrayStart  time.Time
 	lastRefill time.Time
@@ -57,11 +59,14 @@ func (l *Loop) RunOnce(ctx context.Context) error {
 	l.reportTraffic(ctx)
 	var resp *SyncResp
 	var fetchErr error
-	version := l.engine.version
+	version := l.geoSyncVersion()
 	l.await(ctx, func() { resp, fetchErr = l.engine.core.SyncUsers(ctx, version) })
 	_, syncErr := l.engine.take(resp, fetchErr)
 	if syncErr != nil {
 		l.logger.Error("sync_failed", "error", syncErr.Error())
+	} else {
+		l.synced = true
+		l.syncGeo(ctx)
 	}
 	applyErr := l.apply(ctx)
 	if applyErr != nil {
@@ -212,11 +217,19 @@ func (l *Loop) apply(ctx context.Context) error {
 	}
 	want := l.engine.Desired(l.egress)
 	d, held := l.node.HoldEgress(want, egressCooldown)
+	if !l.synced && (d.Geo.managed() || l.node.state.AppliedGeo.managed()) {
+		d = l.node.state.desired()
+		if l.node.interrupted && d.Inbounds == nil {
+			d.Inbounds = []Inbound{}
+		} else if !l.node.interrupted && l.node.state.XrayRejected != nil {
+			d.Inbounds = nil
+		}
+	}
 	if held && !l.held {
 		l.logger.Info("egress_change_deferred", "cooldown", egressCooldown.String())
 	}
 	l.held = held
-	if l.node.geo != nil {
+	if l.node.geo != nil && !d.Geo.managed() {
 		var need map[string][]string
 		if d.Routing != nil {
 			need = d.Routing.SourceCodes()

@@ -3,12 +3,271 @@ package agent
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ITG-Labs/sylph/pkg/noderoute"
 )
+
+func managedLoop(t *testing.T, data []byte, serve http.HandlerFunc) (*Loop, *fakeCore) {
+	t.Helper()
+	fc := &fakeCore{syncUsers: users("active"), syncInbounds: mainIn}
+	assignGeo(fc, data)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sync/geo/{sha}", serve)
+	mux.Handle("/", fc)
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	loop, _ := testLoop(t, newFakeXray(), ts.URL)
+	cfg := loop.cfg
+	cfg.GeoDir, cfg.GeoStatePath, cfg.XrayGeoPrefix = t.TempDir(), filepath.Join(t.TempDir(), "geo.json"), "sylph"
+	loop.node.geo = NewGeoManager(cfg.GeoDir, cfg.GeoStatePath, discardLogger())
+	return loop, fc
+}
+
+func assignGeo(fc *fakeCore, data []byte) {
+	setCore(fc, func(f *fakeCore) {
+		f.syncVersion++
+		p := geoRoutedProfile()
+		p.Rules = []noderoute.Rule{{Domain: []string{"geosite:ru"}, To: "block"}, {Disabled: true, IP: []string{"geoip:!ru"}, To: "block"}}
+		f.syncExtra = map[string]any{"routing": p, "geo": &SyncGeo{Version: 2, Sources: []GeoSource{managedSource("geosite", "domain", data)}}}
+	})
+}
+
+func syncGeoUntil(t *testing.T, loop *Loop, done func(GeoStatus) bool) {
+	t.Helper()
+	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); {
+		tick(t, loop)
+		if done(loop.node.geo.Status()["geosite"]) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("geo status = %+v, config error = %s", loop.node.geo.Status(), loop.node.xrayErr)
+}
+
+func TestGeoReuse(t *testing.T) {
+	data := siteDat(t, "good.example")
+	sha := sumOf(data)
+	var requests atomic.Int32
+	loop, fc := managedLoop(t, data, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.PathValue("sha") != sha {
+			t.Errorf("unexpected SHA: %s", r.URL)
+		}
+		_, _ = w.Write(data)
+	})
+	applied := func(s GeoStatus) bool { return s.AppliedSHA256 == sha && s.SHA256 == sha && loop.node.Settled() }
+	syncGeoUntil(t, loop, applied)
+	assignGeo(fc, data)
+	tick(t, loop)
+	if !applied(loop.node.geo.Status()["geosite"]) || loop.node.ConfigError() != nil {
+		t.Fatal("an unchanged assignment reported a missing geo file")
+	}
+	if requests.Load() != 1 || loop.node.proc.(*fakeProc).killCount() != 1 {
+		t.Fatal("repeated SHA caused download or restart")
+	}
+	hb, _ := lastHeartbeat(fc)
+	st := hb["geo_status"].(map[string]any)["geosite"].(map[string]any)
+	if st["applied_sha256"] != sha || st["sha256"] != sha {
+		t.Fatalf("heartbeat: %v", st)
+	}
+	path := filepath.Join(loop.cfg.GeoDir, sha+".dat")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, siteDat(t, "evil.example"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	assignGeo(fc, data)
+	syncGeoUntil(t, loop, func(s GeoStatus) bool { return requests.Load() == 2 && applied(s) })
+	if got, err := os.ReadFile(path); err != nil || sumOf(got) != sha {
+		t.Fatalf("cache not repaired: %v", err)
+	}
+}
+
+func TestGeoRollback(t *testing.T) {
+	old, next := siteDat(t, "good.example"), siteDat(t, "next.example")
+	oldSHA, nextSHA := sumOf(old), sumOf(next)
+	for _, mode := range []string{"short", "hash", "late", "xray", "interrupted"} {
+		t.Run(mode, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			loop, fc := managedLoop(t, old, func(w http.ResponseWriter, r *http.Request) {
+				if r.PathValue("sha") == oldSHA {
+					_, _ = w.Write(old)
+					return
+				}
+				switch mode {
+				case "short":
+					w.Header().Set("Content-Length", strconv.Itoa(len(next)))
+					_, _ = w.Write(next[:5])
+					return
+				case "hash":
+					_, _ = w.Write(old)
+					return
+				case "late":
+					close(started)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+					}
+				}
+				_, _ = w.Write(next)
+			})
+			syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.AppliedSHA256 == oldSHA })
+			cfg := loop.cfg
+			before, err := os.ReadFile(cfg.XrayConfig)
+			if err != nil || !strings.Contains(string(before), oldSHA+".dat:ru") {
+				t.Fatalf("old config: %v, %s", err, before)
+			}
+			proc := loop.node.proc.(*fakeProc)
+			assignGeo(fc, next)
+			switch mode {
+			case "late":
+				tick(t, loop)
+				select {
+				case <-started:
+				case <-time.After(time.Second):
+					t.Fatal("transfer never started")
+				}
+				assignGeo(fc, old)
+				close(release)
+				syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.SHA256 == oldSHA && loop.node.Settled() })
+				if proc.killCount() != 1 {
+					t.Fatal("late transfer restarted Xray")
+				}
+			case "xray", "interrupted":
+				proc.broken = func() bool {
+					disk, _ := os.ReadFile(cfg.XrayConfig)
+					return strings.Contains(string(disk), nextSHA)
+				}
+				syncGeoUntil(t, loop, func(s GeoStatus) bool { return loop.node.state.XrayRejected != nil })
+				if st := loop.node.geo.Status()["geosite"]; st.SHA256 != nextSHA || st.Error == "" {
+					t.Fatalf("rejected file status = %+v", st)
+				}
+				if mode == "interrupted" {
+					if err := writeFileAtomic(previousPath(cfg.XrayConfig), before, xrayFileMode); err != nil {
+						t.Fatal(err)
+					}
+					if err := writeFileAtomic(cfg.XrayConfig, []byte(strings.ReplaceAll(string(before), oldSHA, nextSHA)), xrayFileMode); err != nil {
+						t.Fatal(err)
+					}
+					proc.fx.set(func(f *fakeXray) { f.uptime = 0 })
+				}
+			default:
+				syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.Error != "" })
+			}
+			if got := loop.node.geo.Status()["geosite"].AppliedSHA256; got != oldSHA {
+				t.Fatalf("applied = %s", got)
+			}
+			reload := NewNodeConfig(cfg, proc.fx, loop.node.caddy, discardLogger())
+			reload.proc, reload.settle = proc, 0
+			if err := reload.Load(); err != nil {
+				t.Fatal(err)
+			}
+			if st := reload.geo.Status()["geosite"]; st.AppliedSHA256 != oldSHA {
+				t.Fatalf("after Load: %+v", st)
+			}
+			engine := deadEngine(t, proc.fx, cfg.CachePath)
+			if err := engine.LoadState(cfg.CachePath); err != nil {
+				t.Fatal(err)
+			}
+			kills := proc.killCount()
+			offline := NewLoop(engine, loop.stats, engine.core, proc.fx, reload, cfg, discardLogger())
+			offline.ApplyCached(t.Context())
+			if mode == "xray" && reload.state.XrayRejected == nil {
+				t.Fatal("offline startup erased the rejection")
+			}
+			disk, err := os.ReadFile(cfg.XrayConfig)
+			if err != nil || string(disk) != string(before) || mode == "interrupted" && kills == proc.killCount() {
+				t.Fatalf("offline recovery: %v, %s", err, disk)
+			}
+			if got, err := os.ReadFile(filepath.Join(cfg.GeoDir, oldSHA+".dat")); err != nil || sumOf(got) != oldSHA {
+				t.Fatalf("old file: %v", err)
+			}
+		})
+	}
+}
+
+func TestGeoDeniedRefreshesAssignment(t *testing.T) {
+	for _, code := range []int{403, 404} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			data := siteDat(t, "good.example")
+			var requests atomic.Int32
+			loop, fc := managedLoop(t, data, func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(code)
+			})
+			tick(t, loop)
+			setCore(fc, func(f *fakeCore) { f.syncExtra = nil })
+			syncGeoUntil(t, loop, func(s GeoStatus) bool { return loop.node.Settled() })
+			if loop.node.AppliedRouting() != nil || requests.Load() != 1 {
+				t.Fatal("used the denied assignment")
+			}
+		})
+	}
+}
+
+func TestGeoCompleteSet(t *testing.T) {
+	site, ip := siteDat(t, "good.example"), ipDat(t)
+	var sites, ips atomic.Int32
+	loop, fc := managedLoop(t, site, func(w http.ResponseWriter, r *http.Request) {
+		switch r.PathValue("sha") {
+		case sumOf(site):
+			sites.Add(1)
+			_, _ = w.Write(site)
+		case sumOf(ip):
+			if ips.Add(1) == 1 {
+				w.WriteHeader(503)
+				return
+			}
+			_, _ = w.Write(ip)
+		default:
+			t.Errorf("unexpected SHA: %s", r.URL)
+		}
+	})
+	setCore(fc, func(f *fakeCore) {
+		f.syncExtra["routing"].(*noderoute.Profile).Rules[1].Disabled = false
+		geo := f.syncExtra["geo"].(*SyncGeo)
+		geo.Sources = append(geo.Sources, managedSource("geoip", "ip", ip))
+	})
+	syncGeoUntil(t, loop, func(s GeoStatus) bool { return loop.node.geo.Status()["geoip"].Error != "" })
+	proc := loop.node.proc.(*fakeProc)
+	if st := loop.node.geo.Status()["geosite"]; st.SHA256 != sumOf(site) || st.AppliedSHA256 != "" || st.Error != "" || proc.killCount() != 0 {
+		t.Fatalf("first file must stay staged while the second failed: %+v", st)
+	}
+	syncGeoUntil(t, loop, func(s GeoStatus) bool { return loop.node.Settled() })
+	for key, data := range map[string][]byte{"geosite": site, "geoip": ip} {
+		if got := loop.node.geo.Status()[key].AppliedSHA256; got != sumOf(data) {
+			t.Fatalf("applied %s: %s", key, got)
+		}
+	}
+	if sites.Load() != 1 || ips.Load() != 2 || proc.killCount() != 1 {
+		t.Fatalf("sites=%d ips=%d restarts=%d", sites.Load(), ips.Load(), proc.killCount())
+	}
+	if err := os.Remove(filepath.Join(loop.cfg.GeoDir, sumOf(ip)+".dat")); err != nil {
+		t.Fatal(err)
+	}
+	reload := NewNodeConfig(loop.cfg, proc.fx, loop.node.caddy, discardLogger())
+	if err := reload.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if reload.state.Applied != nil || reload.geo.Status()["geoip"].AppliedSHA256 != "" {
+		t.Fatal("Load accepted a set with a missing file")
+	}
+}
 
 func geoSyncExtra(url string) map[string]any {
 	return map[string]any{

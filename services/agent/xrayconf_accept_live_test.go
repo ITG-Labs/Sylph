@@ -94,6 +94,36 @@ func TestLiveXrayAcceptsRoutedConfig(t *testing.T) {
 	}
 }
 
+func TestLiveXrayAcceptsManagedGeo(t *testing.T) {
+	img := xrayImage(t)
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	site, err := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{{Code: "RU", Domain: []*geodata.Domain{{
+		Type: geodata.Domain_Domain, Value: "example.ru", Attribute: []*geodata.Domain_Attribute{{Key: "ads"}},
+	}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := ipDat(t)
+	for _, data := range [][]byte{site, ip} {
+		if err := os.WriteFile(filepath.Join(dir, sumOf(data)+".dat"), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := routedProfile()
+	p.Rules = []noderoute.Rule{{Domain: []string{"geosite:ru@ads"}, To: "block"}, {IP: []string{"geoip:!ru"}, To: "direct"}}
+	geo := &SyncGeo{Version: 2, Sources: []GeoSource{managedSource("geosite", "domain", site), managedSource("geoip", "ip", ip)}}
+	cfg, err := BuildXrayRouted(XrayInput{Inbounds: goldenInbounds(), APIListen: "127.0.0.1:10085", Routing: p, GeoPrefix: "sylph", Geo: geo})
+	if err != nil || !bytes.Contains(cfg, []byte("ext:sylph/"+sumOf(ip)+".dat:!ru")) || !bytes.Contains(cfg, []byte("ext:sylph/"+sumOf(site)+".dat:ru@ads")) {
+		t.Fatalf("managed selectors: %v\n%s", err, cfg)
+	}
+	if out, err := xrayTest(t, img, dir, cfg); err != nil || !strings.Contains(out, "Configuration OK") {
+		t.Fatalf("xray rejected managed geo: %v\n%s", err, out)
+	}
+}
+
 func TestLiveXrayAcceptsXHTTPInbounds(t *testing.T) {
 	img := xrayImage(t)
 	full := cdnInbound("full", "full.example.ru", "/full")

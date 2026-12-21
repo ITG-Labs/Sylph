@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,39 @@ func geoRoutedProfile() *noderoute.Profile {
 	p := routedProfile()
 	p.Rules = []noderoute.Rule{{Domain: []string{"ru:ru"}, To: "block"}}
 	return p
+}
+
+func TestGeoIncompleteProfileDoesNotStart(t *testing.T) {
+	data := siteDat(t, "good.example")
+	for _, mode := range []string{"missing", "attribute", "kind", "size", "format"} {
+		t.Run(mode, func(t *testing.T) {
+			file := data
+			if mode == "format" {
+				file = []byte("not a database")
+			}
+			loop, fc := managedLoop(t, file, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(file)
+			})
+			setCore(fc, func(f *fakeCore) {
+				rule := &f.syncExtra["routing"].(*noderoute.Profile).Rules[0]
+				src := &f.syncExtra["geo"].(*SyncGeo).Sources[0]
+				switch mode {
+				case "missing":
+					rule.IP = []string{"geoip:!ru"}
+				case "attribute":
+					rule.Domain = []string{"geosite:ru@ads"}
+				case "kind":
+					src.Kind = "ip"
+				case "size":
+					src.Size++
+				}
+			})
+			syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.Error != "" })
+			if loop.node.proc.(*fakeProc).killCount() != 0 || loop.node.Settled() || loop.applied != nil {
+				t.Fatal("incomplete managed profile started")
+			}
+		})
+	}
 }
 
 func (r *nodeRig) withGeo() *GeoManager {
