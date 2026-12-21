@@ -246,6 +246,10 @@ func TestGeoSRSFallback(t *testing.T) {
 		if err := w.process(ctx, j); err != nil {
 			t.Fatal(err)
 		}
+		src, err := s.store.GeoRecord(ctx, in.SourceID)
+		if err != nil || src.Job == nil || src.Job.ID != j.ID || src.Job.State != "succeeded" {
+			t.Fatalf("SRS fallback blocked publication: job=%+v %v", src.Job, err)
+		}
 		v, err := s.GetClientRouting(ctx)
 		if err != nil || v.Geo.SRSStatus != want || v.Geo.FetchedAt == nil || v.Rules[0].Disabled {
 			t.Fatalf("refresh %+v %v", v, err)
@@ -262,10 +266,60 @@ func TestGeoSRSFallback(t *testing.T) {
 	if !stale.Geo.FetchedAt.Equal(*first.Geo.FetchedAt) || !stale.UpdatedAt.Equal(*first.UpdatedAt) || len(stale.Issues[0]) != 1 || !stale.Issues[0][0].Skip {
 		t.Fatalf("stale: %+v", stale)
 	}
+	tags = clientroute.Tags{Geosite: []string{"bad tag"}, Geoip: []string{"ru"}}
+	invalid := refresh("stale")
+	if !invalid.Geo.FetchedAt.Equal(*first.Geo.FetchedAt) || !invalid.UpdatedAt.Equal(*first.UpdatedAt) {
+		t.Fatalf("invalid tags replaced fallback: %+v", invalid)
+	}
 	tags = clientroute.Tags{Geosite: []string{"google"}, Geoip: []string{"ru"}}
 	last := refresh("loaded")
 	if !last.UpdatedAt.After(*first.UpdatedAt) || len(last.Issues[0]) != 0 {
 		t.Fatalf("retry: %+v", last)
+	}
+}
+
+func TestGeoSRSStorageFailure(t *testing.T) {
+	s, logs := setupServiceWithLogs(t)
+	ctx := t.Context()
+	initialGeo(t, s, true)
+	loadTags(t, s, []string{"google"}, []string{"ru"})
+	before, err := s.GeoList(ctx, "client", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := before.Sources[0]
+	if _, err := s.store.QueueGeo(ctx, store.GeoJobInput{SourceID: src.ID, ExpectedRevision: src.Revision, Operation: "refresh"}); err != nil {
+		t.Fatal(err)
+	}
+	j, err := s.store.ClaimGeo(ctx)
+	if err != nil || j == nil || j.SourceID != src.ID {
+		t.Fatalf("claim %v %v", j, err)
+	}
+	w := geoWorker{svc: s, fetch: func(_ context.Context, _, kind, _, _ string) (geodb.Snapshot, error) {
+		return geoCandidate(src.SHA256[:1], kind, true), nil
+	}, srs: func(context.Context) (clientroute.Tags, error) {
+		return clientroute.Tags{Geosite: []string{"google"}, Geoip: []string{"de"}}, nil
+	}}
+	if _, err := poolOf(s).Exec(ctx, `ALTER TABLE settings RENAME client_geo_tags TO hidden_tags`); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.process(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+	if !logs.has("geo_srs_preparation_failed") || strings.Contains(logs.String(), "client_geo_tags") {
+		t.Fatalf("storage diagnostics: %s", logs)
+	}
+	if _, err := poolOf(s).Exec(ctx, `ALTER TABLE settings RENAME hidden_tags TO client_geo_tags`); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.GeoList(ctx, "client", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := after.Sources[0]
+	if got.Job == nil || got.Job.State != "failed" || got.Job.Error != "Geo publication failed" || got.Revision != src.Revision ||
+		after.SRS.Status != "loaded" || after.SRS.Error != "" || !after.SRS.CheckedAt.Equal(*before.SRS.CheckedAt) {
+		t.Fatalf("storage failure: job=%+v revision=%d SRS=%+v", got.Job, got.Revision, after.SRS)
 	}
 }
 

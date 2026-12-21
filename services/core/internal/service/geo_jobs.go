@@ -13,6 +13,12 @@ import (
 	"github.com/ITG-Labs/sylph/services/core/internal/store"
 )
 
+const (
+	geoDownloadFailed    = "Geo download or validation failed"
+	geoPublicationFailed = "Geo publication failed"
+	geoRevisionChanged   = "Source revision changed"
+)
+
 type geoWorker struct {
 	svc   *Service
 	dir   string
@@ -72,7 +78,7 @@ func (w geoWorker) process(ctx context.Context, j *store.GeoJob) error {
 	st := w.svc.store
 	snap, err := w.fetch(ctx, w.dir, j.Kind, j.URL, j.SHA256URL)
 	if err != nil {
-		return st.FailGeo(ctx, j.ID, "Geo download or validation failed")
+		return st.FailGeo(ctx, j.ID, geoDownloadFailed)
 	}
 	var update *store.SRSUpdate
 	if j.Scope == "client" {
@@ -83,14 +89,19 @@ func (w geoWorker) process(ctx context.Context, j *store.GeoJob) error {
 		if ready {
 			update = &store.SRSUpdate{}
 			if tags, err := w.srs(ctx); err == nil {
-				update.Tags, _, _ = w.svc.prepareClientTags(ctx, tags)
+				update.Tags, _, err = w.svc.prepareClientTags(ctx, tags)
+				var invalid *FieldError
+				if err != nil && !errors.As(err, &invalid) {
+					w.svc.log.ErrorContext(ctx, "geo_srs_preparation_failed", "job_id", j.ID)
+					return st.FailGeo(ctx, j.ID, geoPublicationFailed)
+				}
 			}
 		}
 	}
 	if err := st.PublishGeoResult(ctx, j.ID, snap, update); err != nil {
-		reason := "Geo publication failed"
+		reason := geoPublicationFailed
 		if errors.Is(err, store.ErrStaleRevision) {
-			reason = "Source revision changed"
+			reason = geoRevisionChanged
 		}
 		return st.FailGeo(ctx, j.ID, reason)
 	}
