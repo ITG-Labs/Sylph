@@ -112,6 +112,70 @@ func TestGeoReuse(t *testing.T) {
 	}
 }
 
+func TestGeoCacheRetainsOnlyNeededSets(t *testing.T) {
+	files := map[string][]byte{}
+	var versions [][]byte
+	for _, name := range []string{"a", "b", "c", "bad", "worse"} {
+		data := siteDat(t, name+".example")
+		files[sumOf(data)] = data
+		versions = append(versions, data)
+	}
+	loop, fc := managedLoop(t, versions[0], func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(files[r.PathValue("sha")]) })
+	dir := loop.cfg.GeoDir
+	keep := []string{"legacy.dat", "legacy.dat.previous", strings.Repeat("a", 32) + ".dat", ".geo-local.tmp", "manual.reload", strings.Repeat("b", 64) + ".dat.reload.reload.tmp"}
+	orphan := strings.Repeat("f", 64) + ".dat"
+	remove := []string{orphan, orphan + ".reload", orphan + ".reload.tmp", ".geo-12345.tmp"}
+	for _, name := range append(slices.Clone(keep), remove...) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(name string, want bool) {
+		t.Helper()
+		if _, err := os.Stat(filepath.Join(dir, name)); want && err != nil || !want && !os.IsNotExist(err) {
+			t.Errorf("%s want present=%v: %v", name, want, err)
+		}
+	}
+	for _, data := range versions[:3] {
+		assignGeo(fc, data)
+		syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.AppliedSHA256 == sumOf(data) })
+	}
+	for _, name := range keep {
+		check(name, true)
+	}
+	for _, name := range remove {
+		check(name, false)
+	}
+	check(sumOf(versions[0])+".dat", false)
+	proc := loop.node.proc.(*fakeProc)
+	reloaded := NewNodeConfig(loop.cfg, proc.fx, loop.node.caddy, discardLogger())
+	reloaded.proc, reloaded.settle, reloaded.restartWait, reloaded.poll = proc, 0, loop.node.restartWait, loop.node.poll
+	if err := reloaded.Load(); err != nil {
+		t.Fatal(err)
+	}
+	loop.node = reloaded
+	for _, data := range versions[3:] {
+		assignGeo(fc, data)
+		proc.broken = func() bool {
+			disk, _ := os.ReadFile(loop.cfg.XrayConfig)
+			return strings.Contains(string(disk), sumOf(data))
+		}
+		syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.SHA256 == sumOf(data) && s.Error != "" })
+		check(sumOf(versions[1])+".dat", true)
+		check(sumOf(versions[2])+".dat", true)
+		check(sumOf(data)+".dat", true)
+		check(sumOf(data)+".dat.reload", true)
+	}
+	check(sumOf(versions[3])+".dat", false)
+	check(sumOf(versions[3])+".dat.reload", false)
+	proc.broken = nil
+	setCore(fc, func(f *fakeCore) { f.syncVersion++; f.syncExtra = nil })
+	tick(t, loop)
+	check(sumOf(versions[2])+".dat", true)
+	check(sumOf(versions[1])+".dat", false)
+	check(sumOf(versions[4])+".dat", false)
+}
+
 func TestGeoRepairWhileXrayStarts(t *testing.T) {
 	good, corrupt := siteDat(t, "good.example"), siteDat(t, "evil.example")
 	loop, _ := managedLoop(t, good, func(w http.ResponseWriter, r *http.Request) {

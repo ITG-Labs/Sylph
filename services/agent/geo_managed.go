@@ -9,7 +9,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"time"
 
@@ -92,6 +94,8 @@ func (g *GeoManager) reuse(e *Engine) bool {
 }
 
 func (g *GeoManager) prepare(ctx context.Context, core *CoreClient, s *geoSet) {
+	g.transfers.Lock()
+	defer g.transfers.Unlock()
 	if s.err != nil {
 		return
 	}
@@ -214,8 +218,74 @@ func (g *GeoManager) confirmReload() {
 func (g *GeoManager) setManaged(s *geoSet) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if s != nil || g.managed != nil {
+		g.collect = true
+	}
 	g.managed = s
 	g.applyError = ""
+}
+
+var geoTempName = regexp.MustCompile(`^\.geo-[0-9]{1,10}\.tmp$`)
+var geoConfigFile = regexp.MustCompile(`[0-9a-f]{64}\.dat`)
+var geoCacheName = regexp.MustCompile(`^([0-9a-f]{64}\.dat)(\.reload(\.tmp)?)?$`)
+
+func (n *NodeConfig) collectGeo(desired *SyncGeo) {
+	g := n.geo
+	if g == nil || !g.collect || !g.transfers.TryLock() {
+		return
+	}
+	defer g.transfers.Unlock()
+	if err := n.pruneGeo(desired); err != nil {
+		n.logger.Error("geo_cleanup_failed", "error", err.Error())
+		return
+	}
+	g.collect = false
+}
+
+func (n *NodeConfig) pruneGeo(desired *SyncGeo) error {
+	g := n.geo
+	keep := map[string]bool{}
+	for _, manifest := range []*SyncGeo{desired, n.state.AppliedGeo, n.state.PreviousGeo} {
+		if manifest.managed() {
+			for _, src := range manifest.Sources {
+				keep[src.SHA256+".dat"] = true
+			}
+		}
+	}
+	for _, path := range []string{n.cfg.XrayConfig, previousPath(n.cfg.XrayConfig)} {
+		data, err := os.ReadFile(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		for _, file := range geoConfigFile.FindAll(data, -1) {
+			keep[string(file)] = true
+		}
+	}
+	files, err := os.ReadDir(g.dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	changed := false
+	for _, file := range files {
+		if !file.Type().IsRegular() {
+			continue
+		}
+		name := file.Name()
+		if !geoTempName.MatchString(name) {
+			parts := geoCacheName.FindStringSubmatch(name)
+			if parts == nil || keep[parts[1]] && parts[3] == "" {
+				continue
+			}
+		}
+		if err := os.Remove(filepath.Join(g.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		changed = true
+	}
+	if changed {
+		return syncDir(g.dir)
+	}
+	return nil
 }
 
 func (g *GeoManager) managedStatus() map[string]GeoStatus {

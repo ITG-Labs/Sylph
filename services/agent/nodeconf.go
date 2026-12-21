@@ -39,6 +39,7 @@ type nodeState struct {
 	Applied            []Inbound          `json:"applied"`
 	AppliedRouting     *noderoute.Profile `json:"applied_routing,omitempty"`
 	AppliedGeo         *SyncGeo           `json:"applied_geo,omitempty"`
+	PreviousGeo        *SyncGeo           `json:"previous_geo,omitempty"`
 	AppliedServiceKeys []string           `json:"applied_service_keys,omitempty"`
 	AppliedEgress      []noderoute.Egress `json:"applied_egress,omitempty"`
 	XrayRejected       *rejection         `json:"xray_rejected,omitempty"`
@@ -568,6 +569,12 @@ func (n *NodeConfig) acceptXray(desired NodeDesired) bool {
 		next.AppliedRouting = desired.Routing
 		next.AppliedServiceKeys = slices.Clone(desired.ServiceKeys)
 		next.AppliedEgress = desired.Egress
+		if !reflect.DeepEqual(next.AppliedGeo, desired.Geo) {
+			next.PreviousGeo = next.AppliedGeo
+			if n.geo != nil {
+				n.geo.collect = true
+			}
+		}
 		next.AppliedGeo = desired.Geo
 		next.XrayRejected = nil
 		if err := writeJSONAtomic(n.cfg.NodeStatePath, next); err != nil {

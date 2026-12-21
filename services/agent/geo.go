@@ -52,6 +52,8 @@ type GeoManager struct {
 	retry      time.Duration
 	now        func() time.Time
 	mu         sync.Mutex
+	transfers  sync.Mutex
+	collect    bool
 	busy       atomic.Bool
 	state      map[string]geoEntry
 	wanted     []string
@@ -63,6 +65,7 @@ type GeoManager struct {
 func NewGeoManager(dir, statePath string, logger *slog.Logger) *GeoManager {
 	return &GeoManager{
 		dir:       dir,
+		collect:   true,
 		statePath: statePath,
 		client:    geodb.PublicClient(nil, geodb.PublicAddr),
 		allowHost: netaddr.PublicHost,
@@ -183,6 +186,8 @@ func (g *GeoManager) download(ctx context.Context, src GeoSource, need []string)
 		return "", 0, errors.New("bad source name")
 	}
 	d := geodb.Downloader{Client: g.client, AllowHost: g.hostAllowed, MaxBytes: g.maxBytes}
+	g.transfers.Lock()
+	defer g.transfers.Unlock()
 	snap, err := d.Stage(ctx, g.dir, src.Kind, src.URL, src.SHA256URL)
 	if err != nil {
 		return "", 0, err

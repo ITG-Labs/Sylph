@@ -69,6 +69,9 @@ func (l *Loop) RunOnce(ctx context.Context) error {
 		l.syncGeo(ctx)
 	}
 	applyErr := l.apply(ctx)
+	if syncErr == nil && l.geoJob == nil && ctx.Err() == nil {
+		l.node.collectGeo(l.engine.geo)
+	}
 	if applyErr != nil {
 		l.logger.Error("reconcile_failed", "error", applyErr.Error())
 	}
