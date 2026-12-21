@@ -3,6 +3,7 @@ import { Link } from "react-router"
 import { Route, TriangleAlert } from "lucide-react"
 import { ActionDialog } from "@/components/common/ActionDialog"
 import { Section } from "@/components/common/Section"
+import { useRoutingGate } from "@/components/routing/RuleState"
 import { Badge } from "@/components/ui/badge"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { core } from "@/lib/api"
@@ -36,6 +37,7 @@ export function GeoStatusList({ status }: { status: Node["geo_status"] }) {
 
 export function NodeRoutingSection({ node }: { node: Node }) {
   const profiles = useProfiles()
+  const { ready, notice, catalog } = useRoutingGate("server")
   const invalidate = useInvalidate()
   const [next, setNext] = useState<string | null>(null)
   const current = node.profile_id === null ? "none" : String(node.profile_id)
@@ -48,15 +50,16 @@ export function NodeRoutingSection({ node }: { node: Node }) {
   return (
     <Section title="Маршрутизация" description="куда нода направляет трафик пользователей">
       <div className="flex flex-col gap-4">
+        {notice}
         <div className="flex flex-col gap-2">
-          <Select value={current} onValueChange={(v) => v !== current && setNext(v)}>
+          <Select value={current} disabled={!profiles.data || !catalog || (!ready && node.profile_id === null)} onValueChange={(v) => v !== current && setNext(v)}>
             <SelectTrigger aria-label="Профиль маршрутизации">
               <SelectValue />
             </SelectTrigger>
-            <SelectContent>
+            <SelectContent collisionPadding={12} className="max-w-[calc(100vw-1.5rem)]">
               <SelectItem value="none">без профиля — весь трафик напрямую</SelectItem>
               {(profiles.data ?? []).map((p) => (
-                <SelectItem key={p.id} value={String(p.id)}>
+                <SelectItem key={p.id} value={String(p.id)} className="break-all" disabled={!ready}>
                   {p.name}
                 </SelectItem>
               ))}
@@ -96,15 +99,17 @@ export function NodeRoutingSection({ node }: { node: Node }) {
           </>
         }
         destructive
+        canConfirm={next === "none" || (ready && !!target)}
         confirmLabel={target ? "Назначить" : "Снять"}
         success={target ? "Профиль назначен" : "Профиль снят"}
         onConfirm={async () => {
           try {
-            await core.patch(`/v1/admin/nodes/${node.id}`, { profile_id: target ? target.id : null })
+            await core.patch(`/v1/admin/nodes/${node.id}`, next === "none" ? { profile_id: null, confirm_unassign: true } : { profile_id: target?.id })
           } catch (err) {
+            await invalidate(["geo-catalog"], ["profiles"], ["nodes"])
             throw new Error(describeRoutingError(err) ?? describeError(err))
           }
-          await invalidate(["nodes"], ["profiles"], ["overview"])
+          await invalidate(["nodes"], ["profiles"], ["profile"], ["profile-preview"], ["overview"], ["geo-catalog"])
         }}
       />
     </Section>

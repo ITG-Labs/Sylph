@@ -1,206 +1,112 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { ActionDialog } from "@/components/common/ActionDialog"
-import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { Textarea } from "@/components/ui/textarea"
-import { sniffProtocols, targets, type GeoSource, type Rule, type RoutingDoc } from "@/lib/routing"
-import type { Plan } from "@/lib/types"
+import type { GeoSource } from "@/lib/geo"
+import { sniffProtocols, targets, type Profile, type Rule, type RoutingDoc } from "@/lib/routing"
+import type { Node, Plan } from "@/lib/types"
+import { Choice, RuleConditions, useConditions } from "./RuleConditions"
 import { CheckChip, Field, splitList } from "./parts"
 
-const networks = [
-  { value: "any", label: "любая" },
-  { value: "tcp", label: "TCP" },
-  { value: "udp", label: "UDP" },
-  { value: "tcp,udp", label: "TCP и UDP" },
-]
-
-export function RuleDialog({
-  open,
-  onOpenChange,
-  doc,
-  rule,
-  plans,
-  sources,
-  onSave,
-}: {
-  open: boolean
-  onOpenChange: (v: boolean) => void
+export function RuleDialog({ doc, profiles, nodes, rule, plans = [], sources, refs, initialSource, missing, locked, onClose, onSave }: {
   doc: RoutingDoc
+  profiles?: Profile[]
+  nodes?: Node[]
   rule?: Rule
-  plans: Plan[]
+  plans?: Plan[]
   sources: GeoSource[]
-  onSave: (r: Rule) => void
+  refs?: string[]
+  initialSource?: string
+  missing?: string[]
+  locked?: boolean
+  onClose: () => void
+  onSave: (rule: Rule, profile?: Profile) => void | Promise<void>
 }) {
-  const [mode, setMode] = useState<"match" | "plan">("match")
-  const [name, setName] = useState("")
-  const [domain, setDomain] = useState("")
-  const [ip, setIp] = useState("")
-  const [port, setPort] = useState("")
-  const [network, setNetwork] = useState("any")
-  const [protocol, setProtocol] = useState<string[]>([])
-  const [inbound, setInbound] = useState("")
-  const [planIds, setPlanIds] = useState<number[]>([])
-  const [to, setTo] = useState("")
-
-  useEffect(() => {
-    if (!open) return
-    setMode(rule?.plans?.length ? "plan" : "match")
-    setName(rule?.name ?? "")
-    setDomain(rule?.domain?.join("\n") ?? "")
-    setIp(rule?.ip?.join("\n") ?? "")
-    setPort(rule?.port ?? "")
-    setNetwork(rule?.network || "any")
-    setProtocol(rule?.protocol ?? [])
-    setInbound(rule?.inbound?.join(", ") ?? "")
-    setPlanIds(rule?.plans ?? [])
-    setTo(rule?.to ?? "")
-  }, [open, rule])
-
-  const all = targets(doc)
-  const built: Rule =
-    mode === "plan"
-      ? { ...(name.trim() ? { name: name.trim() } : {}), plans: planIds, to }
-      : {
-          ...(name.trim() ? { name: name.trim() } : {}),
-          ...(splitList(domain).length ? { domain: splitList(domain) } : {}),
-          ...(splitList(ip).length ? { ip: splitList(ip) } : {}),
-          ...(port.trim() ? { port: port.replace(/\s+/g, "") } : {}),
-          ...(network !== "any" ? { network } : {}),
-          ...(protocol.length ? { protocol } : {}),
-          ...(splitList(inbound).length ? { inbound: splitList(inbound) } : {}),
-          to,
-        }
-  const conditions = mode === "plan" ? planIds.length > 0 : Object.keys(built).some((k) => k !== "name" && k !== "to")
-  const problem = !conditions ? (mode === "plan" ? "отметьте хотя бы один тариф" : "нужно хотя бы одно условие") : !all.some((t) => t.value === to) ? "выберите направление" : null
-  const domainSources = sources.filter((s) => s.kind === "domain")
-  const ipSources = sources.filter((s) => s.kind === "ip")
-
+  const [selected, select] = useState(profiles?.[0])
+  const profile = profiles?.find((p) => p.id === selected?.id)
+  const changed = selected && selected.revision !== profile?.revision
+  const [byPlan, mode] = useState(!!rule?.plans?.length)
+  const [name, setName] = useState(rule?.name ?? "")
+  const [to, setTo] = useState(rule?.to ?? doc.default)
+  const [protocol, setProtocol] = useState(rule?.protocol ?? [])
+  const [inbound, setInbound] = useState(rule?.inbound?.join(", ") ?? "")
+  const [planIds, setPlanIds] = useState(rule?.plans ?? [])
+  const state = useConditions("server", sources, rule, refs, missing)
+  const directions = targets(profile?.doc ?? selected?.doc ?? doc)
+  const tags = splitList(inbound)
+  const conditions = byPlan ? { plans: planIds } : {
+    ...state.match,
+    ...(protocol.length && { protocol }),
+    ...(tags.length && { inbound: tags }),
+  }
+  const built: Rule = {
+    ...(name.trim() && { name: name.trim() }),
+    ...conditions,
+    to,
+    ...(rule?.disabled && { disabled: true, disabled_reason: rule.disabled_reason }),
+  }
+  const tooMany = [built.ip, built.domain, built.inbound].some((list) => list && list.length > 1000)
+  const valid = byPlan ? planIds.length && planIds.length <= 50 : Object.keys(conditions).length && !state.problem && !tooMany
+  const affected = profile?.node_ids.map((id) => nodes?.find((n) => n.id === id)?.name ?? `нода ${id}`)
   return (
-    <ActionDialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title={rule ? "Правило" : "Новое правило"}
-      description={mode === "plan" ? "пользователи выбранных тарифов на ноде; правило применяется в работающем xray, изменение состава не требует перезапуска" : "все условия правила должны выполняться одновременно; внутри списка достаточно совпадения любого значения"}
-      consequencesBelow
-      consequences={problem ? <p>{problem}</p> : undefined}
-      confirmLabel={rule ? "Готово" : "Добавить"}
-      canConfirm={!problem}
-      onConfirm={async () => onSave(built)}
-    >
-      <Tabs value={mode} onValueChange={(v) => setMode(v as "match" | "plan")}>
-        <TabsList className="w-full">
-          <TabsTrigger value="match">По условиям</TabsTrigger>
-          <TabsTrigger value="plan">По тарифу</TabsTrigger>
-        </TabsList>
-      </Tabs>
-      <Field id="rl-name" label="Название" hint="необязательно; помогает описать назначение правила">
-        <Input id="rl-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={64} placeholder={mode === "plan" ? "Тариф через выбранный выход" : "Блокировка торрентов"} />
-      </Field>
-
-      {mode === "match" ? (
-        <>
-          <Field
-            id="rl-domain"
-            label="Домены"
-            hint={
-              <>
-                example.com — вместе с поддоменами; префиксы full:, keyword:, regexp:; geosite:тег из образа xray
-                {domainSources.length > 0 && (
-                  <span className="mt-1.5 flex flex-wrap items-center gap-1">
-                    свои базы:
-                    {domainSources.map((s) => (
-                      <Badge key={s.id} variant="outline" className="font-mono">
-                        {s.name}:тег
-                      </Badge>
-                    ))}
-                  </span>
-                )}
-              </>
-            }
-          >
-            <Textarea id="rl-domain" value={domain} onChange={(e) => setDomain(e.target.value)} rows={3} className="font-mono text-xs" placeholder={"geosite:category-ads-all\nexample.com"} />
-          </Field>
-          <Field
-            id="rl-ip"
-            label="IP"
-            hint={
-              <>
-                адреса и подсети; geoip:тег из образа xray
-                {ipSources.length > 0 && (
-                  <span className="mt-1.5 flex flex-wrap items-center gap-1">
-                    свои базы:
-                    {ipSources.map((s) => (
-                      <Badge key={s.id} variant="outline" className="font-mono">
-                        {s.name}:тег
-                      </Badge>
-                    ))}
-                  </span>
-                )}
-              </>
-            }
-          >
-            <Textarea id="rl-ip" value={ip} onChange={(e) => setIp(e.target.value)} rows={2} className="font-mono text-xs" placeholder={"geoip:ru\n1.1.1.0/24"} />
-          </Field>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field id="rl-port" label="Порты назначения" hint="например, 443 или 1000-2000; несколько значений через запятую">
-              <Input id="rl-port" value={port} onChange={(e) => setPort(e.target.value)} className="font-mono text-xs" />
-            </Field>
-            <Field label="Сеть">
-              <Select value={network} onValueChange={setNetwork}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {networks.map((n) => (
-                    <SelectItem key={n.value} value={n.value}>
-                      {n.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
+    <ActionDialog open wide onOpenChange={onClose} title={rule ? "Изменить правило" : "Новое правило"}
+      confirmLabel={rule ? "Сохранить" : "Добавить правило"}
+      canConfirm={!locked && !changed && !!valid && directions.some((t) => t.value === to)}
+      consequencesBelow consequences={affected?.length ? (
+        <p className="[overflow-wrap:anywhere]">На нодах профиля перезапустится Xray: {affected.join(", ")}. Активные соединения прервутся.</p>
+      ) : undefined}
+      onConfirm={async () => onSave(built, profile)}>
+      {profiles ? (
+        <Choice label="Серверный профиль" value={String(selected?.id)} options={profiles.map((p) => ({ value: String(p.id), label: p.name }))}
+          change={(id) => {
+            const next = profiles.find((p) => p.id === Number(id))
+            if (!next) return
+            select(next)
+            if (!targets(next.doc).some((t) => t.value === to)) setTo(next.doc.default)
+          }} />
+      ) : (
+        <Tabs value={byPlan ? "plan" : "match"} onValueChange={(v) => mode(v === "plan")}>
+          <TabsList className="w-full">
+            <TabsTrigger value="match">По условиям</TabsTrigger>
+            <TabsTrigger value="plan">По тарифу</TabsTrigger>
+          </TabsList>
+        </Tabs>
+      )}
+      {changed && <p role="alert" className="text-sm text-warning">Профиль изменился. Откройте редактор заново и проверьте направление.</p>}
+      <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2">
+        <Field label="Название" id="rl-name">
+          <Input id="rl-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={64} placeholder="Необязательно" />
+        </Field>
+        <Choice label="Направление" value={to} options={directions} change={setTo} />
+      </div>
+      {byPlan ? (
+        <Field label="Тарифы" hint="Правила по тарифам применяются после остальных. До 50 тарифов в правиле.">
+          <div className="flex flex-wrap gap-2">
+            {plans.map((p) => (
+              <CheckChip key={p.id} checked={planIds.includes(p.id)} onChange={(v) => setPlanIds(v ? [...planIds, p.id] : planIds.filter((y) => y !== p.id))}>
+                <span className="break-all">{p.name}</span>
+              </CheckChip>
+            ))}
           </div>
-          <Field label="Протокол" hint="xray определяет протокол по первым байтам соединения">
+        </Field>
+      ) : (
+        <RuleConditions state={state} initialSource={initialSource}>
+          <Field label="Протокол">
             <div className="flex flex-wrap gap-2">
               {sniffProtocols.map((p) => (
-                <CheckChip key={p.value} checked={protocol.includes(p.value)} onChange={(v) => setProtocol((x) => (v ? [...x, p.value] : x.filter((y) => y !== p.value)))}>
+                <CheckChip key={p.value} checked={protocol.includes(p.value)} onChange={(v) => setProtocol(v ? [...protocol, p.value] : protocol.filter((y) => y !== p.value))}>
                   {p.label}
                 </CheckChip>
               ))}
             </div>
           </Field>
-          <Field id="rl-inbound" label="Вход ноды" hint="теги входов через запятую; правило применяется только к соединениям через эти входы">
-            <Input id="rl-inbound" value={inbound} onChange={(e) => setInbound(e.target.value)} className="font-mono text-xs" />
+          <Field label="Вход ноды" id="rl-inbound">
+            <Input id="rl-inbound" value={inbound} onChange={(e) => setInbound(e.target.value)} placeholder="Теги через запятую" />
           </Field>
-        </>
-      ) : (
-        <Field label="Тарифы" hint="правила по тарифам всегда располагаются после остальных">
-          <div className="flex flex-wrap gap-2">
-            {plans.map((p) => (
-              <CheckChip key={p.id} checked={planIds.includes(p.id)} onChange={(v) => setPlanIds((x) => (v ? [...x, p.id] : x.filter((y) => y !== p.id)))}>
-                {p.name}
-              </CheckChip>
-            ))}
-          </div>
-        </Field>
+        </RuleConditions>
       )}
-
-      <Field label="Направление">
-        <Select value={to} onValueChange={setTo}>
-          <SelectTrigger>
-            <SelectValue placeholder="Выберите выход или балансировщик" />
-          </SelectTrigger>
-          <SelectContent>
-            {all.map((t) => (
-              <SelectItem key={t.value} value={t.value}>
-                {t.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </Field>
+      {tooMany && <p className="text-sm text-warning">Не более 1000 значений в каждом списке.</p>}
+      {rule?.disabled && <p className="text-xs text-warning">Правило отключено. После исправления включите его вручную в списке.</p>}
     </ActionDialog>
   )
 }

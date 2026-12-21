@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { issuesFor, moveRule, putBody, reasonLabels, ruleKey, type ClientRule } from "./clientRouting"
+import { clientLimit, issuesFor, moveRule, putBody, reasonLabels, ruleKey, type ClientRule } from "./clientRouting"
 
 const a: ClientRule = { name: "a", action: "direct", domain: ["a.ru"] }
 const b: ClientRule = { name: "b", action: "block", port: "25" }
@@ -16,6 +16,19 @@ describe("moveRule", () => {
 })
 
 describe("putBody", () => {
+  it("distinguishes disabled rules and retains the reason only while disabled", () => {
+    const disabled = { ...a, disabled: true, disabled_reason: "missing_geo" as const }
+    expect(putBody([disabled, { ...disabled, disabled: false }], 8)).toEqual({ revision: 8, rules: [disabled, a] })
+    expect(ruleKey(disabled)).not.toBe(ruleKey(a))
+  })
+  it("counts disabled rules and normalized values but excludes status from the UTF-8 limit", () => {
+    const disabled = { ...a, disabled: true, disabled_reason: "missing_geo" as const }
+    expect(clientLimit(Array(65).fill(disabled))).toContain("64")
+    expect(clientLimit([{ ...disabled, domain: Array(1001).fill("a.ru") }])).toContain("1000")
+    const atLimit = { ...disabled, domain: [...Array(33).fill("keyword:" + "я".repeat(240)), "keyword:" + "a".repeat(127)] }
+    expect(clientLimit([atLimit])).toBeNull()
+    expect(clientLimit([{ ...atLimit, domain: [...atLimit.domain, "a.ru"] }])).toContain("16")
+  })
   it("drops empty values, stray node ids and empty fields", () => {
     const body = putBody([{ name: " p ", action: "proxy", node_id: 5, domain: ["a.ru", " ", ""], ip: [], port: " ", network: "" }], 4)
     expect(body).toEqual({ rules: [{ name: "p", action: "proxy", domain: ["a.ru"] }], revision: 4 })
@@ -27,7 +40,7 @@ describe("putBody", () => {
 
 describe("reasonLabels", () => {
   it("covers every reason the core sends", () => {
-    for (const r of ["port", "network", "keyword", "regexp", "category_format", "domain_format", "limits", "node_via_active"]) {
+    for (const r of ["port", "network", "keyword", "regexp", "category_format", "domain_format", "limits", "node_via_active", "full", "prefix", "srs_missing", "srs_unavailable", "srs_stale", "srs_source"]) {
       expect(reasonLabels[r]).toBeTruthy()
     }
   })

@@ -6,31 +6,39 @@ import { LoadError, LoadingBlock } from "@/components/common/QueryState"
 import { Empty } from "@/components/common/Section"
 import { PageHeader } from "@/components/layout/PageHeader"
 import { CategoryList } from "@/components/routing/CategoryPicker"
+import { GeoRuleDialog } from "@/components/routing/GeoRuleDialog"
 import { GeoSourceDialog, type SourceAction } from "@/components/routing/GeoSourceDialog"
 import { GeoSourcesSection } from "@/components/routing/GeoSourcesSection"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { maxClientRules } from "@/lib/clientRouting"
 import { geoAvailable, type GeoScope } from "@/lib/geo"
-import { useGeoCatalog } from "@/lib/queries"
+import { useClientRouting, useGeoCatalog } from "@/lib/queries"
 
 interface GeoPageProps {
   scope: GeoScope
-  onCreateRule?: (draft: { scope: GeoScope; refs: string[]; initialSource: string }) => void
+}
+
+function ClientCreateButton({ disabled, open }: { disabled: boolean; open: (button: HTMLButtonElement) => void }) {
+  const client = useClientRouting()
+  const full = (client.data?.rules.length ?? 0) >= maxClientRules
+  return <Button disabled={disabled || full} onClick={(e) => open(e.currentTarget)}>{full ? "Лимит: 64 правила" : "Создать правило"}<ArrowRight /></Button>
 }
 
 export function GeoPage(props: GeoPageProps) {
   return <Catalog key={props.scope} {...props} />
 }
 
-function Catalog({ scope, onCreateRule }: GeoPageProps) {
+function Catalog({ scope }: GeoPageProps) {
   const navigate = useNavigate()
   const query = useGeoCatalog(scope)
   const catalog = query.data
   const [current, choose] = useState<number>()
   const [refs, setRefs] = useState<string[]>([])
   const [dialog, setDialog] = useState<SourceAction>()
+  const [rule, setRule] = useState<{ refs: string[]; initialSource: string }>()
   const trigger = useRef<HTMLButtonElement | null>(null)
   const open = (action: SourceAction, button: HTMLButtonElement | null) => {
     trigger.current = button
@@ -38,11 +46,16 @@ function Catalog({ scope, onCreateRule }: GeoPageProps) {
   }
   const close = () => {
     setDialog(undefined)
+    setRule(undefined)
     requestAnimationFrame(() => trigger.current?.focus())
   }
   const source = catalog?.sources.find((s) => s.id === current) ?? catalog?.sources[0]
   const available = new Set(catalog?.sources.filter(geoAvailable).map((s) => s.name))
   const canCreate = catalog?.ready && refs.every((ref) => available.has(ref.split(":")[0]))
+  const create = (button: HTMLButtonElement) => {
+    trigger.current = button
+    if (source) setRule({ refs, initialSource: source.name })
+  }
   return (
     <>
       <div className="max-sm:[&>div]:mb-4 max-sm:[&>div]:flex-row max-sm:[&>div]:items-center max-sm:[&>div]:justify-between max-sm:[&>div>div:last-child]:w-auto">
@@ -105,15 +118,14 @@ function Catalog({ scope, onCreateRule }: GeoPageProps) {
                 </DialogContent>
               </Dialog>
             </div>
-            {onCreateRule && source && (
-              <Button disabled={!canCreate} onClick={() => onCreateRule({ scope, refs, initialSource: source.name })}>
-                Создать правило<ArrowRight />
-              </Button>
+            {scope === "client" ? <ClientCreateButton disabled={!canCreate} open={create} /> : (
+              <Button disabled={!canCreate} onClick={(e) => create(e.currentTarget)}>Создать правило<ArrowRight /></Button>
             )}
           </motion.div>
         )}
       </AnimatePresence>
       {refs.length > 0 && <div className="h-20" />}
+      {rule && <GeoRuleDialog scope={scope} {...rule} onClose={close} />}
     </>
   )
 }

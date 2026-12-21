@@ -6,6 +6,7 @@ import { ActionDialog } from "@/components/common/ActionDialog"
 import { LoadError, LoadingBlock } from "@/components/common/QueryState"
 import { Empty } from "@/components/common/Section"
 import { Field } from "@/components/routing/parts"
+import { useRoutingGate } from "@/components/routing/RuleState"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -18,16 +19,19 @@ import { isPlanRule, kindLabels, starterDoc, type Profile } from "@/lib/routing"
 function Summary({ p }: { p: Profile }) {
   const kinds = [...new Set(p.doc.outbounds.map((o) => kindLabels[o.kind].toLowerCase()))]
   const plan = p.doc.rules.filter(isPlanRule).length
+  const disabled = p.doc.rules.filter((rule) => rule.disabled).length
   return (
     <span className="text-muted-foreground">
       {p.doc.outbounds.length} {plural(p.doc.outbounds.length, "выход", "выхода", "выходов")} ({kinds.join(", ")}) · {p.doc.rules.length} {plural(p.doc.rules.length, "правило", "правила", "правил")}
       {plan > 0 && `, из них по тарифу ${plan}`}
+      {disabled > 0 && <span className="text-warning"> · отключено: {disabled}</span>}
     </span>
   )
 }
 
 export function RoutingPage() {
   const profiles = useProfiles()
+  const { ready, notice } = useRoutingGate("server")
   const invalidate = useInvalidate()
   const navigate = useNavigate()
   const [creating, setCreating] = useState(false)
@@ -45,6 +49,7 @@ export function RoutingPage() {
               Клиентский роутинг
             </Button>
             <Button
+              disabled={!ready}
               onClick={() => {
                 setName("")
                 setCreating(true)
@@ -56,6 +61,7 @@ export function RoutingPage() {
           </>
         }
       />
+      {notice}
       {profiles.isPending ? (
         <LoadingBlock rows={3} />
       ) : profiles.isError ? (
@@ -106,7 +112,7 @@ export function RoutingPage() {
             {profiles.data.map((p) => (
               <Link key={p.id} to={`/routing/${p.id}`} className="glass-thin flex flex-col gap-2 rounded-2xl p-4 transition-transform duration-200 ease-glide active:scale-[0.985]">
                 <div className="flex items-start justify-between gap-2">
-                  <span className="font-medium">{p.name}</span>
+                  <span className="font-medium break-all">{p.name}</span>
                   <span className="text-sm text-muted-foreground tabular-nums">
                     {p.nodes} {plural(p.nodes, "нода", "ноды", "нод")}
                   </span>
@@ -131,11 +137,11 @@ export function RoutingPage() {
         title="Новый профиль"
         description="профиль создаётся с выходами «напрямую» и «блокировка»; назначается нодам на их странице"
         confirmLabel="Создать"
-        canConfirm={name.trim() !== ""}
+        canConfirm={ready && name.trim() !== ""}
         success="Профиль создан"
         onConfirm={async () => {
           const p = await core.post<Profile>("/v1/admin/profiles", { name: name.trim(), doc: starterDoc() })
-          await invalidate(["profiles"])
+          await invalidate(["profiles"], ["geo-catalog"])
           navigate(`/routing/${p.id}`)
         }}
       >
