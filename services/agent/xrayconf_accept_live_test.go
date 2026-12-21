@@ -113,11 +113,21 @@ func TestLiveXrayAcceptsManagedGeo(t *testing.T) {
 		}
 	}
 	p := routedProfile()
-	p.Rules = []noderoute.Rule{{Domain: []string{"geosite:ru@ads"}, To: "block"}, {IP: []string{"geoip:!ru"}, To: "direct"}}
+	p.Rules = []noderoute.Rule{
+		{Domain: []string{"geosite:ru@ads"}, To: "block"},
+		{IP: []string{"geoip:!!ru"}, To: "block"},
+		{IP: []string{"geoip:!!!ru"}, To: "direct"},
+		{IP: []string{"geoip:!ru"}, To: "direct"},
+	}
 	geo := &SyncGeo{Version: 2, Sources: []GeoSource{managedSource("geosite", "domain", site), managedSource("geoip", "ip", ip)}}
 	cfg, err := BuildXrayRouted(XrayInput{Inbounds: goldenInbounds(), APIListen: "127.0.0.1:10085", Routing: p, GeoPrefix: "sylph", Geo: geo})
-	if err != nil || !bytes.Contains(cfg, []byte("ext:sylph/"+sumOf(ip)+".dat:!ru")) || !bytes.Contains(cfg, []byte("ext:sylph/"+sumOf(site)+".dat:ru@ads")) {
+	if err != nil || !bytes.Contains(cfg, []byte("ext:sylph/"+sumOf(site)+".dat:ru@ads")) {
 		t.Fatalf("managed selectors: %v\n%s", err, cfg)
+	}
+	for _, code := range []string{"!ru", "!!ru", "!!!ru"} {
+		if !bytes.Contains(cfg, []byte("ext:sylph/"+sumOf(ip)+".dat:"+code)) {
+			t.Fatalf("missing selector %s: %s", code, cfg)
+		}
 	}
 	if out, err := xrayTest(t, img, dir, cfg); err != nil || !strings.Contains(out, "Configuration OK") {
 		t.Fatalf("xray rejected managed geo: %v\n%s", err, out)

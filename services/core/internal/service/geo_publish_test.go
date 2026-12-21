@@ -146,6 +146,26 @@ func TestGeoPublishLegacyNegatedDomains(t *testing.T) {
 	if active, err := s.store.GeoActive(ctx, "server"); err != nil || active {
 		t.Fatalf("negated IP dependency was skipped: %v %v", active, err)
 	}
+	checkSync := func(managed bool) {
+		t.Helper()
+		resp, err := s.SyncNodeUsers(ctx, n.CertCN, -1, AgentCaps{GeoV2: true})
+		if err != nil || resp.Routing == nil || resp.Geo == nil || len(resp.Routing.Rules) == 0 {
+			t.Fatalf("sync managed=%v: %+v %v", managed, resp, err)
+		}
+		block := resp.Routing.Rules[len(resp.Routing.Rules)-1]
+		if block.To != "block" || block.Disabled || !slices.Equal(block.IP, []string{"geoip:!!ru", "countries:!!!ru"}) {
+			t.Fatalf("lost block managed=%v: %+v", managed, block)
+		}
+		sources := resp.Geo.Sources
+		if managed {
+			if resp.Geo.Version != 2 || len(sources) != 2 || sources[0].Name != "countries" || sources[1].Name != "geoip" {
+				t.Fatalf("managed sources: %+v", resp.Geo)
+			}
+		} else if resp.Geo.Version != 0 || len(sources) != 1 || sources[0].URL != g.URL {
+			t.Fatalf("legacy sources: %+v", resp.Geo)
+		}
+	}
+	checkSync(false)
 	id := geoReplacement(t, s, "server", g.Name, g.URL)
 	if err := s.store.PublishGeo(ctx, id, geoCandidate("c", "ip", false)); err != nil {
 		t.Fatal(err)
@@ -153,6 +173,7 @@ func TestGeoPublishLegacyNegatedDomains(t *testing.T) {
 	if active, err := s.store.GeoActive(ctx, "server"); err != nil || !active {
 		t.Fatalf("ignored legacy domain blocked activation: %v %v", active, err)
 	}
+	checkSync(true)
 	v, err := s.GetProfile(ctx, row.ID)
 	if err != nil || v.Revision != row.Revision+1 || len(v.Missing) != 5 ||
 		len(v.Missing[0])+len(v.Missing[1])+len(v.Missing[2])+len(v.Missing[4]) != 0 || !slices.Equal(v.Missing[3], []string{"geosite:google@ads"}) {
