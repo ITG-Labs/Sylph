@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { clientLimit, issuesFor, moveRule, putBody, reasonLabels, ruleKey, type ClientRule } from "./clientRouting"
+import { ApiError } from "./errors"
+import { describeRoutingError, translateRouting } from "./routing"
 
 const a: ClientRule = { name: "a", action: "direct", domain: ["a.ru"] }
 const b: ClientRule = { name: "b", action: "block", port: "25" }
@@ -12,6 +14,28 @@ describe("moveRule", () => {
   it("ignores out-of-range moves", () => {
     expect(moveRule([a, b], 0, -1).map((r) => r.name)).toEqual(["a", "b"])
     expect(moveRule([a, b], 1, 2).map((r) => r.name)).toEqual(["a", "b"])
+  })
+})
+
+describe("clientLimit", () => {
+  it("allows Core to normalize 410 expanded IPv6 addresses before enforcing the byte limit", () => {
+    const ip = Array.from({ length: 410 }, (_, i) => `2001:0db8:0000:0000:0000:0000:0000:${i.toString(16).padStart(4, "0")}`)
+    const rule: ClientRule = { action: "direct", name: "IPv6", ip }
+    expect(JSON.stringify([rule]).length).toBe(17262)
+    expect(clientLimit([rule])).toBeNull()
+    expect(putBody([rule], 5).rules[0].ip).toEqual(ip)
+    expect(clientLimit([rule, { ...a, domain: Array(591).fill("a.ru") }])).toContain("1000")
+  })
+  it("allows CIDR masking but still blocks definite overflows with IP conditions", () => {
+    const ip = Array.from({ length: 920 }, (_, i) => `${100 + Math.floor(i / 100)}.${100 + i % 100}.255.255/16`)
+    expect(clientLimit([{ ...c, ip }])).toBeNull()
+    expect(clientLimit([{ ...c, ip: ip.map((v) => v.split("/")[0]) }])).toContain("16 КиБ")
+    expect(clientLimit([{ ...c, ip: [...Array(900).fill("geoip:category-ru"), "::1"] }])).toContain("16 КиБ")
+  })
+  it("explains the normalized size limit for both draft checks and catalog saves", () => {
+    const error = new ApiError(400, "validation", "rules", "the rule set must fit in 16384 bytes")
+    expect(translateRouting(error.message)).toContain("16 КиБ")
+    expect(describeRoutingError(error)).toContain("16 КиБ")
   })
 })
 

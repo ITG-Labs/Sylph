@@ -352,6 +352,30 @@ it("refreshes the saved rules after activation, leaving a returned category disa
   expect(toggle.getAttribute("aria-checked")).toBe("false")
 })
 
+it("submits expanded IPs for checking and keeps the draft with the normalized size error on save", async () => {
+  const ip = Array.from({ length: 410 }, (_, i) => `2001:0db8:0000:0000:0000:0000:0000:${i.toString(16).padStart(4, "0")}`)
+  const client = structuredClone(initial)
+  client.rules[0].domain = Array(25).fill("keyword:" + "a".repeat(450))
+  const checks: ClientRule[] = []
+  const { writes } = setup("/routing/clients", { client, handle(path, req) {
+    if (path === "client-routing/issues" && req.method === "POST") checks.push(JSON.parse(String(req.body)).rule)
+    if (path === "client-routing" && req.method === "PUT") {
+      return Response.json({ field: "rules", message: "the rule set must fit in 16384 bytes" }, { status: 400 })
+    }
+  } })
+  await screen.findByText("Офис")
+  click("Правило")
+  fill("Название", "IPv6")
+  click("Домены, IP, порты и сеть")
+  fill("Домены, IP и подсети", ip.join("\n"))
+  await submit("Добавить правило")
+  expect(checks).toEqual([{ action: "direct", name: "IPv6", ip }])
+  click("Сохранить")
+  expect((await screen.findByRole("alert")).textContent).toContain("16 КиБ")
+  expect(writes[0].body.rules[2].ip).toEqual(ip)
+  expect(screen.getByRole("switch", { name: "Включить IPv6" })).toBeTruthy()
+})
+
 it("keeps a catalog draft visible when the last free client slot is taken", async () => {
   const { qc } = setup("/geo/clients")
   await create()

@@ -102,6 +102,13 @@ export function normalizeRule(r: ClientRule): ClientRule {
 
 export const maxClientRules = 64
 
+function shortestIPForSize(value: string) {
+  if (/^geoip:/i.test(value)) return value
+  const [address, bits] = value.split("/")
+  if (bits === undefined) return address.includes(":") ? "::" : address
+  return address.includes(":") ? `::/${bits}` : `0.0.0.0/${bits}`
+}
+
 export function clientLimit(rules: ClientRule[]): string | null {
   if (rules.length > maxClientRules) return `Можно добавить до ${maxClientRules} правил.`
   const content = rules.map((rule) => {
@@ -109,6 +116,7 @@ export function clientLimit(rules: ClientRule[]): string | null {
     delete r.disabled
     delete r.disabled_reason
     if (r.domain) r.domain = r.domain.map((v) => v.includes(":") ? v : `domain:${v}`)
+    if (r.ip) r.ip = r.ip.map(shortestIPForSize)
     return r
   })
   const values = content.reduce((n, r) => n + (r.ip?.length ?? 0) + (r.domain?.length ?? 0), 0)

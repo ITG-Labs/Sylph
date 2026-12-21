@@ -63,6 +63,7 @@ export function ClientRoutingPage() {
   const view = stale ? base : saved
   const locked = !ready || saving
   const problem = stale ? "Правила изменились. Нажмите «Отменить», чтобы загрузить актуальную версию." : clientLimit(rules)
+  const warning = problem ?? (fieldError?.index === null ? fieldError.text : null)
   const current = dialog?.index !== undefined ? rules[dialog.index] : undefined
   const update = (next: ClientRule[]) => {
     setFieldError(null)
@@ -87,7 +88,7 @@ export function ClientRoutingPage() {
         await invalidate(["client-routing"], ["geo-catalog"])
       } else if (err instanceof ApiError && err.field) {
         setFieldError({ index: fieldIndex(err.field), text: translateRouting(err.message) })
-        toast.error(describeError(err))
+        toast.error(describeRoutingError(err) ?? describeError(err))
       } else {
         toast.error(describeError(err))
       }
@@ -185,7 +186,7 @@ export function ClientRoutingPage() {
             transition={{ type: "spring", bounce: 0.25, duration: 0.5 }}
             className="glass-strong fixed inset-x-3 bottom-3 z-40 mx-auto flex max-w-3xl flex-col gap-2 rounded-3xl p-3 sm:flex-row sm:items-center lg:left-[17.5rem]"
           >
-            <div className="min-w-0 flex-1 px-2 text-sm">{problem ? <span className="text-warning">{problem}</span> : "Есть несохранённые изменения"}</div>
+            <div className="min-w-0 flex-1 px-2 text-sm">{warning ? <span role="alert" className="text-warning">{warning}</span> : "Есть несохранённые изменения"}</div>
             <div className="flex gap-2 max-sm:justify-end">
               <Button
                 variant="ghost"

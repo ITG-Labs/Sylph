@@ -348,6 +348,7 @@ export function warningText(w: ProfileWarning, nodeName: (id: number) => string)
 }
 
 const messages: [RegExp, string][] = [
+  [/^the rule set must fit in 16384 bytes$/, "После нормализации набор правил превышает 16 КиБ. Сократите список условий."],
   [/must be a public hostname or IP/, "укажите публичный домен или IP-адрес"],
   [/must be a hostname/, "укажите домен"],
   [/must be 1-65535/, "порт от 1 до 65535"],
@@ -428,6 +429,7 @@ export function describeRoutingError(err: unknown, doc?: RoutingDoc): string | n
   if (err.field === "geo") return "Каталог ещё не активирован. Сохранение временно недоступно."
   if (err.field === "revision" && err.status === 409) return "Данные изменились. Обновите страницу или отмените изменения и проверьте актуальную версию."
   const msg = translate(err.message)
+  if (err.field === "rules" && msg !== err.message) return msg
   const m = /^doc\.(outbounds|balancers|rules)\[(\d+)\](?:\.(?:proxy|direct|cascade)?\.?([a-z_]+))?$/.exec(err.field)
   if (m) {
     const i = Number(m[2])
