@@ -11,6 +11,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/ITG-Labs/sylph/pkg/clientroute"
 )
 
 var browser = map[string]string{
@@ -103,6 +105,58 @@ func TestClientsStillGetProfiles(t *testing.T) {
 				t.Fatalf("got %d %s", rec.Code, rec.Header().Get("Content-Type"))
 			}
 		})
+	}
+}
+
+func TestIncyDetection(t *testing.T) {
+	v := routingView(clientroute.Rule{Name: "route", Action: "proxy", Domain: []string{"domain:example.com"}})
+	h := newTestServer(&fakeCore{view: v}, nil)
+	body := get(h, "/"+testToken, nil).Body.String()
+	for name, extra := range map[string]map[string]string{
+		"agent":     {"User-Agent": "INCY/1/iOS"},
+		"lowercase": {"User-Agent": "incy/2/Android"},
+		"browser":   {"X-Client": "INCY"},
+		"priority":  {"X-Client": "InCy", "User-Agent": "Happ/1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			core := &fakeCore{view: v}
+			rec := browserGet(newTestServer(core, nil), "sub.example.com", extra)
+			if rec.Code != 200 || rec.Header().Get("Content-Type") != "text/plain; charset=utf-8" ||
+				!strings.HasPrefix(rec.Header().Get("Routing"), "incy://routing/onadd/") || rec.Body.String() != body {
+				t.Fatalf("response: %d %s %.30s", rec.Code, rec.Header().Get("Content-Type"), rec.Header().Get("Routing"))
+			}
+			if len(core.calls) != 1 || core.calls[0].Daily || core.calls[0].SubToken != testToken {
+				t.Fatalf("subscription requests: %+v", core.calls)
+			}
+		})
+	}
+	rec := browserGet(h, "sub.example.com", map[string]string{"X-Client": "INCYX"})
+	if !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") || rec.Header().Get("Routing") != "" {
+		t.Fatal("partial match overrode the page")
+	}
+}
+
+func TestIncyAccessAndFormat(t *testing.T) {
+	core := &fakeCore{view: okView()}
+	h := newTestServer(core, nil)
+	headers := map[string]string{"User-Agent": browser["User-Agent"], "Accept": "text/html", "X-Client": "INCY"}
+	for path, code := range map[string]int{"/bad": 404, "/" + testToken + "?format=bad": 400} {
+		if rec := get(h, path, headers); rec.Code != code {
+			t.Fatalf("%s: %d", path, rec.Code)
+		}
+	}
+	headers["X-Hwid"] = strings.Repeat("x", 257)
+	if rec := get(h, "/"+testToken, headers); rec.Code != 400 || len(core.calls) != 0 {
+		t.Fatalf("invalid requests: %d %+v", rec.Code, core.calls)
+	}
+	headers["X-Hwid"] = "hw-1"
+	rec := get(h, "/"+testToken+"?format=clash", headers)
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "text/yaml; charset=utf-8" || len(core.calls) != 1 || core.calls[0].HWID != "hw-1" {
+		t.Fatalf("forced format: %d %+v", rec.Code, core.calls)
+	}
+	core.view.Status = StatusHWIDRequired
+	if got := stubName(t, browserGet(h, "sub.example.com", map[string]string{"X-Client": "INCY"})); got != StubHWIDRequired {
+		t.Fatalf("stub = %s", got)
 	}
 }
 

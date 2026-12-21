@@ -18,15 +18,16 @@ type ClientRouting struct {
 	UpdatedAt *time.Time
 	Geo       GeoCatalogs
 	SRS       *clientroute.Tags
+	SRSFailed bool
 }
 
 func (s *Store) GetClientRouting(ctx context.Context) (ClientRouting, error) {
 	var cr ClientRouting
-	err := s.pool.QueryRow(ctx, `SELECT client_rules,client_rules_revision,client_rules_updated_at,client_geo_tags,
+	err := s.pool.QueryRow(ctx, `SELECT client_rules,client_rules_revision,client_rules_updated_at,client_geo_tags,client_srs_error<>'',
 		(SELECT jsonb_object_agg(g.name,jsonb_build_object('url',x.url,'sha256',x.sha256,'size',x.size))
 		 FROM geo_sources g JOIN geo_snapshots x ON x.id=g.active_id JOIN geo_scopes c ON c.scope=g.scope
 		 WHERE g.scope='client' AND c.activated_at IS NOT NULL) FROM settings`).
-		Scan(&cr.Rules, &cr.Revision, &cr.UpdatedAt, &cr.SRS, &cr.Geo)
+		Scan(&cr.Rules, &cr.Revision, &cr.UpdatedAt, &cr.SRS, &cr.SRSFailed, &cr.Geo)
 	return cr, err
 }
 

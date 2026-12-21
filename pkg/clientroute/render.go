@@ -1,6 +1,7 @@
 package clientroute
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 	"time"
@@ -9,7 +10,24 @@ import (
 const (
 	GeoipURL   = "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat"
 	GeositeURL = "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat"
+
+	SRSLoaded      = "loaded"
+	SRSStale       = "stale"
+	SRSUnavailable = "unavailable"
 )
+
+type GeoConfig struct {
+	GeoipURL   string   `json:"geoip_url"`
+	GeositeURL string   `json:"geosite_url"`
+	MissingSRS []string `json:"missing_srs,omitempty"`
+	SRSStatus  string   `json:"srs_status"`
+}
+
+func (g GeoConfig) withDefaults() GeoConfig {
+	g.GeoipURL = cmp.Or(g.GeoipURL, GeoipURL)
+	g.GeositeURL = cmp.Or(g.GeositeURL, GeositeURL)
+	return g
+}
 
 type Resolved struct {
 	Rule
@@ -20,6 +38,7 @@ type Input struct {
 	Title     string
 	UpdatedAt time.Time
 	Rules     []Resolved
+	Geo       GeoConfig `json:"geo,omitzero"`
 }
 
 var agents = []struct {
@@ -29,6 +48,14 @@ var agents = []struct {
 	{"happ/", Happ},
 	{"itgray/", ITGRay},
 	{"simplexray/", SimpleXray},
+	{"incy/", Incy},
+}
+
+func DetectRequest(userAgent, xClient string) (Client, bool) {
+	if strings.EqualFold(xClient, "INCY") {
+		return Incy, true
+	}
+	return DetectClient(userAgent)
 }
 
 func DetectClient(userAgent string) (Client, bool) {
@@ -42,9 +69,10 @@ func DetectClient(userAgent string) (Client, bool) {
 }
 
 func Render(c Client, in Input) (string, bool, error) {
+	in.Geo = in.Geo.withDefaults()
 	var rules []Resolved
 	for _, r := range in.Rules {
-		if !skipped(r.Rule, c) {
+		if !skipped(r.Rule, c, in.Geo) {
 			rules = append(rules, r)
 		}
 	}
@@ -61,7 +89,9 @@ func Render(c Client, in Input) (string, bool, error) {
 	case ITGRay:
 		link, err = renderITGRay(in, rules)
 	case SimpleXray:
-		link, err = renderSimpleXray(rules)
+		link, err = renderSimpleXray(in.Geo, rules)
+	case Incy:
+		link, err = renderIncy(in, rules)
 	default:
 		return "", false, fmt.Errorf("unknown client %q", c)
 	}

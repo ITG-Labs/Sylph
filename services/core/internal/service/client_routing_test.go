@@ -138,6 +138,98 @@ func TestClientRoutingMissingAfterTagsShrink(t *testing.T) {
 	if feed == nil || len(feed.Rules) != 1 || feed.Rules[0].Name != "y" {
 		t.Fatalf("feed = %+v", feed)
 	}
+	raw, err := json.Marshal(feed)
+	if err != nil || strings.Contains(string(raw), `"geo":`) {
+		t.Fatalf("legacy feed changed: %s %v", raw, err)
+	}
+}
+
+func TestClientGeoFeed(t *testing.T) {
+	ctx := t.Context()
+	f := newSubFixture(t, nil, nil)
+	s := f.svc
+	loadTags(t, s, []string{"unrequested"}, []string{"ru", "unused"})
+	initialGeo(t, s, false)
+	v, err := s.PutClientRouting(ctx, []clientroute.Rule{
+		{Name: "new", Action: "block", Domain: []string{"example.com", "geosite:google", "geosite:google"}},
+		{Name: "ok", Action: "direct", IP: []string{"geoip:ru"}},
+		{Name: "off", Action: "block", Disabled: true, IP: []string{"geoip:disabled"}},
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Missing[0]) != 0 || !slices.Contains(v.Issues[0], clientroute.Issue{Client: "itgray", Skip: true, Reason: "srs_missing"}) {
+		t.Errorf("ITG Ray compatibility: %+v", v)
+	}
+	const site = "https://example.org/replacement.dat"
+	id := geoReplacement(t, s, "client", "geosite", site)
+	if err := s.store.PublishGeo(ctx, id, geoCandidate("a", "domain", false)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poolOf(s).Exec(ctx, `UPDATE settings SET client_srs_error='private failure',client_srs_checked_at=now()`); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := s.GetClientRouting(ctx)
+	if err != nil || stale.Geo.SRSStatus != "stale" || stale.Geo.FetchedAt == nil || v.Geo.FetchedAt == nil || !stale.Geo.FetchedAt.Equal(*v.Geo.FetchedAt) ||
+		!slices.Contains(stale.Issues[1], clientroute.Issue{Client: "itgray", Reason: "srs_stale"}) {
+		t.Fatalf("last successful list: %+v %v", stale, err)
+	}
+	feed := f.view(t, "hw-1").ClientRouting
+	if feed == nil || len(feed.Rules) != 2 || feed.UpdatedAt.Unix() <= v.UpdatedAt.Unix() {
+		t.Fatalf("same SHA replacement: %+v", feed)
+	}
+	raw, err := json.Marshal(feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, excluded := range []string{"unrequested", "unused", "disabled", "private failure", "categories", "sha256", "catalog"} {
+		if strings.Contains(string(raw), excluded) {
+			t.Errorf("unexpected %s in %s", excluded, raw)
+		}
+	}
+	for _, want := range []string{`"geo":{`, `"geoip_url":"` + clientroute.GeoipURL + `"`, `"geosite_url":"` + site + `"`, `"missing_srs":["geosite:google"]`, `"srs_status":"stale"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("missing %s in %s", want, raw)
+		}
+	}
+	loadTags(t, s, []string{"google"}, []string{"ru"})
+	next := f.view(t, "hw-1").ClientRouting
+	if next == nil || next.UpdatedAt.Unix() <= feed.UpdatedAt.Unix() || next.Geo.SRSStatus != "loaded" || len(next.Geo.MissingSRS) != 0 {
+		t.Fatalf("recovered feed: %+v", next)
+	}
+}
+
+func TestClientGeoNoSRS(t *testing.T) {
+	s := setupService(t)
+	initialGeo(t, s, false)
+	if _, err := poolOf(s).Exec(t.Context(), `UPDATE settings SET client_srs_error='first failure',client_srs_checked_at=now()`); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.PutClientRouting(t.Context(), []clientroute.Rule{{Name: "geo", Action: "direct", IP: []string{"geoip:ru"}}}, 0)
+	if err != nil || !slices.Contains(v.Issues[0], clientroute.Issue{Client: "itgray", Reason: "srs_unavailable"}) {
+		t.Fatalf("unverified: %+v %v", v, err)
+	}
+	feed, err := s.clientRoutingFeed(t.Context())
+	if err != nil || feed == nil || len(feed.Rules) != 1 || feed.Geo.SRSStatus != "unavailable" || len(feed.Geo.MissingSRS) != 0 {
+		t.Fatalf("unverified feed: %+v %v", feed, err)
+	}
+}
+
+func TestClientGeoDraftIssues(t *testing.T) {
+	s := setupService(t)
+	ctx := t.Context()
+	initialGeo(t, s, false)
+	loadTags(t, s, []string{"other"}, []string{"ru"})
+	r := clientroute.Rule{Name: "draft", Action: "block", Domain: []string{"GEOSITE:GOOGLE", "FULL:x.ru"}}
+	issues, err := s.ClientRoutingIssues(ctx, r)
+	if err != nil || !slices.Contains(issues, clientroute.Issue{Client: "itgray", Reason: "srs_missing", Skip: true}) ||
+		!slices.Contains(issues, clientroute.Issue{Client: "incy", Reason: "full", Skip: true}) {
+		t.Fatalf("draft issues: %+v %v", issues, err)
+	}
+	v, err := s.PutClientRouting(ctx, []clientroute.Rule{r}, 0)
+	if err != nil || !slices.Equal(v.Issues[0], issues) || v.Revision != 1 {
+		t.Fatalf("saved: %+v %v", v, err)
+	}
 }
 
 func TestSubscriptionClientRoutingFeed(t *testing.T) {

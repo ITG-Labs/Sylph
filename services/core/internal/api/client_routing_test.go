@@ -41,7 +41,7 @@ func TestAdminClientRouting(t *testing.T) {
 	r = e.call(t, http.MethodPut, "/v1/admin/client-routing", body)
 	mustStatus(t, r, http.StatusOK)
 	r.decode(t, &v)
-	if v.Revision != 1 || len(v.Rules) != 2 || !v.Geo.Loaded || len(v.Issues[1]) != 2 {
+	if v.Revision != 1 || len(v.Rules) != 2 || !v.Geo.Loaded || len(v.Issues[1]) != 3 {
 		t.Fatalf("saved = %s", r.body)
 	}
 	mustField(t, e.call(t, http.MethodPut, "/v1/admin/client-routing", body), http.StatusConflict, "conflict", "revision")

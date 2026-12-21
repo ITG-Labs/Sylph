@@ -60,8 +60,9 @@ type View struct {
 }
 
 type ClientRoutingFeed struct {
-	UpdatedAt time.Time          `json:"updated_at"`
-	Rules     []clientroute.Rule `json:"rules"`
+	UpdatedAt time.Time             `json:"updated_at"`
+	Rules     []clientroute.Rule    `json:"rules"`
+	Geo       clientroute.GeoConfig `json:"geo,omitzero"`
 }
 
 var ErrNotFound = errors.New("subscription not found")

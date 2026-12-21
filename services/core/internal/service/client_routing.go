@@ -21,6 +21,7 @@ type GeoTagsStatus struct {
 	Loaded    bool       `json:"loaded"`
 	Release   string     `json:"release"`
 	FetchedAt *time.Time `json:"fetched_at"`
+	SRSStatus string     `json:"srs_status,omitempty"`
 }
 
 type ClientRoutingView struct {
@@ -34,8 +35,9 @@ type ClientRoutingView struct {
 }
 
 type ClientRoutingFeed struct {
-	UpdatedAt time.Time          `json:"updated_at"`
-	Rules     []clientroute.Rule `json:"rules"`
+	UpdatedAt time.Time             `json:"updated_at"`
+	Rules     []clientroute.Rule    `json:"rules"`
+	Geo       clientroute.GeoConfig `json:"geo,omitzero"`
 }
 
 func (s *Service) ClientGeoTags(ctx context.Context) (*clientroute.Tags, error) {
@@ -98,19 +100,71 @@ func (s *Service) loadClientRouting(ctx context.Context) (store.ClientRouting, [
 	return cr, rules, nil
 }
 
+func clientGeoConfig(cr store.ClientRouting, rules []clientroute.Rule) clientroute.GeoConfig {
+	if cr.Geo == nil {
+		return clientroute.GeoConfig{}
+	}
+	geo := clientroute.GeoConfig{
+		GeoipURL: cr.Geo["geoip"].URL, GeositeURL: cr.Geo["geosite"].URL,
+		SRSStatus: clientroute.SRSLoaded,
+	}
+	if !cr.SRS.Loaded() {
+		geo.SRSStatus = clientroute.SRSUnavailable
+		return geo
+	}
+	if cr.SRSFailed {
+		geo.SRSStatus = clientroute.SRSStale
+	}
+	for _, r := range rules {
+		if r.Disabled {
+			continue
+		}
+		for _, code := range cr.SRS.Missing(r) {
+			if !slices.Contains(geo.MissingSRS, code) {
+				geo.MissingSRS = append(geo.MissingSRS, code)
+			}
+		}
+	}
+	return geo
+}
+
+func (s *Service) clientValidationTags(ctx context.Context, cr store.ClientRouting) (*clientroute.Tags, error) {
+	if cr.Geo == nil {
+		return cr.SRS, nil
+	}
+	catalogs, err := s.store.ActiveGeo(ctx, "client")
+	if err != nil {
+		return nil, err
+	}
+	return catalogs.ClientTags(), nil
+}
+
+func (s *Service) ClientRoutingIssues(ctx context.Context, rule clientroute.Rule) ([]clientroute.Issue, error) {
+	cr, err := s.store.GetClientRouting(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tags, err := s.clientValidationTags(ctx, cr)
+	if err != nil {
+		return nil, err
+	}
+	rules, err := clientroute.Validate([]clientroute.Rule{rule}, tags)
+	if err != nil {
+		return nil, geoWriteError(err)
+	}
+	return append([]clientroute.Issue{}, clientroute.IssuesFor(rules[0], clientGeoConfig(cr, rules))...), nil
+}
+
 func (s *Service) GetClientRouting(ctx context.Context) (*ClientRoutingView, error) {
 	cr, rules, err := s.loadClientRouting(ctx)
 	if err != nil {
 		return nil, err
 	}
-	tags := cr.SRS
-	if cr.Geo != nil {
-		catalogs, err := s.store.ActiveGeo(ctx, "client")
-		if err != nil {
-			return nil, err
-		}
-		tags = catalogs.ClientTags()
+	tags, err := s.clientValidationTags(ctx, cr)
+	if err != nil {
+		return nil, err
 	}
+	geo := clientGeoConfig(cr, rules)
 	v := &ClientRoutingView{
 		Rules: rules, Revision: cr.Revision, UpdatedAt: cr.UpdatedAt,
 		Issues: make([][]clientroute.Issue, len(rules)), Missing: make([][]string, len(rules)),
@@ -120,6 +174,7 @@ func (s *Service) GetClientRouting(ctx context.Context) (*ClientRoutingView, err
 		v.Overlaps = []clientroute.Overlap{}
 	}
 	v.Geo.Loaded = tags.Loaded()
+	v.Geo.SRSStatus = geo.SRSStatus
 	if cr.SRS.Loaded() {
 		v.Geo.Release, v.Geo.FetchedAt = cr.SRS.Release, &cr.SRS.FetchedAt
 	}
@@ -127,7 +182,7 @@ func (s *Service) GetClientRouting(ctx context.Context) (*ClientRoutingView, err
 		v.Issues[i] = append(v.Issues[i], clientroute.Issue{Client: clientroute.SimpleXray, Skip: true, Reason: "limits"})
 	}
 	for i, r := range rules {
-		v.Issues[i] = append(clientroute.Issues(r), v.Issues[i]...)
+		v.Issues[i] = append(clientroute.IssuesFor(r, geo), v.Issues[i]...)
 		if v.Issues[i] == nil {
 			v.Issues[i] = []clientroute.Issue{}
 		}
@@ -193,5 +248,6 @@ func (s *Service) clientRoutingFeed(ctx context.Context) (*ClientRoutingFeed, er
 	if len(feed.Rules) == 0 {
 		return nil, nil
 	}
+	feed.Geo = clientGeoConfig(cr, feed.Rules)
 	return feed, nil
 }

@@ -12,9 +12,10 @@ const (
 	Happ       Client = "happ"
 	ITGRay     Client = "itgray"
 	SimpleXray Client = "simplexray"
+	Incy       Client = "incy"
 )
 
-var Clients = []Client{Happ, ITGRay, SimpleXray}
+var Clients = []Client{Happ, ITGRay, SimpleXray, Incy}
 
 type Issue struct {
 	Client Client `json:"client"`
@@ -71,36 +72,45 @@ func numericDomain(r Rule) bool {
 }
 
 func Issues(r Rule) []Issue {
+	return IssuesFor(r, GeoConfig{})
+}
+
+func IssuesFor(r Rule, geo GeoConfig) []Issue {
 	if r.Disabled {
 		return nil
 	}
+	geo = geo.withDefaults()
 	var out []Issue
 	for _, c := range Clients {
-		if issue, ok := issueOf(r, c); ok {
+		if issue, ok := issueOf(r, c, geo); ok {
 			out = append(out, issue)
 		}
 	}
 	return out
 }
 
-func issueOf(r Rule, c Client) (Issue, bool) {
+func issueOf(r Rule, c Client, geo GeoConfig) (Issue, bool) {
 	skip := func(reason string) (Issue, bool) { return Issue{Client: c, Skip: true, Reason: reason}, true }
-	switch c {
-	case Happ:
-		switch {
-		case r.Port != "":
+	if c == Happ || c == Incy || c == SimpleXray {
+		if r.Port != "" {
 			return skip("port")
-		case r.Network != "":
+		}
+		if r.Network != "" {
 			return skip("network")
-		case r.Action == ActionNode:
+		}
+	}
+	switch c {
+	case Happ, Incy:
+		if c == Incy {
+			if reason := unsupportedIncyCondition(r); reason != "" {
+				return skip(reason)
+			}
+		}
+		if r.Action == ActionNode {
 			return Issue{Client: c, Reason: "node_via_active"}, true
 		}
 	case SimpleXray:
 		switch {
-		case r.Port != "":
-			return skip("port")
-		case r.Network != "":
-			return skip("network")
 		case hasPrefix(r.Domain, "keyword:"):
 			return skip("keyword")
 		case hasPrefix(r.Domain, "regexp:"):
@@ -110,15 +120,34 @@ func issueOf(r Rule, c Client) (Issue, bool) {
 		case numericDomain(r):
 			return skip("domain_format")
 		}
+	case ITGRay:
+		site, ip := hasPrefix(r.Domain, "geosite:"), hasPrefix(r.IP, "geoip:")
+		if !site && !ip {
+			return Issue{}, false
+		}
+		if geo.SRSStatus == SRSUnavailable {
+			return Issue{Client: c, Reason: "srs_unavailable"}, true
+		}
+		for _, code := range geo.MissingSRS {
+			if contains(r.Domain, code) || contains(r.IP, code) {
+				return skip("srs_missing")
+			}
+		}
+		if geo.SRSStatus == SRSStale {
+			return Issue{Client: c, Reason: "srs_stale"}, true
+		}
+		if site && geo.GeositeURL != GeositeURL || ip && geo.GeoipURL != GeoipURL {
+			return Issue{Client: c, Reason: "srs_source"}, true
+		}
 	}
 	return Issue{}, false
 }
 
-func skipped(r Rule, c Client) bool {
+func skipped(r Rule, c Client, geo GeoConfig) bool {
 	if r.Disabled {
 		return true
 	}
-	issue, ok := issueOf(r, c)
+	issue, ok := issueOf(r, c, geo)
 	return ok && issue.Skip
 }
 

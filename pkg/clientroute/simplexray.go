@@ -89,12 +89,12 @@ func simpleXrayCompiled(blocks []*simpleXrayBlock) int {
 	return n
 }
 
-func renderSimpleXray(rules []Resolved) (string, error) {
+func renderSimpleXray(geo GeoConfig, rules []Resolved) (string, error) {
 	blocks := simpleXrayBlocks(rules[:simpleXrayFit(rules)])
 	if len(blocks) == 0 {
 		return "", nil
 	}
-	p := simpleXrayPreset{Format: "simplexray-routing", Version: 1, GeoipURL: GeoipURL, GeositeURL: GeositeURL}
+	p := simpleXrayPreset{Format: "simplexray-routing", Version: 1, GeoipURL: geo.GeoipURL, GeositeURL: geo.GeositeURL}
 	for _, b := range blocks {
 		if b.Server != nil {
 			p.Version = 2
@@ -124,7 +124,7 @@ func SimpleXrayTruncated(rules []Rule) []int {
 	var kept []Resolved
 	var index []int
 	for i, r := range rules {
-		if skipped(r, SimpleXray) {
+		if skipped(r, SimpleXray, GeoConfig{}) {
 			continue
 		}
 		res := Resolved{Rule: r}
