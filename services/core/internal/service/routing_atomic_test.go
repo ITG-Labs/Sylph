@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"testing"
+
+	"github.com/ITG-Labs/sylph/services/core/internal/store"
 )
 
 func failOn(t *testing.T, svc *Service, trigger, table, event, cond string) func() {
@@ -110,6 +112,32 @@ func TestGeoSourceChangeIsAllOrNothing(t *testing.T) {
 	}
 	if after, _ := svc.store.GetNode(ctx, n.ID); after.UsersVersion <= before.UsersVersion {
 		t.Fatal("the repeated request did not bump the node")
+	}
+}
+
+func TestGeoFailureRollsBackPublication(t *testing.T) {
+	ctx := t.Context()
+	s := setupService(t)
+	p := geoProfile(t, s, "before")
+	n, _ := realityNode(t, s, "assigned")
+	if err := s.store.TouchNodeSync(ctx, n.ID, store.AgentCaps{GeoV2: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateNode(ctx, n.ID, NodePatch{ProfileID: Optional[int64]{Set: true, Value: &p.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	initialGeo(t, s, true)
+	id := geoReplacement(t, s, "server", "geosite", "https://example.org/loss")
+	heal := failOn(t, s, "fail_publish", "nodes", "UPDATE", "WHEN (OLD.users_version IS DISTINCT FROM NEW.users_version)")
+	if err := s.store.PublishGeo(ctx, id, geoCandidate("c", "domain", false)); err == nil {
+		t.Fatal("publication survived failed version bump")
+	}
+	if v, err := s.GetProfile(ctx, p.ID); err != nil || v.Revision != p.Revision || len(v.Missing[1]) != 0 {
+		t.Fatalf("partial publication: %+v %v", v, err)
+	}
+	heal()
+	if err := s.store.PublishGeo(ctx, id, geoCandidate("c", "domain", false)); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -3,10 +3,12 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ITG-Labs/sylph/pkg/noderoute"
 	"github.com/ITG-Labs/sylph/services/core/internal/model"
 )
 
@@ -60,8 +62,11 @@ func (s *Store) CreateNode(ctx context.Context, n *model.Node) error {
 }
 
 type NodeEffects struct {
-	RefreshLinks  bool
-	BumpCascading bool
+	RefreshLinks      bool
+	BumpCascading     bool
+	ConfirmUnassign   bool
+	CheckProfile      bool
+	PreviousProfileID *int64
 }
 
 func (s *Store) UpdateNode(ctx context.Context, n *model.Node) error {
@@ -74,9 +79,41 @@ func (s *Store) UpdateNodeWith(ctx context.Context, n *model.Node, fx NodeEffect
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if fx.RefreshLinks || fx.BumpCascading {
+	active, err := lockGeo(ctx, tx, "server")
+	if err != nil {
+		return err
+	}
+	if active || s.managedGeo || fx.RefreshLinks || fx.BumpCascading {
 		if err := lockLinks(ctx, tx); err != nil {
 			return err
+		}
+	}
+	if active || s.managedGeo {
+		var current *int64
+		var compatible bool
+		err = tx.QueryRow(ctx, `SELECT profile_id,agent_geo_v2 FROM nodes WHERE id=$1 FOR UPDATE`, n.ID).Scan(&current, &compatible)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if fx.CheckProfile && !sameProfile(current, fx.PreviousProfileID) {
+			return ErrStaleRevision
+		}
+		if !sameProfile(current, n.ProfileID) {
+			if !active && (n.ProfileID != nil || !fx.ConfirmUnassign) {
+				return ErrGeoPending
+			}
+			if n.ProfileID != nil {
+				if !compatible {
+					return ErrGeoAgent
+				}
+				if err := checkAssignment(ctx, tx, n.ID, *n.ProfileID); err != nil {
+					return err
+				}
+			}
+			fx.RefreshLinks = true
 		}
 	}
 	if n.GroupIDs != nil {
@@ -106,7 +143,31 @@ func (s *Store) UpdateNodeWith(ctx context.Context, n *model.Node, fx NodeEffect
 			return err
 		}
 	}
+	if !active && s.managedGeo && fx.ConfirmUnassign && n.ProfileID == nil {
+		if _, err := activateGeo(ctx, tx, "server"); err != nil {
+			return err
+		}
+	}
 	return tx.Commit(ctx)
+}
+
+func sameProfile(a, b *int64) bool {
+	return a == b || a != nil && b != nil && *a == *b
+}
+
+func checkAssignment(ctx context.Context, tx pgx.Tx, nodeID, profileID int64) error {
+	var p noderoute.Profile
+	err := tx.QueryRow(ctx, `SELECT doc FROM routing_profiles WHERE id=$1 FOR UPDATE`, profileID).Scan(&p)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrInvalidReference
+	}
+	if err != nil {
+		return err
+	}
+	if slices.Contains(p.CascadeNodes(), nodeID) {
+		return ErrConflict
+	}
+	return validateProfileGeo(ctx, tx, &p, true)
 }
 
 func (s *Store) GetNode(ctx context.Context, id int64) (*model.Node, error) {

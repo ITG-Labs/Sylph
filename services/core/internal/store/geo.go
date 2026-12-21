@@ -28,7 +28,17 @@ func (s *Store) QueueGeo(ctx context.Context, input GeoJobInput) (int64, error) 
 	err := s.withTx(ctx, func(tx pgx.Tx) error {
 		var revision int64
 		var url, checksum string
-		err := tx.QueryRow(ctx, `SELECT revision, url, sha256_url FROM geo_sources WHERE id = $1 FOR UPDATE`,
+		var scope string
+		err := tx.QueryRow(ctx, `SELECT c.scope FROM geo_scopes c JOIN geo_sources g ON g.scope=c.scope
+			WHERE g.id=$1 FOR UPDATE OF c`, input.SourceID).Scan(&scope)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRow(ctx, `SELECT g.revision, coalesce(x.url,g.url), coalesce(x.sha256_url,g.sha256_url)
+			FROM geo_sources g LEFT JOIN geo_snapshots x ON x.id=g.active_id WHERE g.id=$1 FOR UPDATE OF g`,
 			input.SourceID).Scan(&revision, &url, &checksum)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound

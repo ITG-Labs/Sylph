@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/ITG-Labs/sylph/pkg/clientroute"
-	"github.com/ITG-Labs/sylph/pkg/noderoute"
 	"github.com/ITG-Labs/sylph/services/core/internal/store"
 )
 
@@ -104,9 +103,13 @@ func (s *Service) GetClientRouting(ctx context.Context) (*ClientRoutingView, err
 	if err != nil {
 		return nil, err
 	}
-	tags, err := s.ClientGeoTags(ctx)
-	if err != nil {
-		return nil, err
+	tags := cr.SRS
+	if cr.Geo != nil {
+		catalogs, err := s.store.ActiveGeo(ctx, "client")
+		if err != nil {
+			return nil, err
+		}
+		tags = catalogs.ClientTags()
 	}
 	v := &ClientRoutingView{
 		Rules: rules, Revision: cr.Revision, UpdatedAt: cr.UpdatedAt,
@@ -116,8 +119,9 @@ func (s *Service) GetClientRouting(ctx context.Context) (*ClientRoutingView, err
 	if v.Overlaps == nil {
 		v.Overlaps = []clientroute.Overlap{}
 	}
-	if tags.Loaded() {
-		v.Geo = GeoTagsStatus{Loaded: true, Release: tags.Release, FetchedAt: &tags.FetchedAt}
+	v.Geo.Loaded = tags.Loaded()
+	if cr.SRS.Loaded() {
+		v.Geo.Release, v.Geo.FetchedAt = cr.SRS.Release, &cr.SRS.FetchedAt
 	}
 	for _, i := range clientroute.SimpleXrayTruncated(rules) {
 		v.Issues[i] = append(v.Issues[i], clientroute.Issue{Client: clientroute.SimpleXray, Skip: true, Reason: "limits"})
@@ -136,17 +140,19 @@ func (s *Service) GetClientRouting(ctx context.Context) (*ClientRoutingView, err
 }
 
 func (s *Service) PutClientRouting(ctx context.Context, rules []clientroute.Rule, revision int64) (*ClientRoutingView, error) {
-	tags, err := s.ClientGeoTags(ctx)
+	cr, err := s.store.GetClientRouting(ctx)
 	if err != nil {
 		return nil, err
 	}
-	norm, err := clientroute.Validate(rules, tags)
-	var fe *noderoute.FieldError
-	if errors.As(err, &fe) {
-		return nil, fieldErr(fe.Field, fe.Message)
-	}
-	if err != nil {
-		return nil, err
+	norm := rules
+	if cr.Geo == nil {
+		if s.store.ManagedGeo() {
+			return nil, geoWriteError(store.ErrGeoPending)
+		}
+		norm, err = clientroute.Validate(rules, cr.SRS)
+		if err != nil {
+			return nil, geoWriteError(err)
+		}
 	}
 	for i, r := range norm {
 		if r.Action != clientroute.ActionNode {
@@ -165,7 +171,7 @@ func (s *Service) PutClientRouting(ctx context.Context, rules []clientroute.Rule
 	if _, err := s.store.PutClientRouting(ctx, raw, revision); errors.Is(err, store.ErrStaleRevision) {
 		return nil, &ConflictError{Field: "revision", Message: "client routing was changed by someone else: reload it"}
 	} else if err != nil {
-		return nil, err
+		return nil, geoWriteError(err)
 	}
 	return s.GetClientRouting(ctx)
 }
@@ -175,13 +181,10 @@ func (s *Service) clientRoutingFeed(ctx context.Context) (*ClientRoutingFeed, er
 	if err != nil || len(rules) == 0 || cr.UpdatedAt == nil {
 		return nil, err
 	}
-	tags, err := s.ClientGeoTags(ctx)
-	if err != nil {
-		return nil, err
-	}
+	tags := cr.SRS
 	feed := &ClientRoutingFeed{UpdatedAt: *cr.UpdatedAt, Rules: []clientroute.Rule{}}
-	for _, r := range rules {
-		if len(tags.Missing(r)) == 0 {
+	for _, r := range clientroute.Active(rules) {
+		if cr.Geo != nil || len(tags.Missing(r)) == 0 {
 			feed.Rules = append(feed.Rules, r)
 		} else if tags.ChangedAt.After(feed.UpdatedAt) {
 			feed.UpdatedAt = tags.ChangedAt

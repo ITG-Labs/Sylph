@@ -36,6 +36,7 @@ type ProfileView struct {
 	Nodes     int              `json:"nodes"`
 	NodeIDs   []int64          `json:"node_ids"`
 	Warnings  []ProfileWarning `json:"warnings"`
+	Missing   [][]string       `json:"missing"`
 	CreatedAt time.Time        `json:"created_at"`
 	UpdatedAt time.Time        `json:"updated_at"`
 }
@@ -196,32 +197,18 @@ func (s *Service) checkProfile(ctx context.Context, p *noderoute.Profile, profil
 			return fieldErr(field, "this node uses the profile itself: it cannot cascade to itself")
 		}
 	}
-	sources, err := s.store.ListGeoSources(ctx)
-	if err != nil {
-		return err
-	}
-	kinds := map[string]string{}
-	for _, g := range sources {
-		kinds[g.Name] = g.Kind
-	}
-	for i, r := range p.Rules {
-		single := noderoute.Profile{Rules: []noderoute.Rule{r}}
-		domain, ip := single.Sources()
-		for _, name := range domain {
-			if kinds[name] != "domain" {
-				return fieldErr(fmt.Sprintf("doc.rules[%d].domain", i), fmt.Sprintf("%q is not a geo source of domains", name))
-			}
-		}
-		for _, name := range ip {
-			if kinds[name] != "ip" {
-				return fieldErr(fmt.Sprintf("doc.rules[%d].ip", i), fmt.Sprintf("%q is not a geo source of IPs", name))
-			}
-		}
-	}
 	return nil
 }
 
 func (s *Service) profileView(ctx context.Context, row *store.ProfileRow) (*ProfileView, error) {
+	catalogs, err := s.store.ActiveGeo(ctx, "server")
+	if err != nil {
+		return nil, err
+	}
+	return s.profileViewWithGeo(ctx, row, catalogs)
+}
+
+func (s *Service) profileViewWithGeo(ctx context.Context, row *store.ProfileRow, catalogs store.GeoCatalogs) (*ProfileView, error) {
 	p, err := parseProfile(row.Doc)
 	if err != nil {
 		return nil, err
@@ -243,11 +230,21 @@ func (s *Service) profileView(ctx context.Context, row *store.ProfileRow) (*Prof
 	if err != nil {
 		return nil, err
 	}
-	return &ProfileView{ID: row.ID, Name: row.Name, Doc: doc, Revision: row.Revision, Nodes: row.Nodes, NodeIDs: nodes,
+	missing := make([][]string, len(p.Rules))
+	for i, r := range p.Rules {
+		missing[i] = []string{}
+		if len(catalogs) > 0 {
+			missing[i] = catalogs.Missing(r)
+		}
+	}
+	return &ProfileView{ID: row.ID, Name: row.Name, Doc: doc, Revision: row.Revision, Nodes: row.Nodes, NodeIDs: nodes, Missing: missing,
 		Warnings: warnings, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt}, nil
 }
 
 func (s *Service) CreateProfile(ctx context.Context, name string, doc json.RawMessage) (*ProfileView, error) {
+	if err := s.checkGeoTransition(ctx, "server"); err != nil {
+		return nil, err
+	}
 	if err := validName("name", name); err != nil {
 		return nil, err
 	}
@@ -264,15 +261,21 @@ func (s *Service) CreateProfile(ctx context.Context, name string, doc json.RawMe
 	}
 	row, err := s.store.CreateProfile(ctx, name, normalized)
 	if err != nil {
-		return nil, conflictOr(err, "name", "profile already exists")
+		return nil, geoWriteError(conflictOr(err, "name", "profile already exists"))
 	}
 	return s.profileView(ctx, row)
 }
 
 func (s *Service) UpdateProfile(ctx context.Context, id int64, name string, doc json.RawMessage, revision int64) (*ProfileView, error) {
+	if err := s.checkGeoTransition(ctx, "server"); err != nil {
+		return nil, err
+	}
 	current, err := s.store.GetProfile(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if current.Revision != revision {
+		return nil, geoWriteError(store.ErrStaleRevision)
 	}
 	if err := validName("name", name); err != nil {
 		return nil, err
@@ -300,7 +303,7 @@ func (s *Service) UpdateProfile(ctx context.Context, id int64, name string, doc 
 		return nil, &ConflictError{Field: "revision", Message: "the profile was changed by someone else: reload it"}
 	}
 	if err != nil {
-		return nil, conflictOr(err, "name", "profile already exists")
+		return nil, geoWriteError(conflictOr(err, "name", "profile already exists"))
 	}
 	return s.profileView(ctx, row)
 }
@@ -318,9 +321,13 @@ func (s *Service) ListProfiles(ctx context.Context) ([]ProfileView, error) {
 	if err != nil {
 		return nil, err
 	}
+	catalogs, err := s.store.ActiveGeo(ctx, "server")
+	if err != nil {
+		return nil, err
+	}
 	out := make([]ProfileView, 0, len(rows))
 	for i := range rows {
-		v, err := s.profileView(ctx, &rows[i])
+		v, err := s.profileViewWithGeo(ctx, &rows[i], catalogs)
 		if err != nil {
 			return nil, err
 		}
@@ -334,7 +341,7 @@ func (s *Service) DeleteProfile(ctx context.Context, id int64) error {
 	if errors.Is(err, store.ErrProfileInUse) {
 		return &ConflictError{Field: "profile", Message: "profile is used by nodes: switch them to another profile first"}
 	}
-	return err
+	return geoWriteError(err)
 }
 
 func (s *Service) cascadeTarget(ctx context.Context, from, to int64) (*noderoute.Proxy, string, error) {
@@ -600,14 +607,20 @@ func (s *Service) profilesUsingSource(ctx context.Context, name string) ([]int64
 }
 
 func (s *Service) CreateGeoSource(ctx context.Context, in GeoSourceInput) (*store.GeoSource, error) {
+	if err := s.checkGeoTransition(ctx, "server"); err != nil {
+		return nil, err
+	}
 	if err := checkGeoSource(in); err != nil {
 		return nil, err
 	}
 	g, err := s.store.CreateGeoSource(ctx, store.GeoSource{Name: in.Name, Kind: in.Kind, URL: in.URL, SHA256URL: in.SHA256URL})
-	return g, conflictOr(err, "name", "geo source already exists")
+	return g, geoWriteError(conflictOr(err, "name", "geo source already exists"))
 }
 
 func (s *Service) UpdateGeoSource(ctx context.Context, id int64, in GeoSourceInput) (*store.GeoSource, error) {
+	if err := s.checkGeoTransition(ctx, "server"); err != nil {
+		return nil, err
+	}
 	if err := checkGeoSource(in); err != nil {
 		return nil, err
 	}
@@ -631,12 +644,15 @@ func (s *Service) UpdateGeoSource(ctx context.Context, id int64, in GeoSourceInp
 	}
 	g, err := s.store.UpdateGeoSource(ctx, store.GeoSource{ID: id, Name: in.Name, Kind: in.Kind, URL: in.URL, SHA256URL: in.SHA256URL}, bump)
 	if err != nil {
-		return nil, conflictOr(err, "name", "geo source already exists")
+		return nil, geoWriteError(conflictOr(err, "name", "geo source already exists"))
 	}
 	return g, nil
 }
 
 func (s *Service) DeleteGeoSource(ctx context.Context, id int64) error {
+	if err := s.checkGeoTransition(ctx, "server"); err != nil {
+		return err
+	}
 	current, err := s.store.GetGeoSource(ctx, id)
 	if err != nil {
 		return err
@@ -648,7 +664,7 @@ func (s *Service) DeleteGeoSource(ctx context.Context, id int64) error {
 	if len(users) > 0 {
 		return &ConflictError{Field: "name", Message: "routing profiles refer to this source: change them first"}
 	}
-	return s.store.DeleteGeoSource(ctx, id)
+	return geoWriteError(conflictOr(s.store.DeleteGeoSourceRevision(ctx, id, current.Revision), "name", "geo source is in use"))
 }
 
 func (s *Service) ListGeoSources(ctx context.Context) ([]store.GeoSource, error) {
@@ -656,7 +672,8 @@ func (s *Service) ListGeoSources(ctx context.Context) ([]store.GeoSource, error)
 }
 
 func (s *Service) RequestGeoRefresh(ctx context.Context) (int64, error) {
-	return s.store.RequestGeoRefresh(ctx)
+	gen, err := s.store.RequestGeoRefresh(ctx)
+	return gen, geoWriteError(err)
 }
 
 func ptrSlice(p *int64) []int64 {

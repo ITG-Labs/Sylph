@@ -396,11 +396,12 @@ func (s *Service) CreateNode(ctx context.Context, n *model.Node) error {
 }
 
 type NodePatch struct {
-	Name      *string         `json:"name"`
-	Address   *string         `json:"address"`
-	GroupIDs  *[]int64        `json:"group_ids"`
-	Enabled   *bool           `json:"enabled"`
-	ProfileID Optional[int64] `json:"profile_id"`
+	Name            *string         `json:"name"`
+	Address         *string         `json:"address"`
+	GroupIDs        *[]int64        `json:"group_ids"`
+	Enabled         *bool           `json:"enabled"`
+	ProfileID       Optional[int64] `json:"profile_id"`
+	ConfirmUnassign bool            `json:"confirm_unassign"`
 }
 
 func (s *Service) UpdateNode(ctx context.Context, id int64, patch NodePatch) (*model.Node, error) {
@@ -433,7 +434,13 @@ func (s *Service) UpdateNode(ctx context.Context, id int64, patch NodePatch) (*m
 		n.Enabled = *patch.Enabled
 	}
 	profileChanged := false
+	previous := n.ProfileID
 	if patch.ProfileID.Set {
+		if patch.ProfileID.Value != nil || !patch.ConfirmUnassign {
+			if err := s.checkGeoTransition(ctx, "server"); err != nil {
+				return nil, err
+			}
+		}
 		if patch.ProfileID.Value != nil {
 			if err := s.profileFitsNode(ctx, *patch.ProfileID.Value, id); err != nil {
 				return nil, err
@@ -442,12 +449,16 @@ func (s *Service) UpdateNode(ctx context.Context, id int64, patch NodePatch) (*m
 		profileChanged = !slices.Equal(ptrSlice(n.ProfileID), ptrSlice(patch.ProfileID.Value))
 		n.ProfileID = patch.ProfileID.Value
 	}
-	fx := store.NodeEffects{RefreshLinks: profileChanged || (patch.Enabled != nil && exitChanged), BumpCascading: exitChanged}
+	fx := store.NodeEffects{RefreshLinks: profileChanged || (patch.Enabled != nil && exitChanged), BumpCascading: exitChanged,
+		CheckProfile: true, PreviousProfileID: previous, ConfirmUnassign: patch.ProfileID.Set && patch.ConfirmUnassign}
 	if err := s.store.UpdateNodeWith(ctx, n, fx); err != nil {
+		if errors.Is(err, store.ErrGeoAgent) || errors.Is(err, store.ErrStaleRevision) || errors.Is(err, store.ErrConflict) {
+			return nil, &ConflictError{Field: "profile_id", Message: err.Error()}
+		}
 		if errors.Is(err, store.ErrInvalidReference) && patch.GroupIDs != nil {
 			return nil, fieldErr("group_ids", "group not found")
 		}
-		return nil, referenceOr(err, "profile_id", "profile not found")
+		return nil, geoWriteError(referenceOr(err, "profile_id", "profile not found"))
 	}
 	return s.GetNode(ctx, id)
 }
