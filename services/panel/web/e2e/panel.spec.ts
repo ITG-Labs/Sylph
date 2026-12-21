@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto"
 import { expect, test, type Page } from "@playwright/test"
+import { trackClientRule, trackProfile } from "./geoCleanup"
 import { totp } from "./totp"
 
 const admin = process.env.PANEL_ADMIN ?? ""
@@ -29,11 +31,18 @@ async function login(page: Page) {
 }
 
 let shared: Page
+let cleanupGeo: (() => Promise<void>) | undefined
 
 test.beforeAll(async ({ browser }) => {
   test.setTimeout(75_000)
   shared = await (await browser.newContext()).newPage()
   await login(shared)
+})
+
+test.afterEach(async () => {
+  const cleanup = cleanupGeo
+  cleanupGeo = undefined
+  await cleanup?.()
 })
 
 test.afterAll(async () => {
@@ -272,7 +281,8 @@ test("a routing profile is built, saved, assigned to a node and removed", async 
   const nodes = await shared.evaluate(async () => (await (await fetch("/api/core/v1/admin/nodes")).json()) as { id: number; profile_id: number | null; agent_geo_v2: boolean }[])
   const free = nodes.find((n) => n.profile_id === null && n.agent_geo_v2)
   if (!free) throw new Error("A free node with managed geo support is required")
-  const name = `e2e-${Date.now() % 1_000_000}`
+  const name = `e2e-${randomUUID()}`
+  cleanupGeo = trackProfile(shared, name, free.id)
   await shared.goto("/routing")
   await shared.getByRole("button", { name: "Новый профиль" }).click()
   await shared.locator("#pf-name").fill(name)
@@ -324,8 +334,9 @@ test("a routing profile is built, saved, assigned to a node and removed", async 
   await geoRule(shared, `${name}-server`, name)
   await expect(shared).toHaveURL(url)
   await shared.goto(`/nodes/${free.id}`)
+  await expect(shared.getByRole("combobox", { name: "Профиль маршрутизации" })).toContainText("без профиля")
   await shared.getByRole("combobox", { name: "Профиль маршрутизации" }).click()
-  await shared.getByRole("option", { name }).click()
+  await shared.getByRole("option", { name, exact: true }).click()
   await expect(shared.getByRole("dialog")).toContainText("перезапустит xray")
   await shared.getByRole("dialog").getByRole("button", { name: "Назначить" }).click()
   await expect(shared.getByRole("link", { name: "открыть профиль" })).toHaveAttribute("href", new URL(url).pathname)
@@ -334,6 +345,7 @@ test("a routing profile is built, saved, assigned to a node and removed", async 
   await expect(shared.getByRole("dialog").getByRole("button", { name: "Удалить" })).toBeDisabled()
   await shared.keyboard.press("Escape")
   await shared.goto(`/nodes/${free.id}`)
+  await expect(shared.getByRole("link", { name: "открыть профиль" })).toHaveAttribute("href", new URL(url).pathname)
   await shared.getByRole("combobox", { name: "Профиль маршрутизации" }).click()
   await shared.getByRole("option", { name: /без профиля/ }).click()
   await shared.getByRole("dialog").getByRole("button", { name: "Снять" }).click()
@@ -349,7 +361,8 @@ test("a routing profile is built, saved, assigned to a node and removed", async 
 test("mobile client catalog creates a shared Incy rule and removes it through the actions menu", async () => {
   const page = shared
   const viewport = page.viewportSize()!
-  const name = `e2e-client-${Date.now()}`
+  const name = `e2e-client-${randomUUID()}`
+  cleanupGeo = trackClientRule(page, name)
   try {
     await page.setViewportSize({ width: 390, height: 844 })
     const card = await geoRule(page, name)
