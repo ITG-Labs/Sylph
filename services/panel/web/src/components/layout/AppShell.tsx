@@ -2,11 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { NavLink, Navigate, Outlet, useLocation, useMatches, useNavigate } from "react-router"
 import { useQueryClient } from "@tanstack/react-query"
 import { motion } from "motion/react"
-import { CreditCard, LayoutDashboard, Layers, LogOut, Menu, Route, ScrollText, Server, Settings, Tags, Users } from "lucide-react"
+import { CreditCard, Database, LayoutDashboard, Layers, LogOut, Menu, Route, ScrollText, Server, Settings, Tags, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet"
 import { Skeleton } from "@/components/ui/skeleton"
 import { auth, setUnauthorizedHandler } from "@/lib/api"
+import { useGeoJobMonitor } from "@/lib/queries"
 import { useMe } from "@/lib/session"
 import { cn } from "@/lib/utils"
 import { Logo } from "./Logo"
@@ -17,6 +18,7 @@ const nav = [
   { to: "/payments", label: "Платежи", icon: CreditCard },
   { to: "/nodes", label: "Ноды", icon: Server },
   { to: "/routing", label: "Маршрутизация", icon: Route },
+  { to: "/geo", label: "Геобазы", icon: Database },
   { to: "/plans", label: "Тарифы", icon: Tags },
   { to: "/groups", label: "Группы", icon: Layers },
   { to: "/audit", label: "Аудит", icon: ScrollText },
@@ -42,7 +44,7 @@ function NavItems({ onNavigate }: { onNavigate?: () => void }) {
   }, [pathname])
 
   return (
-    <nav ref={ref} className="relative flex flex-col gap-1">
+    <nav ref={ref} className="relative flex min-h-0 flex-col gap-1 overflow-y-auto">
       {pill && (
         <motion.span
           aria-hidden
@@ -102,6 +104,7 @@ function UserBlock({ name, onLogout }: { name: string; onLogout: () => void }) {
 
 export function AppShell() {
   const me = useMe()
+  useGeoJobMonitor(!!me.data)
   const qc = useQueryClient()
   const navigate = useNavigate()
   const location = useLocation()

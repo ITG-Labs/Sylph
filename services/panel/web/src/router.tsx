@@ -2,6 +2,7 @@ import { createBrowserRouter } from "react-router"
 import { AppShell } from "./components/layout/AppShell"
 import { AuditPage } from "./pages/AuditPage"
 import { ErrorPage } from "./pages/ErrorPage"
+import { GeoPage } from "./pages/GeoPage"
 import { LoginPage } from "./pages/LoginPage"
 import { NodePage } from "./pages/NodePage"
 import { NodesPage } from "./pages/NodesPage"
@@ -39,6 +40,8 @@ export const router = createBrowserRouter([
       { path: "routing", element: <RoutingPage /> },
       { path: "routing/clients", element: <ClientRoutingPage /> },
       { path: "routing/:id", element: <ProfilePage /> },
+      { path: "geo", element: <GeoPage scope="server" /> },
+      { path: "geo/clients", element: <GeoPage scope="client" /> },
       { path: "plans", element: <PlansPage /> },
       { path: "plans/:id", element: <PlanPage /> },
       { path: "groups", element: <GroupsPage /> },
