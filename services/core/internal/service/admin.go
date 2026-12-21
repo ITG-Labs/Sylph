@@ -463,6 +463,44 @@ func (s *Service) UpdateNode(ctx context.Context, id int64, patch NodePatch) (*m
 	return s.GetNode(ctx, id)
 }
 
+type GeoNodeStatus struct {
+	NodeID         int64  `json:"node_id"`
+	Name           string `json:"name"`
+	State          string `json:"state"`
+	ExpectedSHA256 string `json:"expected_sha256"`
+	SHA256         string `json:"sha256,omitempty"`
+	AppliedSHA256  string `json:"applied_sha256,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+func (s *Service) GeoNodeStatus(n *model.Node, source, expected string, now time.Time) GeoNodeStatus {
+	var reports map[string]struct {
+		SHA256        string `json:"sha256"`
+		AppliedSHA256 string `json:"applied_sha256"`
+		Error         string `json:"error"`
+	}
+	st := GeoNodeStatus{NodeID: n.ID, Name: n.Name, ExpectedSHA256: expected, State: "pending"}
+	if json.Unmarshal(n.GeoStatus, &reports) == nil {
+		r := reports[source]
+		st.SHA256, st.AppliedSHA256, st.Error = r.SHA256, r.AppliedSHA256, r.Error
+	}
+	switch {
+	case n.LastHeartbeat == nil || now.Sub(*n.LastHeartbeat) > s.nodeOffline:
+		st.State = "offline"
+	case !n.AgentGeoV2:
+		st.State, st.Error = "error", store.ErrGeoAgent.Error()
+	case st.Error != "":
+		st.State = "error"
+	case n.ConfigError != nil && *n.ConfigError != "":
+		st.State, st.Error = "error", *n.ConfigError
+	case n.RoutingError != nil && *n.RoutingError != "":
+		st.State, st.Error = "error", *n.RoutingError
+	case expected != "" && st.AppliedSHA256 == expected:
+		st.State = "applied"
+	}
+	return st
+}
+
 func (s *Service) ListNodes(ctx context.Context) ([]model.Node, error) {
 	list, err := s.store.ListNodes(ctx)
 	if err != nil {

@@ -47,6 +47,7 @@ var routeMatrix = []routeCase{
 	{http.MethodPost, "/v1/maintenance/expire", []string{mtls.RoleCron, mtls.RolePanel}},
 	{http.MethodPost, "/v1/maintenance/cleanup", []string{mtls.RoleCron, mtls.RolePanel}},
 	{http.MethodPost, "/v1/sync/users", []string{mtls.RoleNode}},
+	{http.MethodGet, "/v1/sync/geo/" + strings.Repeat("a", 64), []string{mtls.RoleNode}},
 	{http.MethodPost, "/v1/sync/deltas", []string{mtls.RoleNode}},
 	{http.MethodPost, "/v1/sync/heartbeat", []string{mtls.RoleNode}},
 	{http.MethodPost, "/v1/admin/groups", []string{mtls.RolePanel}},

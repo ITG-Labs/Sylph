@@ -216,6 +216,57 @@ type AgentCaps struct {
 	GeoV2      bool
 }
 
+type NodeSyncState struct {
+	ID           int64
+	UsersVersion int64
+	ProfileID    int64
+	GeoActive    bool
+	AgentCaps
+}
+
+func (s *Store) NodeSync(ctx context.Context, cn string) (NodeSyncState, error) {
+	var n NodeSyncState
+	err := s.pool.QueryRow(ctx, `SELECT n.id,n.users_version,coalesce(n.profile_id,0),c.activated_at IS NOT NULL,
+		n.agent_per_inbound,n.agent_xhttp,n.agent_geo_v2
+		FROM nodes n CROSS JOIN geo_scopes c WHERE n.cert_cn=$1 AND c.scope='server'`, cn).
+		Scan(&n.ID, &n.UsersVersion, &n.ProfileID, &n.GeoActive, &n.PerInbound, &n.XHTTP, &n.GeoV2)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return n, ErrNotFound
+	}
+	return n, err
+}
+
+type GeoFile struct {
+	Name   string
+	Kind   string
+	SHA256 string
+	Size   int64
+}
+
+func (s *Store) SyncProfile(ctx context.Context, id int64) (*ProfileRow, bool, error) {
+	p := &ProfileRow{ID: id}
+	var active bool
+	err := s.pool.QueryRow(ctx, `SELECT p.doc,p.revision,c.activated_at IS NOT NULL
+		FROM routing_profiles p CROSS JOIN geo_scopes c WHERE p.id=$1 AND c.scope='server'`, id).
+		Scan(&p.Doc, &p.Revision, &active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, ErrNotFound
+	}
+	return p, active, err
+}
+
+func (s *Store) ServerGeoFiles(ctx context.Context, profileID, revision int64, names []string) ([]GeoFile, error) {
+	rows, err := s.pool.Query(ctx, `SELECT g.name,g.kind,x.sha256,x.size
+		FROM geo_sources g JOIN geo_snapshots x ON x.id=g.active_id
+		WHERE g.scope='server' AND g.name=ANY($1)
+		AND EXISTS (SELECT 1 FROM routing_profiles WHERE id=$2 AND revision=$3)
+		ORDER BY g.name`, names, profileID, revision)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[GeoFile])
+}
+
 func (s *Store) TouchNodeSync(ctx context.Context, nodeID int64, caps AgentCaps) error {
 	_, err := s.pool.Exec(ctx, `UPDATE nodes SET last_sync_at = now(), agent_per_inbound = $2, agent_xhttp = $3, agent_geo_v2 = $4 WHERE id = $1`,
 		nodeID, caps.PerInbound, caps.XHTTP, caps.GeoV2)

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,8 +10,6 @@ import (
 	"github.com/ITG-Labs/sylph/pkg/mtls"
 	"github.com/ITG-Labs/sylph/services/core/internal/service"
 )
-
-const maxGeoStatusBytes = 16 << 10
 
 func (s *Server) registerRoutingRoutes(mux *http.ServeMux) {
 	s.route(mux, "GET /v1/admin/profiles", s.handleProfileList, mtls.RolePanel)
@@ -209,11 +208,11 @@ func (s *Server) handleGeoRefresh(w http.ResponseWriter, r *http.Request) {
 }
 
 func geoStatusOf(raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 || len(raw) > maxGeoStatusBytes {
+	if len(raw) == 0 || len(raw) > maxHeartbeatBytes {
 		return nil
 	}
-	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' || !json.Valid(raw) {
 		return nil
 	}
 	return raw

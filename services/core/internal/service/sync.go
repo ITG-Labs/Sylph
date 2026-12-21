@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"os"
+	"regexp"
 
 	"github.com/ITG-Labs/sylph/pkg/noderoute"
 	"github.com/ITG-Labs/sylph/services/core/internal/inbound"
-	"github.com/ITG-Labs/sylph/services/core/internal/model"
 	"github.com/ITG-Labs/sylph/services/core/internal/store"
 )
 
@@ -20,12 +22,15 @@ type NodeUser struct {
 type SyncGeoSource struct {
 	Name      string `json:"name"`
 	Kind      string `json:"kind"`
-	URL       string `json:"url"`
-	SHA256URL string `json:"sha256_url"`
+	URL       string `json:"url,omitempty"`
+	SHA256URL string `json:"sha256_url,omitempty"`
+	SHA256    string `json:"sha256,omitempty"`
+	Size      int64  `json:"size,omitempty"`
 }
 
 type SyncGeo struct {
-	Generation int64           `json:"generation"`
+	Version    int             `json:"version,omitempty"`
+	Generation int64           `json:"generation,omitempty"`
 	Sources    []SyncGeoSource `json:"sources"`
 }
 
@@ -53,27 +58,52 @@ type SyncResponse struct {
 }
 
 func (s *Service) SyncNodeUsers(ctx context.Context, nodeCN string, knownVersion int64, caps AgentCaps) (*SyncResponse, error) {
-	node, err := s.store.GetNodeByCN(ctx, nodeCN)
+	node, err := s.store.NodeSync(ctx, nodeCN)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.syncResponse(ctx, node, knownVersion, caps)
-	if err != nil {
-		return nil, err
-	}
+	changed := node.AgentCaps != caps
 	if err := s.store.TouchNodeSync(ctx, node.ID, caps); err != nil {
-		s.log.LogAttrs(ctx, slog.LevelError, "node_sync_mark_failed",
-			slog.String("node", nodeCN),
-			slog.String("error", err.Error()))
+		return nil, err
 	}
-	return resp, nil
+	node.AgentCaps = caps
+	if !node.GeoActive && s.store.ManagedGeo() {
+		active, err := s.store.TryActivateGeo(ctx, "server")
+		if err != nil {
+			return nil, err
+		}
+		if active {
+			node, err = s.store.NodeSync(ctx, nodeCN)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	for range 3 {
+		if node.AgentCaps != caps {
+			return nil, store.ErrConflict
+		}
+		if node.GeoActive && node.ProfileID != 0 && !caps.GeoV2 {
+			return nil, store.ErrGeoAgent
+		}
+		if !changed && node.UsersVersion == knownVersion {
+			return &SyncResponse{Version: node.UsersVersion}, nil
+		}
+		resp, buildErr := s.syncResponse(ctx, node)
+		current, err := s.store.NodeSync(ctx, nodeCN)
+		if err != nil {
+			return nil, err
+		}
+		if current == node {
+			return resp, buildErr
+		}
+		node = current
+	}
+	return nil, store.ErrConflict
 }
 
-func (s *Service) syncResponse(ctx context.Context, node *model.Node, knownVersion int64, caps AgentCaps) (*SyncResponse, error) {
-	if node.UsersVersion == knownVersion && node.AgentXHTTP == caps.XHTTP {
-		return &SyncResponse{Version: node.UsersVersion}, nil
-	}
-	perInbound := caps.PerInbound
+func (s *Service) syncResponse(ctx context.Context, node store.NodeSyncState) (*SyncResponse, error) {
+	perInbound := node.PerInbound
 	list := s.store.ListNodeKeysLegacy
 	if perInbound {
 		list = s.store.ListNodeKeys
@@ -100,7 +130,7 @@ func (s *Service) syncResponse(ctx context.Context, node *model.Node, knownVersi
 		if err != nil {
 			return nil, err
 		}
-		if spec.Transport != inbound.TransportTCP && !caps.XHTTP {
+		if spec.Transport != inbound.TransportTCP && !node.XHTTP {
 			continue
 		}
 		inbounds = append(inbounds, SyncInbound{
@@ -119,4 +149,59 @@ func (s *Service) syncResponse(ctx context.Context, node *model.Node, knownVersi
 		return nil, err
 	}
 	return &SyncResponse{Version: node.UsersVersion, Users: nodeUsers, Inbounds: inbounds, Routing: routing, ServiceKeys: serviceKeys, Geo: geo}, nil
+}
+
+var geoSHA = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func (s *Service) OpenNodeGeo(ctx context.Context, cn, sha string) (*os.File, error) {
+	if cn == "" || s.geoDir == "" || !geoSHA.MatchString(sha) {
+		return nil, store.ErrNotFound
+	}
+	node, err := s.store.NodeSync(ctx, cn)
+	if err != nil {
+		return nil, err
+	}
+	if !node.GeoActive || !node.GeoV2 || node.ProfileID == 0 {
+		return nil, store.ErrNotFound
+	}
+	_, geo, err := s.effectiveProfile(ctx, node.ProfileID, node.ID)
+	if errors.Is(err, store.ErrStaleRevision) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if geo == nil {
+		return nil, store.ErrNotFound
+	}
+	var size int64
+	for _, src := range geo.Sources {
+		if src.SHA256 == sha {
+			size = src.Size
+			break
+		}
+	}
+	if size == 0 {
+		return nil, store.ErrNotFound
+	}
+	current, err := s.store.NodeSync(ctx, cn)
+	if err != nil {
+		return nil, err
+	}
+	if current != node {
+		return nil, store.ErrNotFound
+	}
+	file, err := os.OpenInRoot(s.geoDir, sha+".dat")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != size {
+		file.Close()
+		return nil, errors.New("invalid published geo file")
+	}
+	return file, nil
 }

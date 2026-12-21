@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -151,6 +153,33 @@ func TestHeartbeatEndpoint(t *testing.T) {
 		got.XrayUptimeSec == nil || *got.XrayUptimeSec != 86400 ||
 		got.ActiveUsers == nil || *got.ActiveUsers != 412 {
 		t.Fatalf("heartbeat not saved: %+v", got)
+	}
+}
+
+func TestGeoHeartbeatLarge(t *testing.T) {
+	ts, client, svc := newAPITestEnv(t, mtls.RoleNode)
+	if err := svc.UpsertNode(t.Context(), &model.Node{CertCN: "node-1", Name: "n1"}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]map[string]string{}
+	for i := range 100 {
+		want[fmt.Sprintf("source-%d", i)] = map[string]string{"sha256": fmt.Sprintf("%064x", i), "applied_sha256": fmt.Sprintf("%064x", i+1)}
+	}
+	url := ts.URL + "/v1/sync/heartbeat"
+	if status := postJSON(t, client, url, map[string]any{"geo_status": want}, nil); status != http.StatusOK {
+		t.Fatal(status)
+	}
+	n, err := svc.GetNodeByCN(t.Context(), "node-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]map[string]string
+	if err := json.Unmarshal(n.GeoStatus, &got); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("saved %d statuses (%d bytes): %v", len(got), len(n.GeoStatus), err)
+	}
+	want["large"] = map[string]string{"error": strings.Repeat("x", maxHeartbeatBytes)}
+	if status := postJSON(t, client, url, map[string]any{"geo_status": want}, nil); status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized heartbeat: %d", status)
 	}
 }
 

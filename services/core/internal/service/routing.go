@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/url"
 	"slices"
 	"sort"
@@ -16,7 +17,6 @@ import (
 	"github.com/ITG-Labs/sylph/pkg/netaddr"
 	"github.com/ITG-Labs/sylph/pkg/noderoute"
 	"github.com/ITG-Labs/sylph/services/core/internal/inbound"
-	"github.com/ITG-Labs/sylph/services/core/internal/model"
 	"github.com/ITG-Labs/sylph/services/core/internal/store"
 )
 
@@ -221,7 +221,7 @@ func (s *Service) profileViewWithGeo(ctx context.Context, row *store.ProfileRow,
 	if len(nodes) > 0 {
 		from = nodes[0]
 	}
-	_, warnings, err := s.resolveProfile(ctx, from, p)
+	_, warnings, err := s.resolveProfile(ctx, from, p.Active())
 	if err != nil {
 		return nil, err
 	}
@@ -454,11 +454,8 @@ func pruneBalancers(p *noderoute.Profile, dead map[string]bool) {
 	}
 }
 
-func (s *Service) nodeRouting(ctx context.Context, node *model.Node) (*noderoute.Profile, *SyncGeo, error) {
-	if node.ProfileID == nil {
-		return nil, nil, nil
-	}
-	row, err := s.store.GetProfile(ctx, *node.ProfileID)
+func (s *Service) effectiveProfile(ctx context.Context, profileID, nodeID int64) (*noderoute.Profile, *SyncGeo, error) {
+	row, managed, err := s.store.SyncProfile(ctx, profileID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -466,16 +463,49 @@ func (s *Service) nodeRouting(ctx context.Context, node *model.Node) (*noderoute
 	if err != nil {
 		return nil, nil, err
 	}
+	p = p.Active()
 	if dropped := p.DropNegatedDomains(); len(dropped) > 0 {
 		s.log.LogAttrs(ctx, slog.LevelWarn, "profile_domain_negation_skipped", slog.Int64("profile_id", row.ID),
-			slog.Int64("node_id", node.ID), slog.String("rules", strings.Join(dropped, ", ")))
+			slog.Int64("node_id", nodeID), slog.String("rules", strings.Join(dropped, ", ")))
+	}
+	if !managed {
+		return p, nil, nil
+	}
+	geo := &SyncGeo{Version: 2, Sources: []SyncGeoSource{}}
+	refs := p.GeoRefs()
+	if len(refs) == 0 {
+		return p, geo, nil
+	}
+	files, err := s.store.ServerGeoFiles(ctx, profileID, row.Revision, slices.Collect(maps.Keys(refs)))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(files) != len(refs) {
+		return nil, nil, store.ErrStaleRevision
+	}
+	for _, file := range files {
+		geo.Sources = append(geo.Sources, SyncGeoSource{Name: file.Name, Kind: file.Kind, SHA256: file.SHA256, Size: file.Size})
+	}
+	return p, geo, nil
+}
+
+func (s *Service) nodeRouting(ctx context.Context, node store.NodeSyncState) (*noderoute.Profile, *SyncGeo, error) {
+	if node.ProfileID == 0 {
+		return nil, nil, nil
+	}
+	p, geo, err := s.effectiveProfile(ctx, node.ProfileID, node.ID)
+	if err != nil {
+		return nil, nil, err
 	}
 	resolved, _, err := s.resolveProfile(ctx, node.ID, p)
 	if err != nil {
 		return nil, nil, err
 	}
 	if err := noderoute.ValidateResolved(resolved); err != nil {
-		return nil, nil, fmt.Errorf("profile %d does not resolve for node %d: %w", row.ID, node.ID, err)
+		return nil, nil, fmt.Errorf("profile %d does not resolve for node %d: %w", node.ProfileID, node.ID, err)
+	}
+	if geo != nil {
+		return resolved, geo, nil
 	}
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
@@ -486,7 +516,7 @@ func (s *Service) nodeRouting(ctx context.Context, node *model.Node) (*noderoute
 		return nil, nil, err
 	}
 	domain, ip := resolved.Sources()
-	geo := &SyncGeo{Generation: settings.GeoGeneration, Sources: []SyncGeoSource{}}
+	geo = &SyncGeo{Generation: settings.GeoGeneration, Sources: []SyncGeoSource{}}
 	for _, g := range all {
 		if slices.Contains(domain, g.Name) || slices.Contains(ip, g.Name) {
 			geo.Sources = append(geo.Sources, SyncGeoSource{Name: g.Name, Kind: g.Kind, URL: g.URL, SHA256URL: g.SHA256URL})
@@ -496,14 +526,7 @@ func (s *Service) nodeRouting(ctx context.Context, node *model.Node) (*noderoute
 }
 
 func (s *Service) PreviewProfile(ctx context.Context, id int64, nodeID *int64) (json.RawMessage, error) {
-	row, err := s.store.GetProfile(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	p, err := parseProfile(row.Doc)
-	if err != nil {
-		return nil, err
-	}
+	var err error
 	var from int64
 	var serviceKeys []string
 	if nodeID != nil {
@@ -515,6 +538,10 @@ func (s *Service) PreviewProfile(ctx context.Context, id int64, nodeID *int64) (
 			return nil, err
 		}
 	}
+	p, geo, err := s.effectiveProfile(ctx, id, from)
+	if err != nil {
+		return nil, geoWriteError(err)
+	}
 	resolved, _, err := s.resolveProfile(ctx, from, p)
 	if err != nil {
 		return nil, err
@@ -523,7 +550,15 @@ func (s *Service) PreviewProfile(ctx context.Context, id int64, nodeID *int64) (
 	for i := range masked {
 		masked[i] = "***"
 	}
-	static, err := noderoute.Render(noderoute.RenderInput{Profile: resolved, ServiceKeys: masked, GeoFile: func(name string) string { return "<" + name + ">" }})
+	geoFile := func(name string) string { return "<" + name + ">" }
+	if geo != nil {
+		files := make(map[string]string, len(geo.Sources))
+		for _, src := range geo.Sources {
+			files[src.Name] = "sylph/" + src.SHA256 + ".dat"
+		}
+		geoFile = func(name string) string { return files[name] }
+	}
+	static, err := noderoute.Render(noderoute.RenderInput{Profile: resolved, ServiceKeys: masked, GeoFile: geoFile, ManagedGeo: geo != nil})
 	if err != nil {
 		return nil, docField(err)
 	}
