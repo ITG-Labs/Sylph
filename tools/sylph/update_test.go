@@ -301,6 +301,19 @@ func TestDowngradeTextsDoNotPromiseAStart(t *testing.T) {
 	}
 }
 
+func TestRollbackCaveatConditionsRestoreOnRollback(t *testing.T) {
+	guidance, _, _ := strings.Cut(rollbackCaveat, "\n")
+	condition, _, found := strings.Cut(guidance, "восстановите")
+	if !found || !strings.Contains(condition, "только при откате") {
+		t.Errorf("restore after a successful update must be conditional on rollback: %s", guidance)
+	}
+	for _, required := range []string{"геобаз", "согласованные версии", "сервисов", "БД", "файлы", "резервной копии", "до обновления"} {
+		if !strings.Contains(guidance, required) {
+			t.Errorf("missing %q in rollback guidance: %s", required, guidance)
+		}
+	}
+}
+
 func TestCoreDowngradeNeedsExplicitConfirmation(t *testing.T) {
 	asked := 0
 	ask := func(ok bool, err error) func(string, string, bool) (bool, error) {
