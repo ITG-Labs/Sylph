@@ -7,9 +7,9 @@ import { ActionDialog } from "@/components/common/ActionDialog"
 import { PageHeader } from "@/components/layout/PageHeader"
 import { LoadError, LoadingBlock } from "@/components/common/QueryState"
 import { Empty, Section } from "@/components/common/Section"
-import { ClientRuleDialog, Compatibility } from "@/components/routing/ClientRuleDialog"
+import { ClientRuleDialog, Compatibility, DraftIssueCheck, issueKey } from "@/components/routing/ClientRuleDialog"
 import { RuleTokens } from "@/components/routing/RuleConditions"
-import { draftRules, missingConditions, originalIndex, replaceRule, RuleWarning, useRoutingGate, useRuleLink } from "@/components/routing/RuleState"
+import { catalogVersion, draftRules, missingConditions, originalIndex, replaceRule, RuleWarning, useRoutingGate, useRuleLink } from "@/components/routing/RuleState"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -40,6 +40,8 @@ export function ClientRoutingPage() {
   const [checks, setChecks] = useState<Map<string, ClientIssue[]>>(new Map())
   const [conflict, setConflict] = useState(false)
   const saved = routing.data
+  const version = catalogVersion(catalog, saved?.geo)
+  useEffect(() => { setChecks(new Map()) }, [version])
   const dirty = !!base && !!draft && JSON.stringify(draft.map(ruleKey)) !== JSON.stringify(base.rules.map(ruleKey))
   const reset = (doc: ClientRoutingView) => {
     setBase(doc)
@@ -62,6 +64,15 @@ export function ClientRoutingPage() {
   const stale = conflict || saved.revision !== base.revision
   const view = stale ? base : saved
   const locked = !ready || saving
+  const remember = (key: string, issues: ClientIssue[]) => setChecks((prev) => new Map(prev).set(key, issues))
+  const compatibility = rules.map((rule) => {
+    if (rule.disabled) return null
+    const savedCheck = issuesFor(view, rule, originalIndex(rule))
+    if (savedCheck.checked) return { issues: savedCheck.issues }
+    const key = issueKey(rule, version)
+    return { key, issues: checks.get(key) }
+  })
+  const checking = compatibility.some((check) => check && !check.issues)
   const problem = stale ? "Правила изменились. Нажмите «Отменить», чтобы загрузить актуальную версию." : clientLimit(rules)
   const warning = problem ?? (fieldError?.index === null ? fieldError.text : null)
   const current = dialog?.index !== undefined ? rules[dialog.index] : undefined
@@ -123,8 +134,7 @@ export function ClientRoutingPage() {
         ) : (
           <div className="flex flex-col gap-2">
             {rules.map((r, i) => {
-              const check = issuesFor(view, r, originalIndex(r))
-              const issues = check.checked ? check.issues : checks.get(ruleKey(r))
+              const check = compatibility[i]
               const missing = missingConditions(r, view.missing)
               const edit = () => setDialog({ index: i })
               const err = fieldError && fieldError.index === i ? fieldError.text : null
@@ -142,8 +152,8 @@ export function ClientRoutingPage() {
                     <div className="flex flex-col gap-1.5 text-xs sm:pl-8">
                       <RuleTokens values={[...(r.domain ?? []), ...(r.ip ?? []), r.port || "", r.network?.toUpperCase() || ""].filter(Boolean)} missing={missing} />
                       <RuleWarning missing={missing} automatic={!!r.disabled_reason} edit={edit} />
-                      {!r.disabled && !issues && <span className="text-muted-foreground">Совместимость с клиентами проверится после сохранения</span>}
-                      {!r.disabled && issues && <Compatibility issues={issues} />}
+                      {check?.issues && <Compatibility issues={check.issues} />}
+                      {ready && check?.key && !check.issues && <DraftIssueCheck checkKey={check.key} onChecked={(issues) => remember(check.key, issues)} />}
                       {overlapsOf(i).map((o) => (
                         <span key={`${o.earlier}-${o.value}`} className="text-warning">
                           пересекается с правилом «{saved.rules[o.earlier]?.name}» по <span className="font-mono">{o.value}</span>: в Happ, Incy и SimpleXray порядок между действиями не сохраняется
@@ -195,7 +205,7 @@ export function ClientRoutingPage() {
               >
                 Отменить
               </Button>
-              <Button onClick={save} disabled={locked || !!problem}>
+              <Button onClick={save} disabled={locked || !!problem || checking}>
                 Сохранить
               </Button>
             </div>
@@ -212,11 +222,12 @@ export function ClientRoutingPage() {
         nodes={nodes.data ?? []}
         locked={locked}
         sources={catalog?.sources ?? []}
+        version={version}
         otherRules={rules.filter((_, i) => i !== dialog.index)}
         missing={current ? missingConditions(current, view.missing) : []}
         savedIssues={current ? issuesFor(view, current, originalIndex(current)).issues : []}
         onSave={(r, issues) => {
-          setChecks(new Map(checks).set(ruleKey(r), issues))
+          remember(issueKey(r, version), issues)
           update(replaceRule(rules, dialog.index, r))
         }}
       />)}

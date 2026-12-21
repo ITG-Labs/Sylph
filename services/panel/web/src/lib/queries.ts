@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react"
-import { skipToken, useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
+import { queryOptions, skipToken, useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 import { core } from "./api"
 import type { ClientRoutingView, GeoTags } from "./clientRouting"
@@ -139,17 +139,20 @@ export function useGeoCatalog(scope: GeoScope) {
   })
 }
 
-export function useGeoCategories(id: number, revision: number) {
-  const qc = useQueryClient()
-  return useQuery({
+export function geoCategoriesQuery(id: number, revision: number) {
+  return queryOptions({
     queryKey: ["geo-categories", id, revision],
-    queryFn: async () => {
+    queryFn: async ({ client }) => {
       const result = await core.get<GeoCategories>(`/v1/admin/geo-sources/${id}/categories`)
-      if (result.revision !== revision) void qc.invalidateQueries({ queryKey: ["geo-catalog"] })
+      if (result.revision !== revision) void client.invalidateQueries({ queryKey: ["geo-catalog"] })
       return result
     },
     staleTime: Infinity,
   })
+}
+
+export function useGeoCategories(id: number, revision: number) {
+  return useQuery(geoCategoriesQuery(id, revision))
 }
 
 export function useAddresses() {

@@ -12,6 +12,7 @@ import { useClientRouting, useGeoCatalog, useInvalidate, useNodes, useProfiles }
 import { describeRoutingError, maxServerRules, normalizeDoc, orderRules, targets, type Profile } from "@/lib/routing"
 import { ClientRuleDialog } from "./ClientRuleDialog"
 import { RuleDialog } from "./RuleDialog"
+import { catalogVersion } from "./RuleState"
 
 interface Props {
   scope: GeoScope
@@ -82,7 +83,7 @@ function Create({ scope, refs, initialSource, onClose, profiles, client, error, 
   }
   if (client) {
     return (
-      <ClientRuleDialog {...common} revision={client.revision} otherRules={client.rules} onSave={async (rule) => {
+      <ClientRuleDialog {...common} version={catalogVersion(geo.data, client.geo)} revision={client.revision} otherRules={client.rules} onSave={async (rule) => {
         try {
           const next = await core.put<ClientRoutingView>("/v1/admin/client-routing", putBody([...client.rules, rule], client.revision))
           qc.setQueryData(["client-routing"], next)

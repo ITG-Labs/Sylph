@@ -1,12 +1,12 @@
 import { memo, useCallback, useState, type ReactNode } from "react"
-import { useQueries, useQueryClient } from "@tanstack/react-query"
+import { useQueries } from "@tanstack/react-query"
 import { ChevronDown, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
-import { core } from "@/lib/api"
-import { geoAvailable, type GeoCategories, type GeoScope, type GeoSource } from "@/lib/geo"
+import { geoAvailable, type GeoScope, type GeoSource } from "@/lib/geo"
+import { geoCategoriesQuery } from "@/lib/queries"
 import type { Rule } from "@/lib/routing"
 import { CategoryPicker } from "./CategoryPicker"
 import { Field } from "./parts"
@@ -65,18 +65,9 @@ function splitConditions(rule: Match | undefined, sources: GeoSource[], refs: st
 }
 
 function useCheckedRefs(refs: string[], sources: GeoSource[]) {
-  const qc = useQueryClient()
   const names = new Set(refs.map(prefix))
   const used = sources.filter((s) => names.has(s.name) && geoAvailable(s))
-  const checks = useQueries({ queries: used.map(({ id, revision }) => ({
-    queryKey: ["geo-categories", id, revision],
-    staleTime: Infinity,
-    queryFn: async () => {
-      const result = await core.get<GeoCategories>(`/v1/admin/geo-sources/${id}/categories`)
-      if (result.revision !== revision) void qc.invalidateQueries({ queryKey: ["geo-catalog"] })
-      return result
-    },
-  })) })
+  const checks = useQueries({ queries: used.map(({ id, revision }) => geoCategoriesQuery(id, revision)) })
   const codes = new Map(used.map((s, i) => [s.name, new Set(checks[i].data?.categories.map((c) => c.code))]))
   const error = checks.some((q) => q.isError)
   const pending = checks.some((q, i) => q.data?.revision !== used[i].revision)

@@ -4,6 +4,7 @@ import { createMemoryRouter, RouterProvider } from "react-router"
 import { afterEach, expect, it, vi } from "vitest"
 import { NodeRoutingSection } from "@/components/node/NodeRoutingSection"
 import type { ClientRoutingView, ClientRule } from "@/lib/clientRouting"
+import type { GeoCatalog } from "@/lib/geo"
 import { starterDoc, type Profile } from "@/lib/routing"
 import type { Node } from "@/lib/types"
 import { ClientRoutingPage } from "@/pages/ClientRoutingPage"
@@ -30,6 +31,8 @@ function setup(entry: string, options: {
   profiles?: Profile[]
   client?: ClientRoutingView
   ready?: boolean
+  srs?: GeoCatalog["srs"]
+  sourceRevision?: number
   handle?: (path: string, req: RequestInit) => Response | Promise<Response> | undefined
 } = {}) {
   const profiles = options.profiles ?? [profile(1, "Главный"), profile(2, "Европа")]
@@ -46,10 +49,10 @@ function setup(entry: string, options: {
       const scope = path.split("=")[1]
       const ready = options.ready ?? true
       const sources = (scope === "server" ? ["geoip", "geosite", "custom"] : ["geoip", "geosite"]).map((name, i) => ({
-        id: i + 1, active_id: i + 1, scope, name, label: name, revision: 1, ready, kind: i === 1 ? "domain" : "ip",
+        id: i + 1, active_id: i + 1, scope, name, label: name, revision: options.sourceRevision ?? 1, ready, kind: i === 1 ? "domain" : "ip",
         protected: i < 2, dependencies: [], nodes: [], size: 12, checked_at: date, job: null, url: `https://example.net/${name}.dat`,
       }))
-      return Response.json({ sources, ready, problems: [], incompatible_nodes: [], srs: null })
+      return Response.json({ sources, ready, problems: [], incompatible_nodes: [], srs: options.srs ?? null })
     }
     if (path.endsWith("/categories")) return Response.json({ revision: 1, categories: [{ code: "ru", count: 8 }] })
     if (path === "nodes") return Response.json([node])
@@ -187,6 +190,131 @@ it("keeps the disabled reason through reordering and lets the user explicitly en
   click("Сохранить")
   await waitFor(() => expect(writes.length).toBe(2))
   expect(writes[1].body.rules[0]).toEqual({ name: "Реклама", action: "block", ip: ["geoip:ru"] })
+})
+
+it("checks an enabled copy after repair and keeps the Incy port warning on manual enable", async () => {
+  const checked: ClientRule[] = []
+  const { writes } = setup("/routing/clients?rule=1", { handle(path, req) {
+    if (path !== "client-routing/issues") return
+    const { rule } = JSON.parse(String(req.body))
+    checked.push(rule)
+    return Response.json(rule.disabled || !rule.port ? [] : [{ client: "incy", reason: "port", skip: true }])
+  } })
+  await screen.findByRole("dialog")
+  click("Убрать geoip:gone")
+  click("Домены, IP, порты и сеть")
+  fill("Порты", "443")
+  await screen.findByText(/Incy:.*порт/)
+  await submit("Сохранить")
+  const toggle = screen.getByRole("switch", { name: "Включить Реклама" })
+  expect(toggle.getAttribute("aria-checked")).toBe("false")
+  expect(screen.queryByText(/Incy:.*порт/)).toBeNull()
+  fireEvent.click(toggle)
+  expect(screen.getByText(/Incy:.*порт/)).toBeTruthy()
+  expect(checked).toEqual([{ name: "Реклама", action: "block", port: "443" }])
+  click("Сохранить")
+  await waitFor(() => expect(writes[0].body.rules[1]).toEqual(checked[0]))
+})
+
+it("checks a previously disabled rule on direct enable and waits for a successful retry before saving", async () => {
+  const client = structuredClone(initial)
+  client.rules[1] = { ...lost, ip: ["geoip:ru"], port: "53" }
+  client.missing = [[], []]
+  const checked: ClientRule[] = []
+  const { writes } = setup("/routing/clients", { client, handle(path, req) {
+    if (path !== "client-routing/issues") return
+    checked.push(JSON.parse(String(req.body)).rule)
+    if (checked.length === 1) return Response.json({ code: "busy" }, { status: 429 })
+    return Response.json([{ client: "incy", reason: "port", skip: true }])
+  } })
+  fireEvent.click(await screen.findByRole("switch", { name: "Включить Реклама" }))
+  expect(button("Сохранить").disabled).toBe(true)
+  fireEvent.click(await screen.findByRole("button", { name: "Повторить" }))
+  await screen.findByText(/Incy:.*порт/)
+  expect(checked[0]).toEqual({ name: "Реклама", action: "block", ip: ["geoip:ru"], port: "53" })
+  expect(checked[1]).toEqual(checked[0])
+  expect(button("Сохранить").disabled).toBe(false)
+  click("Сохранить")
+  await waitFor(() => expect(writes[0].body.rules[1]).toEqual(checked[0]))
+})
+
+it("rechecks the open catalog editor on SRS status and release changes and ignores late replies", async () => {
+  let resolve!: (response: Response) => void
+  const slow = new Promise<Response>((done) => { resolve = done })
+  const srs: NonNullable<GeoCatalog["srs"]> = { status: "loaded", release: "1", fetched_at: date, checked_at: date, error: "" }
+  let calls = 0
+  const { qc } = setup("/geo/clients", { srs, handle(path) {
+    if (path !== "client-routing/issues") return
+    calls++
+    if (srs.release === "2") return slow
+    if (srs.status === "stale") return Response.json([{ client: "itgray", reason: "srs_stale", skip: false }])
+    return Response.json([{ client: "itgray", reason: "srs_missing", skip: true }])
+  } })
+  const refresh = () => act(async () => { await qc.invalidateQueries({ queryKey: ["geo-catalog", "client"] }) })
+  await create()
+  await screen.findByRole("textbox", { name: "Название" })
+  fill("Название", "География")
+  await screen.findByText(/ITG Ray:.*пропущено/)
+  srs.status = "stale"
+  await refresh()
+  await screen.findByText(/ITG Ray:.*последнему доступному/)
+  srs.release = "2"
+  await refresh()
+  await waitFor(() => expect(calls).toBe(3))
+  expect(button("Добавить правило").disabled).toBe(true)
+  expect(screen.queryByText(/ITG Ray:/)).toBeNull()
+  srs.release = "3"
+  await refresh()
+  await screen.findByText(/ITG Ray:.*последнему доступному/)
+  await act(async () => resolve(Response.json([{ client: "itgray", reason: "srs_missing", skip: true }])))
+  expect(screen.queryByText(/ITG Ray:.*пропущено/)).toBeNull()
+  expect(button("Добавить правило").disabled).toBe(false)
+})
+
+it("refreshes draft and saved warnings when SRS changes independently of source revisions", async () => {
+  const client = structuredClone(initial)
+  client.rules[0] = { name: "Офис", action: "direct", ip: ["geoip:ru"] }
+  client.issues[0] = [{ client: "itgray", reason: "srs_missing", skip: true }]
+  const srs: NonNullable<GeoCatalog["srs"]> = { status: "loaded", release: "1", fetched_at: date, checked_at: date, error: "" }
+  const { qc } = setup("/routing/clients", { client, srs, handle(path) {
+    if (path !== "client-routing/issues") return
+    return Response.json(client.geo.srs_status === "unavailable"
+      ? [{ client: "itgray", reason: "srs_unavailable", skip: false }]
+      : srs.fetched_at === date ? client.issues[0] : [])
+  } })
+  await screen.findByText("Офис")
+  click("Правило")
+  fill("Название", "Черновик")
+  fireEvent.click(await screen.findByRole("checkbox", { name: "geoip:ru" }))
+  await submit("Добавить правило")
+  expect(screen.getAllByText(/ITG Ray:.*пропущено/)).toHaveLength(2)
+  srs.fetched_at = "2026-12-21T07:00:00Z"
+  client.issues[0] = [{ client: "itgray", reason: "srs_source", skip: false }]
+  await act(async () => { await qc.invalidateQueries({ queryKey: ["geo-catalog", "client"] }) })
+  await screen.findByText(/ITG Ray:.*runetfreedom/)
+  await waitFor(() => expect(screen.queryByText(/ITG Ray:.*пропущено/)).toBeNull())
+  client.geo.srs_status = "unavailable"
+  await act(async () => { await qc.invalidateQueries({ queryKey: ["client-routing"] }) })
+  await screen.findByText(/ITG Ray:.*недоступен/)
+  expect(screen.getByText("Черновик")).toBeTruthy()
+})
+
+it("refreshes mismatched category revisions and shares the checked result with the picker", async () => {
+  const client = structuredClone(initial)
+  client.rules[0] = { name: "Офис", action: "direct", ip: ["geoip:ru"] }
+  let loads = 0
+  const options = { client, sourceRevision: 1, handle(path: string) {
+    if (!path.endsWith("/categories")) return
+    loads++
+    options.sourceRevision = 2
+    return Response.json({ revision: 2, categories: loads === 1 ? [] : [{ code: "ru", count: 8 }] })
+  } }
+  setup("/routing/clients?rule=0", options)
+  await screen.findByRole("dialog")
+  await waitFor(() => expect(button("Сохранить").disabled).toBe(false))
+  fireEvent.click(screen.getByRole("button", { name: /^Категории/ }))
+  expect((await screen.findByRole("checkbox", { name: "geoip:ru" })).getAttribute("aria-checked")).toBe("true")
+  expect(loads).toBe(2)
 })
 
 it("edits a linked profile draft without losing hidden conditions, masks, plans or templates", async () => {

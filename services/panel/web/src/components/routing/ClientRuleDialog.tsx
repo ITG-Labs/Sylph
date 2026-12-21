@@ -7,7 +7,7 @@ import {
 } from "@/lib/clientRouting"
 import { ApiError, describeError } from "@/lib/errors"
 import type { GeoSource } from "@/lib/geo"
-import { translateRouting } from "@/lib/routing"
+import { toggleRule, translateRouting } from "@/lib/routing"
 import type { Node } from "@/lib/types"
 import { Choice, RuleConditions, useConditions } from "./RuleConditions"
 import { Field } from "./parts"
@@ -20,7 +20,12 @@ export function Compatibility({ issues }: { issues: ClientIssue[] }) {
   ))
 }
 
-function useIssues(key: string, attempt: number) {
+export function issueKey(rule: ClientRule, version: string) {
+  return JSON.stringify({ rule: normalizeRule(toggleRule(rule, true)), version })
+}
+
+function useIssues(key: string) {
+  const [attempt, retry] = useState(0)
   const [result, setResult] = useState<{ key: string; issues?: ClientIssue[]; error?: string }>()
   useEffect(() => {
     setResult(undefined)
@@ -40,13 +45,26 @@ function useIssues(key: string, attempt: number) {
       clearTimeout(timer)
     }
   }, [key, attempt])
-  return result?.key === key ? result : undefined
+  const current = result?.key === key ? result : undefined
+  const status = current?.error
+    ? <p role="alert">{current.error} <button type="button" className="underline" onClick={() => retry(attempt + 1)}>Повторить</button></p>
+    : key && !current ? <p className="text-muted-foreground">Проверяем совместимость…</p> : null
+  return { issues: current?.issues, status }
 }
 
-export function ClientRuleDialog({ rule, nodes, sources, otherRules, savedIssues, refs, initialSource, missing, revision, locked, onClose, onSave }: {
+export function DraftIssueCheck({ checkKey, onChecked }: { checkKey: string; onChecked: (issues: ClientIssue[]) => void }) {
+  const { issues, status } = useIssues(checkKey)
+  useEffect(() => {
+    if (issues) onChecked(issues)
+  }, [issues, onChecked])
+  return <div aria-live="polite" className="text-warning">{status}</div>
+}
+
+export function ClientRuleDialog({ rule, nodes, sources, version, otherRules, savedIssues, refs, initialSource, missing, revision, locked, onClose, onSave }: {
   rule?: ClientRule
   nodes: Node[]
   sources: GeoSource[]
+  version: string
   otherRules: ClientRule[]
   savedIssues?: ClientIssue[]
   refs?: string[]
@@ -61,7 +79,6 @@ export function ClientRuleDialog({ rule, nodes, sources, otherRules, savedIssues
   const [action, setAction] = useState<ClientAction>(rule?.action ?? "direct")
   const [nodeId, setNodeId] = useState(rule?.node_id ? String(rule.node_id) : "")
   const [baseRevision] = useState(revision)
-  const [attempt, retry] = useState(0)
   const changed = revision !== baseRevision
   const state = useConditions("client", sources, rule, refs, missing)
   const built = normalizeRule({
@@ -71,13 +88,12 @@ export function ClientRuleDialog({ rule, nodes, sources, otherRules, savedIssues
   const limit = clientLimit([...otherRules, built])
   const valid = !locked && !changed && !limit && !!built.name && !state.problem && !state.mixed &&
     (built.domain || built.ip || built.port) && (action !== "node" || !!built.node_id)
-  const key = valid ? JSON.stringify({ rule: built, revisions: sources.map((s) => s.revision) }) : ""
-  const result = useIssues(key, attempt)
+  const { issues, status } = useIssues(valid ? issueKey(built, version) : "")
   const limits = rule && ruleKey(built) === ruleKey(rule) ? savedIssues?.filter((x) => x.reason === "limits") ?? [] : []
   return (
     <ActionDialog open wide onOpenChange={onClose} title={rule ? "Изменить правило" : "Новое правило"}
       confirmLabel={rule ? "Сохранить" : "Добавить правило"}
-      canConfirm={!!valid && !!result?.issues} onConfirm={async () => onSave(built, result?.issues ?? [])}>
+      canConfirm={!!valid && !!issues} onConfirm={async () => onSave(built, issues ?? [])}>
       <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2">
         <Field label="Название" id="cr-name">
           <Input id="cr-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={64} placeholder="Название правила" />
@@ -90,9 +106,8 @@ export function ClientRuleDialog({ rule, nodes, sources, otherRules, savedIssues
       <div className="grid min-w-0 grid-cols-1 gap-1 text-xs text-warning empty:hidden [overflow-wrap:anywhere]" aria-live="polite">
         {changed && <p role="alert">Правила изменились. Откройте редактор заново и проверьте актуальную версию.</p>}
         {limit && <p>{limit}</p>}
-        {valid && !result && <p className="text-muted-foreground">Проверяем совместимость…</p>}
-        {result?.error && <p role="alert">{result.error} <button type="button" className="underline" onClick={() => retry(attempt + 1)}>Повторить</button></p>}
-        <Compatibility issues={[...(result?.issues ?? []), ...limits]} />
+        {status}
+        <Compatibility issues={[...(issues ?? []), ...limits]} />
         {rule?.disabled && <p>Правило отключено. После исправления включите его вручную в списке.</p>}
       </div>
     </ActionDialog>

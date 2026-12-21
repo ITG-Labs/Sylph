@@ -1,7 +1,8 @@
 import { useEffect, useRef } from "react"
 import { Link, useSearchParams } from "react-router"
 import { toast } from "sonner"
-import type { GeoScope } from "@/lib/geo"
+import type { ClientRoutingView } from "@/lib/clientRouting"
+import type { GeoCatalog, GeoScope } from "@/lib/geo"
 import { useGeoCatalog, useInvalidate } from "@/lib/queries"
 import type { Rule } from "@/lib/routing"
 
@@ -57,11 +58,16 @@ export function RuleWarning({ missing, automatic, edit }: { missing: string[]; a
   )
 }
 
+export function catalogVersion(catalog?: GeoCatalog, geo?: ClientRoutingView["geo"]) {
+  if (!catalog) return ""
+  return JSON.stringify([catalog.ready, catalog.sources.map((s) => [s.id, s.revision]), catalog.srs, geo])
+}
+
 export function useRoutingGate(scope: GeoScope) {
   const catalog = useGeoCatalog(scope)
   const invalidate = useInvalidate()
   const previous = useRef<string | undefined>(undefined)
-  const version = catalog.data && JSON.stringify([catalog.data.ready, catalog.data.sources.map((s) => [s.id, s.revision])])
+  const version = catalogVersion(catalog.data)
   useEffect(() => {
     if (version && previous.current && previous.current !== version) {
       if (scope === "client") void invalidate(["client-routing"])
