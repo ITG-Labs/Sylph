@@ -13,7 +13,7 @@ import { ProfilePage } from "@/pages/ProfilePage"
 import { RoutingPage } from "@/pages/RoutingPage"
 
 const date = "2026-12-20T08:00:00Z"
-const node = { id: 8, name: "Амстердам", profile_id: 2 } as Node
+const node = { id: 8, name: "Амстердам", profile_id: 2, agent_geo_v2: true } as Node
 const lost: ClientRule = { name: "Реклама", action: "block", ip: ["geoip:gone"], disabled: true, disabled_reason: "missing_geo" }
 const initial: ClientRoutingView = {
   revision: 5, updated_at: date, rules: [{ name: "Офис", action: "proxy", domain: ["domain:example.net"] }, lost],
@@ -28,6 +28,7 @@ function profile(id: number, name: string): Profile {
 }
 
 function setup(entry: string, options: {
+  node?: Node
   profiles?: Profile[]
   client?: ClientRoutingView
   ready?: boolean
@@ -55,7 +56,7 @@ function setup(entry: string, options: {
       return Response.json({ sources, ready, problems: [], incompatible_nodes: [], srs: options.srs ?? null })
     }
     if (path.endsWith("/categories")) return Response.json({ revision: 1, categories: [{ code: "ru", count: 8 }] })
-    if (path === "nodes") return Response.json([node])
+    if (path === "nodes") return Response.json([options.node ?? node])
     if (path === "plans") return Response.json([{ id: 4, name: "Базовый" }])
     if (path === "profiles") return Response.json(profiles)
     if (path === "client-routing/issues") return Response.json(JSON.parse(String(req.body)).rules.map(() => []))
@@ -78,7 +79,7 @@ function setup(entry: string, options: {
     { path: "/routing/clients", element: <ClientRoutingPage /> },
     { path: "/routing/:id", element: <ProfilePage /> },
     { path: "/routing", element: <RoutingPage /> },
-    { path: "/node", element: <NodeRoutingSection node={node} /> },
+    { path: "/node", element: <NodeRoutingSection node={options.node ?? node} /> },
   ], { initialEntries: [entry] })
   render(<QueryClientProvider client={qc}><RouterProvider router={router} /></QueryClientProvider>)
   return { writes, router, qc }
@@ -430,13 +431,41 @@ it("reloads a 409 without replaying the old enabled draft against the new revisi
 })
 
 it("keeps the node menu during migration and sends confirmed unassignment only", async () => {
-  const { writes } = setup("/node", { ready: false })
+  const { writes } = setup("/node", { ready: false, node: { ...node, agent_geo_v2: false } })
   await screen.findByText(/временно недоступн/)
   await screen.findByText("открыть профиль")
   await select("Профиль маршрутизации", "без профиля — весь трафик напрямую")
   expect(writes).toEqual([])
   await submit("Снять")
   expect(writes).toEqual([{ path: "nodes/8", body: { profile_id: null, confirm_unassign: true } }])
+})
+
+it("blocks assignment after activation until the agent supports managed geo", async () => {
+  setup("/node", { node: { ...node, agent_geo_v2: false, profile_id: null } })
+  await screen.findByText(/Обновите агент/)
+  expect(screen.getByRole<HTMLButtonElement>("combobox", { name: "Профиль маршрутизации" }).disabled).toBe(true)
+})
+
+it("allows only unassignment on an old agent and distinguishes staged and applied hashes", async () => {
+  const { writes } = setup("/node", { node: { ...node, agent_geo_v2: false, geo_status: {
+    geosite: { sha256: "a".repeat(64), applied_sha256: "b".repeat(64), error: "restart failed" },
+  } } })
+  await screen.findByText("открыть профиль")
+  expect(screen.getByText(/Загружено/).textContent).toContain("a".repeat(12))
+  expect(screen.getByText(/Применено/).textContent).toContain("b".repeat(12))
+  fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" })
+  expect((await screen.findByRole("option", { name: "Главный" })).getAttribute("aria-disabled")).toBe("true")
+  fireEvent.keyDown(screen.getByRole("option", { name: /без профиля/ }), { key: "Enter" })
+  await submit("Снять")
+  expect(writes[0].body).toEqual({ profile_id: null, confirm_unassign: true })
+})
+
+it("permits assignment after agent confirmation", async () => {
+  const { writes } = setup("/node", { node: { ...node, profile_id: null } })
+  await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("combobox").disabled).toBe(false))
+  await select("Профиль маршрутизации", "Европа")
+  await submit("Назначить")
+  expect(writes[0].body).toEqual({ profile_id: 2 })
 })
 
 it("keeps the catalog draft but blocks a write if its selected profile changes while open", async () => {

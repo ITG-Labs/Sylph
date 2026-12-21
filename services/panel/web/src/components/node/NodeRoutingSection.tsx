@@ -23,11 +23,12 @@ export function GeoStatusList({ status }: { status: Node["geo_status"] }) {
           <span className="font-mono font-medium">{name}</span>
           {st.sha256 ? (
             <span className="text-xs text-muted-foreground tabular-nums">
-              {fmtBytes(st.size ?? 0)} · <span className="font-mono">{st.sha256.slice(0, 12)}</span> · <span title={fmtDateTime(st.downloaded_at)}>{fmtRelative(st.downloaded_at)}</span>
+              Загружено: <span className="font-mono" title={st.sha256}>{st.sha256.slice(0, 12)}</span> · {fmtBytes(st.size ?? 0)} · <span title={fmtDateTime(st.downloaded_at)}>{fmtRelative(st.downloaded_at)}</span>
             </span>
           ) : (
             <Badge variant="warning">не загружена</Badge>
           )}
+          <span className="text-xs">Применено: <span className="font-mono" title={st.applied_sha256}>{st.applied_sha256?.slice(0, 12) || "—"}</span></span>
           {st.error && <span className="w-full font-mono text-xs break-words text-[oklch(0.82_0.12_22)]">{st.error}</span>}
         </div>
       ))}
@@ -38,6 +39,7 @@ export function GeoStatusList({ status }: { status: Node["geo_status"] }) {
 export function NodeRoutingSection({ node }: { node: Node }) {
   const profiles = useProfiles()
   const { ready, notice, catalog } = useRoutingGate("server")
+  const canAssign = ready && node.agent_geo_v2
   const invalidate = useInvalidate()
   const [next, setNext] = useState<string | null>(null)
   const current = node.profile_id === null ? "none" : String(node.profile_id)
@@ -51,15 +53,18 @@ export function NodeRoutingSection({ node }: { node: Node }) {
     <Section title="Маршрутизация" description="куда нода направляет трафик пользователей">
       <div className="flex flex-col gap-4">
         {notice}
+        {ready && !node.agent_geo_v2 && (
+          <p className="text-sm text-warning">Обновите агент и дождитесь синхронизации: нода ещё не подтвердила поддержку геобаз. До этого назначить профиль нельзя.</p>
+        )}
         <div className="flex flex-col gap-2">
-          <Select value={current} disabled={!profiles.data || !catalog || (!ready && node.profile_id === null)} onValueChange={(v) => v !== current && setNext(v)}>
+          <Select value={current} disabled={!profiles.data || !catalog || (!canAssign && node.profile_id === null)} onValueChange={(v) => v !== current && (canAssign || v === "none") && setNext(v)}>
             <SelectTrigger aria-label="Профиль маршрутизации">
               <SelectValue />
             </SelectTrigger>
             <SelectContent collisionPadding={12} className="max-w-[calc(100vw-1.5rem)]">
               <SelectItem value="none">без профиля — весь трафик напрямую</SelectItem>
               {(profiles.data ?? []).map((p) => (
-                <SelectItem key={p.id} value={String(p.id)} className="break-all" disabled={!ready}>
+                <SelectItem key={p.id} value={String(p.id)} className="break-all" disabled={!canAssign}>
                   {p.name}
                 </SelectItem>
               ))}
@@ -99,7 +104,7 @@ export function NodeRoutingSection({ node }: { node: Node }) {
           </>
         }
         destructive
-        canConfirm={next === "none" || (ready && !!target)}
+        canConfirm={next === "none" || (canAssign && !!target)}
         confirmLabel={target ? "Назначить" : "Снять"}
         success={target ? "Профиль назначен" : "Профиль снят"}
         onConfirm={async () => {

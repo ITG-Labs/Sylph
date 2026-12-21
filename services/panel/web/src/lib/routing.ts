@@ -100,6 +100,7 @@ export interface GeoSource {
 
 export interface GeoStatus {
   sha256?: string
+  applied_sha256?: string
   size?: number
   downloaded_at?: string
   error?: string
