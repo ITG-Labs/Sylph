@@ -148,7 +148,8 @@ func coreHTTPClient(cfg *panel.Config) (*http.Client, *tls.Config, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("tls config: %w", err)
 	}
-	return &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsCfg, ForceAttemptHTTP2: true}}, tlsCfg, nil
+	proxy := &http.Transport{TLSClientConfig: tlsCfg.Clone(), ForceAttemptHTTP2: true}
+	return &http.Client{Timeout: 30 * time.Second, Transport: proxy}, tlsCfg, nil
 }
 
 func envOr(key string, fallback string) string {
