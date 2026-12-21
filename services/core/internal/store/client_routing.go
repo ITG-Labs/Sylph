@@ -52,22 +52,32 @@ func (c GeoCatalogs) ClientTags() *clientroute.Tags {
 	}
 }
 
-func applyClientGeo(ctx context.Context, tx pgx.Tx, catalogs GeoCatalogs) error {
+func applyClientGeo(ctx context.Context, tx pgx.Tx, catalogs GeoCatalogs, activating bool) error {
 	var rules []clientroute.Rule
-	if err := tx.QueryRow(ctx, `SELECT client_rules FROM settings FOR UPDATE`).Scan(&rules); err != nil {
+	var legacy *clientroute.Tags
+	if err := tx.QueryRow(ctx, `SELECT client_rules,CASE WHEN $1 THEN client_geo_tags END
+		FROM settings FOR UPDATE`, activating).Scan(&rules, &legacy); err != nil {
 		return err
 	}
+	var legacyChangedAt *time.Time
 	tags := catalogs.ClientTags()
 	changed := false
 	for i, r := range rules {
-		if !r.Disabled && len(tags.Missing(r)) > 0 {
+		if r.Disabled {
+			continue
+		}
+		if legacy != nil && legacyChangedAt == nil && len(legacy.Missing(r)) > 0 {
+			legacyChangedAt = &legacy.ChangedAt
+		}
+		if len(tags.Missing(r)) > 0 {
 			rules[i].Disabled, rules[i].DisabledReason = true, "missing_geo"
 			changed = true
 		}
 	}
-	_, err := tx.Exec(ctx, `UPDATE settings SET client_rules_updated_at=`+nextClientTime+`,
+	_, err := tx.Exec(ctx, `UPDATE settings SET client_rules_updated_at=greatest(`+nextClientTime+`,
+		date_trunc('second',$3::timestamptz)+interval '1 second'),
 		client_rules=CASE WHEN $1 THEN $2 ELSE client_rules END,
-		client_rules_revision=client_rules_revision+CASE WHEN $1 THEN 1 ELSE 0 END`, changed, rules)
+		client_rules_revision=client_rules_revision+CASE WHEN $1 THEN 1 ELSE 0 END`, changed, rules, legacyChangedAt)
 	return err
 }
 

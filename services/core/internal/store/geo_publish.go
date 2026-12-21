@@ -259,7 +259,7 @@ func applyGeo(ctx context.Context, tx pgx.Tx, scope, changed string) error {
 		if err != nil {
 			return err
 		}
-		return applyClientGeo(ctx, tx, catalogs)
+		return applyClientGeo(ctx, tx, catalogs, changed == "")
 	}
 	if err := lockLinks(ctx, tx); err != nil {
 		return err

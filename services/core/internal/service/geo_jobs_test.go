@@ -230,7 +230,25 @@ func TestGeoSRSFallback(t *testing.T) {
 func TestGeoSRSMigration(t *testing.T) {
 	s := setupService(t)
 	ctx := t.Context()
-	loadTags(t, s, []string{"legacy"}, []string{"us"})
+	loadTags(t, s, []string{"google"}, []string{"ru"})
+	rules := []clientroute.Rule{
+		{Name: "local", Action: "direct", IP: []string{"geoip:ru"}},
+		{Name: "block", Action: "block", Domain: []string{"geosite:google"}},
+	}
+	if _, err := s.PutClientRouting(ctx, rules, 0); err != nil {
+		t.Fatal(err)
+	}
+	loadTags(t, s, []string{"legacy"}, []string{"ru"})
+	var changedAt time.Time
+	if err := poolOf(s).QueryRow(ctx, `UPDATE settings SET client_geo_tags=jsonb_set(client_geo_tags,'{changed_at}',
+		to_jsonb(date_trunc('second',clock_timestamp())+interval '1 hour 0.75 seconds'))
+		RETURNING (client_geo_tags->>'changed_at')::timestamptz`).Scan(&changedAt); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.clientRoutingFeed(ctx)
+	if err != nil || before == nil || len(before.Rules) != 1 || before.Rules[0].Name != "local" || !before.UpdatedAt.Equal(changedAt) {
+		t.Fatalf("legacy filtered feed %+v %v", before, err)
+	}
 	s.EnableManagedGeo()
 	w := geoWorker{svc: s, dir: t.TempDir(), fetch: func(_ context.Context, _, kind, _, _ string) (geodb.Snapshot, error) {
 		return geoCandidate("a", kind, false), nil
@@ -259,6 +277,13 @@ func TestGeoSRSMigration(t *testing.T) {
 		if seen == 2 && (cr.Geo == nil || cr.SRS.Geosite[0] != "google") {
 			t.Fatalf("incomplete switch %+v", cr)
 		}
+	}
+	after, err := s.clientRoutingFeed(ctx)
+	if err != nil || after == nil || len(after.Rules) != 2 || after.Geo.SRSStatus != "loaded" {
+		t.Fatalf("managed feed %+v %v", after, err)
+	}
+	if after.UpdatedAt.Unix() != before.UpdatedAt.Unix()+1 {
+		t.Fatalf("first activation LastUpdated: legacy=%d managed=%d", before.UpdatedAt.Unix(), after.UpdatedAt.Unix())
 	}
 }
 
