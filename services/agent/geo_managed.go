@@ -24,6 +24,7 @@ type geoSet struct {
 	version  int64
 	refs     map[string][]string
 	files    map[string]os.FileInfo
+	newest   time.Time
 	failed   string
 	err      error
 }
@@ -105,6 +106,9 @@ func (g *GeoManager) prepare(ctx context.Context, core *CoreClient, s *geoSet) {
 			return
 		}
 		s.files[src.Name] = info
+		if info.ModTime().After(s.newest) {
+			s.newest = info.ModTime()
+		}
 	}
 }
 
@@ -163,6 +167,10 @@ func (g *GeoManager) ensureFile(ctx context.Context, core *CoreClient, src GeoSo
 		err = tmp.Chmod(0o644)
 	}
 	if err == nil {
+		now := time.Now()
+		err = os.Chtimes(tmp.Name(), now, now)
+	}
+	if err == nil {
 		err = tmp.Sync()
 	}
 	if closeErr := tmp.Close(); err == nil {
@@ -211,10 +219,23 @@ func (g *GeoManager) managedStatus() map[string]GeoStatus {
 }
 
 type geoJob struct {
-	version int64
-	cancel  context.CancelFunc
-	done    chan *geoSet
-	result  *geoSet
+	cancel context.CancelFunc
+	done   chan *geoSet
+	result *geoSet
+}
+
+func (s *geoSet) stillAssigned(geo *SyncGeo) bool {
+	if !geo.managed() {
+		return false
+	}
+	for _, src := range s.manifest.Sources {
+		if !slices.ContainsFunc(geo.Sources, func(next GeoSource) bool {
+			return next.SHA256 == src.SHA256 && next.Size == src.Size && next.Kind == src.Kind
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *Loop) geoSyncVersion() int64 {
@@ -237,13 +258,12 @@ func (l *Loop) syncGeo(ctx context.Context) {
 		return
 	}
 	if job := l.geoJob; job != nil {
-		current := job.version == e.version && e.geo.managed() && reflect.DeepEqual(g.managed.manifest, e.geo)
-		if current && job.result == nil {
+		if job.result == nil && g.managed.stillAssigned(e.geo) {
 			return
 		}
 		job.cancel()
 		l.geoJob = nil
-		if current {
+		if job.result != nil && reflect.DeepEqual(job.result.manifest, e.geo) && reflect.DeepEqual(job.result.profile, e.routing) {
 			g.setManaged(job.result)
 			if job.result.err != nil {
 				l.logger.Error("geo_download_failed", "error", job.result.err.Error())
@@ -265,7 +285,7 @@ func (l *Loop) syncGeo(ctx context.Context) {
 		return
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	job := &geoJob{version: e.version, cancel: cancel, done: make(chan *geoSet, 1)}
+	job := &geoJob{cancel: cancel, done: make(chan *geoSet, 1)}
 	l.geoJob = job
 	go func(staged geoSet) {
 		staged.files = map[string]os.FileInfo{}

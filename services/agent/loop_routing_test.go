@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -91,10 +92,75 @@ func TestGeoReuse(t *testing.T) {
 	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
+	proc := loop.node.proc.(*fakeProc)
+	age := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(loop.cfg.XrayConfig, age, age); err != nil {
+		t.Fatal(err)
+	}
+	proc.fx.set(func(f *fakeXray) { f.uptime = time.Minute })
 	assignGeo(fc, data)
 	syncGeoUntil(t, loop, func(s GeoStatus) bool { return requests.Load() == 2 && applied(s) })
 	if got, err := os.ReadFile(path); err != nil || sumOf(got) != sha {
 		t.Fatalf("cache not repaired: %v", err)
+	}
+	if proc.killCount() != 2 {
+		t.Fatalf("Xray kept the corrupted database after repair: restarts = %d", proc.killCount())
+	}
+	tick(t, loop)
+	if proc.killCount() != 2 || requests.Load() != 2 {
+		t.Fatal("unchanged repaired database triggered another restart or download")
+	}
+}
+
+func TestGeoTransferSurvivesUserChanges(t *testing.T) {
+	for _, mode := range []string{"users", "new-selector"} {
+		t.Run(mode, func(t *testing.T) {
+			data := siteDat(t, "good.example")
+			var requests atomic.Int32
+			started, release := make(chan struct{}), make(chan struct{})
+			loop, fc := managedLoop(t, data, func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					close(started)
+				}
+				select {
+				case <-release:
+					_, _ = w.Write(data)
+				case <-r.Context().Done():
+				}
+			})
+			releaseOnce := sync.OnceFunc(func() { close(release) })
+			defer releaseOnce()
+			tick(t, loop)
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("transfer never started")
+			}
+			for i := range 3 {
+				setCore(fc, func(f *fakeCore) {
+					f.syncVersion++
+					f.syncUsers = users("user-" + strconv.Itoa(i))
+					if mode == "new-selector" {
+						f.syncExtra["routing"].(*noderoute.Profile).Rules[0].Domain = []string{"geosite:ru@missing"}
+					}
+				})
+				tick(t, loop)
+			}
+			releaseOnce()
+			syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.Error != "" || loop.node.Settled() })
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("same SHA requested %d times during user updates", got)
+			}
+			st := loop.node.geo.Status()["geosite"]
+			proc := loop.node.proc.(*fakeProc)
+			if mode == "new-selector" {
+				if !strings.Contains(st.Error, "ru@missing") || st.AppliedSHA256 != "" || proc.killCount() != 0 {
+					t.Fatalf("stale selectors accepted: %+v", st)
+				}
+			} else if st.AppliedSHA256 != sumOf(data) || !proc.fx.hasUser("main", "user-2") || proc.fx.hasUser("main", "active") {
+				t.Fatalf("did not apply the latest assignment: %+v", st)
+			}
+		})
 	}
 }
 

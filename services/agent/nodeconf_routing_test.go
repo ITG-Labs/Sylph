@@ -52,6 +52,60 @@ func TestGeoIncompleteProfileDoesNotStart(t *testing.T) {
 	}
 }
 
+func TestGeoInterruptedRollbackRestartsUnconfirmedXray(t *testing.T) {
+	for _, mode := range []string{"rollback", "recovery"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newNodeRig(t, newFakeXray())
+			g := r.withGeo()
+			r.cfg.GeoDir, r.cfg.GeoStatePath = g.dir, g.statePath
+			data := siteDat(t, "good.example")
+			src := managedSource("ru", "domain", data)
+			if err := writeFileAtomic(g.path(src.SHA256), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			d := NodeDesired{Inbounds: mainIn, Routing: geoRoutedProfile(), Geo: &SyncGeo{Version: 2, Sources: []GeoSource{src}}}
+			set := newGeoSet(d.Geo, d.Routing)
+			g.prepare(t.Context(), nil, set)
+			g.setManaged(set)
+			r.node.ApplyDesired(t.Context(), d)
+			if !r.node.Settled() {
+				t.Fatalf("initial apply: %s", r.node.xrayErr)
+			}
+			before := r.disk()
+			if err := writeFileAtomic(previousPath(r.cfg.XrayConfig), before, xrayFileMode); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeFileAtomic(r.cfg.XrayConfig, r.built(testInbounds("candidate")), xrayFileMode); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.proc.Terminate(42); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "rollback" {
+				if err := r.node.restorePrevious(); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := r.newNode().Load(); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(r.disk(), before) {
+				t.Fatal("rollback did not restore the accepted bytes")
+			}
+			kills := r.proc.killCount()
+			for range 2 {
+				reloaded := r.newNode()
+				if err := reloaded.Load(); err != nil {
+					t.Fatal(err)
+				}
+				reloaded.ApplyDesired(t.Context(), d)
+				if !reloaded.Settled() || r.proc.killCount() != kills+1 {
+					t.Fatalf("recovery restarts = %d, want exactly one; error = %s", r.proc.killCount()-kills, reloaded.xrayErr)
+				}
+			}
+		})
+	}
+}
+
 func (r *nodeRig) withGeo() *GeoManager {
 	r.t.Helper()
 	dir := filepath.Dir(r.cfg.NodeStatePath)

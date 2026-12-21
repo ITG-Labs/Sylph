@@ -172,15 +172,16 @@ func (n *NodeConfig) recoverXray(d NodeDesired) (bool, error) {
 		disk, readErr := os.ReadFile(file)
 		return readErr == nil && bytes.Equal(disk, want)
 	}
-	if !matches(path) || matches(previousPath(path)) {
-		if err := n.undoInterrupted(); err != nil {
+	if matches(path) && !matches(previousPath(path)) {
+		if err := os.Remove(previousPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return false, err
 		}
-		if !matches(path) {
-			return false, nil
-		}
-	} else if err := os.Remove(previousPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	}
+	if err := n.undoInterrupted(); err != nil {
 		return false, err
+	}
+	if !matches(path) {
+		return false, nil
 	}
 	if !d.Geo.managed() {
 		return true, nil
@@ -292,7 +293,7 @@ func (n *NodeConfig) ensureRouted(ctx context.Context, d NodeDesired, want []byt
 			n.failXray("geo_missing", errors.New("waiting for verified geo files"))
 			return
 		}
-		n.ensureXray(ctx, d, want, configHash(want), time.Time{})
+		n.ensureXray(ctx, d, want, configHash(want), n.geo.managed.newest)
 		n.geo.mu.Lock()
 		n.geo.applyError = truncate(n.xrayErr, 300)
 		n.geo.mu.Unlock()
@@ -455,14 +456,12 @@ func (n *NodeConfig) restartXray(ctx context.Context, desired NodeDesired, want 
 		return
 	}
 	if err := writeFileAtomic(path, want, xrayFileMode); err != nil {
-		n.restorePrevious()
-		n.failXray("xray_config_unwritable", err)
+		n.failXray("xray_config_unwritable", errors.Join(err, n.restorePrevious()))
 		return
 	}
 	started := time.Now()
 	if err := n.proc.Terminate(pid); err != nil {
-		n.restorePrevious()
-		n.failXray("xray_signal_failed", err)
+		n.failXray("xray_signal_failed", errors.Join(err, n.restorePrevious()))
 		return
 	}
 	if n.waitRestarted(ctx, started) {
@@ -470,8 +469,7 @@ func (n *NodeConfig) restartXray(ctx context.Context, desired NodeDesired, want 
 			n.rollbackXray(ctx, sum)
 			return
 		}
-		_ = os.Remove(previousPath(path))
-		_ = syncDir(filepath.Dir(path))
+		n.confirmRestart()
 		n.logger.Info("xray_config_applied", "inbounds", len(desired.Inbounds), "routing", desired.Routing != nil, "config", sum[:12], "restart_ms", time.Since(started).Milliseconds())
 		return
 	}
@@ -483,7 +481,10 @@ func (n *NodeConfig) restartXray(ctx context.Context, desired NodeDesired, want 
 
 func (n *NodeConfig) rollbackXray(ctx context.Context, sum string) {
 	msg := fmt.Sprintf("xray_config_rejected: xray did not come up with the new config within %s", n.restartWait)
-	n.restorePrevious()
+	if err := n.restorePrevious(); err != nil {
+		n.failXray("xray_config_restore_failed", err)
+		return
+	}
 	if n.geo != nil && n.geo.Restore(n.geoNames, "xray did not come up with this file, the previous one is back") {
 		msg += "; new geo bases were rolled back"
 	}
@@ -497,36 +498,42 @@ func (n *NodeConfig) rollbackXray(ctx context.Context, sum string) {
 		n.logger.Error("xray_config_unconfirmed", "config", sum[:12])
 		return
 	}
+	n.confirmRestart()
 	n.rejectXray(sum, msg)
 	n.logger.Error("xray_config_rejected", "config", sum[:12], "xray_back", back)
 }
 
-func (n *NodeConfig) restorePrevious() {
+func (n *NodeConfig) confirmRestart() {
 	path := n.cfg.XrayConfig
-	if err := os.Rename(previousPath(path), path); err != nil {
-		n.logger.Error("xray_config_restore_failed", "error", err.Error())
-		return
-	}
+	_ = os.Remove(previousPath(path))
+	_ = os.Remove(path + ".rollback")
 	_ = syncDir(filepath.Dir(path))
+	n.interrupted = false
+}
+
+func (n *NodeConfig) restorePrevious() error {
+	path := n.cfg.XrayConfig
+	if err := writeFileAtomic(path+".rollback", nil, stateFileMode); err != nil {
+		return err
+	}
+	n.interrupted = true
+	return publishSynced(previousPath(path), path)
 }
 
 func (n *NodeConfig) undoInterrupted() error {
 	path := n.cfg.XrayConfig
-	if _, err := os.Stat(previousPath(path)); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
+	if _, err := os.Stat(previousPath(path)); err == nil {
+		n.logger.Warn("xray_config_apply_interrupted")
+		return n.restorePrevious()
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.Rename(previousPath(path), path); err != nil {
+	if _, err := os.Stat(path + ".rollback"); err == nil {
+		n.interrupted = true
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	now := time.Now()
-	if err := os.Chtimes(path, now, now); err != nil {
-		return err
-	}
-	n.logger.Warn("xray_config_apply_interrupted")
-	n.interrupted = true
-	return syncDir(filepath.Dir(path))
+	return nil
 }
 
 func (n *NodeConfig) waitRestarted(ctx context.Context, since time.Time) bool {
@@ -573,7 +580,6 @@ func (n *NodeConfig) acceptXray(desired NodeDesired) bool {
 	}
 	n.xrayErr = ""
 	n.settled = true
-	n.interrupted = false
 	return true
 }
 
