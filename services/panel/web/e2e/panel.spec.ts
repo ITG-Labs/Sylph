@@ -303,6 +303,20 @@ test("a routing profile is built, saved, assigned to a node and removed", async 
   await shared.reload()
   await expect(shared.getByText("domain:example.org")).toBeVisible()
   await expect(shared.getByText("секрет сохранён")).toBeVisible()
+  const viewport = shared.viewportSize()!
+  try {
+    await shared.setViewportSize({ width: 320, height: 900 })
+    const label = shared.getByRole("article").filter({ hasText: "domain:example.org" }).getByText("домены", { exact: true })
+    await expect(label).toBeVisible()
+    expect(await label.evaluate((el) => {
+      const range = el.ownerDocument.createRange()
+      range.selectNodeContents(el)
+      return range.getClientRects().length
+    })).toBe(1)
+    expect(await shared.locator("html").evaluate((root) => root.scrollWidth)).toBeLessThanOrEqual(320)
+  } finally {
+    await shared.setViewportSize(viewport)
+  }
   await shared.getByRole("tab", { name: "JSON" }).click()
   await expect(shared.getByText('"sylph-guard"')).toBeVisible()
   await expect(shared.getByText('"pass": "***"')).toBeVisible()

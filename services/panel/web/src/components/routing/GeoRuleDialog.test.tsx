@@ -370,6 +370,39 @@ it("refreshes draft and saved warnings when SRS changes independently of source 
   expect(screen.getByText("Черновик")).toBeTruthy()
 })
 
+it("reuses selected category codes while typing and rechecks them when data, revision or source changes", async () => {
+  const p = profile(1, "Главный")
+  p.doc.rules = [{ name: "Офис", to: "direct", ip: ["geoip:ru"] }]
+  const { qc } = setup("/routing/1?rule=0", { profiles: [p] })
+  const key = ["geo-categories", 1, 1]
+  let reads = 0
+  qc.setQueryData(key, { revision: 1, categories: [{ get code() { reads++; return "ru" }, count: 8 }] })
+  await screen.findByRole("dialog")
+  await waitFor(() => expect(button("Сохранить").disabled).toBe(false))
+  expect(reads).toBeGreaterThan(0)
+  const before = reads
+  fill("Название", "Офис 1")
+  fill("Название", "Офис 12")
+  expect(reads).toBe(before)
+
+  const warning = /Замените отсутствующие категории: geoip:ru/
+  await act(async () => { qc.setQueryData(key, { revision: 1, categories: [] }) })
+  await screen.findByText(warning)
+  expect(button("Сохранить").disabled).toBe(true)
+  const changeSource = (id: number, codes: string[]) => act(async () => {
+    qc.setQueryData(["geo-categories", id, 2], { revision: 2, categories: codes.map((code) => ({ code, count: 8 })) })
+    qc.setQueryData<GeoCatalog>(["geo-catalog", "server"], (catalog) => catalog && ({
+      ...catalog, sources: catalog.sources.map((s) => s.name === "geoip" ? { ...s, revision: 2, id } : s),
+    }))
+  })
+  await changeSource(1, ["ru"])
+  await waitFor(() => expect(button("Сохранить").disabled).toBe(false))
+  await changeSource(10, ["de"])
+  await screen.findByText(warning)
+  expect(button("Сохранить").disabled).toBe(true)
+  expect(screen.getByDisplayValue("Офис 12")).toBeTruthy()
+})
+
 it("refreshes mismatched category revisions and shares the checked result with the picker", async () => {
   const client = structuredClone(initial)
   client.rules[0] = { name: "Офис", action: "direct", ip: ["geoip:ru"] }

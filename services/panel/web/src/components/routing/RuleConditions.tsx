@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
-import { geoAvailable, type GeoScope, type GeoSource } from "@/lib/geo"
+import { geoAvailable, type GeoCategories, type GeoScope, type GeoSource } from "@/lib/geo"
 import { geoCategoriesQuery } from "@/lib/queries"
 import type { Rule } from "@/lib/routing"
 import { CategoryPicker } from "./CategoryPicker"
@@ -64,11 +64,17 @@ function splitConditions(rule: Match | undefined, sources: GeoSource[], refs: st
   return { refs: rule ? selected : refs, manual: manual.join("\n"), port: rule?.port ?? "", network: rule?.network || "any" }
 }
 
+function indexCategories({ revision, categories }: GeoCategories) {
+  return { revision, codes: new Set(categories.map((c) => c.code)) }
+}
+
 function useCheckedRefs(scope: GeoScope, refs: string[], sources: GeoSource[]) {
   const names = new Set(refs.map(prefix))
   const used = sources.filter((s) => names.has(s.name) && geoAvailable(s))
-  const checks = useQueries({ queries: used.map(({ id, revision }) => geoCategoriesQuery(id, revision)) })
-  const codes = new Map(used.map((s, i) => [s.name, new Set(checks[i].data?.categories.map((c) => c.code))]))
+  const checks = useQueries({ queries: used.map(({ id, revision }) => ({
+    ...geoCategoriesQuery(id, revision), select: indexCategories,
+  })) })
+  const codes = new Map(used.map((s, i) => [s.name, checks[i].data?.codes]))
   const error = checks.some((q) => q.isError)
   const pending = checks.some((q, i) => q.data?.revision !== used[i].revision)
   const missing = pending ? [] : refs.filter((ref) => {

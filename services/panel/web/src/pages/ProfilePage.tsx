@@ -161,8 +161,8 @@ function ProfileEditor({ id }: { id: string }) {
         <div className="flex flex-wrap gap-1.5 pl-8">
           {ruleChips(r, planName).map((c) => (
             <span key={c.label} className="inline-flex max-w-full items-center gap-1 rounded-full bg-white/6 px-2.5 py-0.5 text-xs">
-              <span className="text-muted-foreground">{c.label}</span>
-              <span className="truncate font-mono">{c.value}</span>
+              <span className="shrink-0 whitespace-nowrap text-muted-foreground">{c.label}</span>
+              <span className="min-w-0 truncate font-mono">{c.value}</span>
             </span>
           ))}
         </div>
