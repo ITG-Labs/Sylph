@@ -64,9 +64,12 @@ func TestGeoManagedRender(t *testing.T) {
 	p := resolvedProfile()
 	p.Rules = []Rule{
 		{Disabled: true, Domain: []string{"missing:x"}, To: "block"},
-		{Domain: []string{"geosite:google@ads@cn", "sites:ru", "example.org"}, IP: []string{"geoip:!ru", "ips:!cn", "2001:db8::1", "2001:db8::/32"}, To: "direct"},
+		{Domain: []string{"geosite:google@ads@cn", "sites:ru", "example.org"}, IP: []string{"geoip:!!ru", "ips:!!!cn", "2001:db8::1", "2001:db8::/32"}, To: "direct"},
 		{Disabled: true, Plans: []int64{7}, To: "block"},
 		{Plans: []int64{7}, To: "best"},
+	}
+	if codes := p.SourceCodes()["ips"]; !slices.Equal(codes, []string{"CN"}) {
+		t.Errorf("legacy dependency: %v", codes)
 	}
 	for _, managed := range []bool{false, true} {
 		in := RenderInput{Profile: &p, ManagedGeo: managed, GeoFile: func(source string) string {
@@ -80,9 +83,9 @@ func TestGeoManagedRender(t *testing.T) {
 			t.Fatal(err)
 		}
 		domain := []string{"geosite:google@ads@cn", "ext:sylph/sites.dat:ru", "domain:example.org"}
-		ip := []string{"geoip:!ru", "ext:sylph/ips.dat:!cn", "2001:db8::1", "2001:db8::/32"}
+		ip := []string{"geoip:!!ru", "ext:sylph/ips.dat:!!!cn", "2001:db8::1", "2001:db8::/32"}
 		if managed {
-			domain[0], ip[0] = "ext:sylph/geosite.dat:google@ads@cn", "ext:sylph/geoip.dat:!ru"
+			domain[0], ip[0] = "ext:sylph/geosite.dat:google@ads@cn", "ext:sylph/geoip.dat:!!ru"
 		}
 		rules := s.Routing["rules"].([]any)
 		if len(rules) != 5 || s.Routing["domainStrategy"] != "IPIfNonMatch" {
@@ -154,7 +157,7 @@ func TestGeoDisabledValidation(t *testing.T) {
 		{Rule{Domain: []string{"geoip:ru"}, To: "block"}, "domain"},
 		{Rule{IP: []string{"geosite:google"}, To: "block"}, "ip"},
 		{Rule{IP: []string{"geoip:!"}, To: "block"}, "ip"},
-		{Rule{IP: []string{"geoip:!!ru"}, To: "block"}, "ip"},
+		{Rule{IP: []string{"geoip:!!!"}, To: "block"}, "ip"},
 		{Rule{IP: []string{"ips:ru@cn"}, To: "block"}, "ip"},
 		{Rule{Domain: []string{"geosite:gone"}, To: "missing"}, "to"},
 		{Rule{IP: []string{"geoip:ru"}, To: "block", DisabledReason: "other"}, "disabled_reason"},

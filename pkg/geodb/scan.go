@@ -35,7 +35,7 @@ type Category struct {
 func (c Catalog) Has(selector string) bool {
 	code, attrs, filtered := strings.Cut(strings.ToLower(selector), "@")
 	if c.Kind == "ip" {
-		code = strings.TrimPrefix(code, "!")
+		code = strings.TrimLeft(code, "!")
 	} else if strings.HasPrefix(code, "!") {
 		return false
 	}

@@ -58,6 +58,7 @@ func TestGeoDisabledValidation(t *testing.T) {
 	}{
 		{Rule{Domain: []string{"geosite:google@ads"}, Action: ActionDirect}, "domain"},
 		{Rule{IP: []string{"geoip:!ru"}, Action: ActionDirect}, "ip"},
+		{Rule{IP: []string{"geoip:!!ru"}, Action: ActionDirect}, "ip"},
 		{Rule{IP: []string{"geosite:google"}, Action: ActionDirect}, "ip"},
 		{Rule{Domain: []string{"custom:example"}, Action: ActionDirect}, "domain"},
 		{Rule{IP: []string{"geoip:"}, Action: ActionDirect}, "ip"},

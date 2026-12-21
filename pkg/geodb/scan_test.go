@@ -74,7 +74,7 @@ func TestScanGeo(t *testing.T) {
 		t.Errorf("unexpected counts after JSON round trip: %+v", cat)
 	}
 	ips := scanData(t, "ip", entry("RU", cidr([]byte{5, 0, 0, 0}, 8), cidr(make([]byte, 16), 128), message(2, message(1, make([]byte, 4)))))
-	if !ips.Has("!ru") || !ips.Has("RU") || ips.Has("ru@cn") || ips.Has("!!ru") || ips.Categories["ru"].Count != 3 {
+	if !ips.Has("!ru") || !ips.Has("RU") || ips.Has("ru@cn") || !ips.Has("!!ru") || !ips.Has("!!!ru") || ips.Has("!!!") || ips.Categories["ru"].Count != 3 {
 		t.Errorf("unexpected IP catalog: %+v", ips)
 	}
 }

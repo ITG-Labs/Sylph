@@ -320,7 +320,7 @@ it("refreshes mismatched category revisions and shares the checked result with t
 it("edits a linked profile draft without losing hidden conditions, masks, plans or templates", async () => {
   const p = profile(2, "Европа")
   p.doc.outbounds.push({ kind: "proxy", tag: "out", proxy: { protocol: "socks", address: "example.com", port: 1080, has_secret: true, password: "***" } })
-  const rule = { name: "Сети", to: "out", ip: ["geoip:!ru", "geoip:ru", "::1"], domain: ["regexp:x{2,4}", "geosite:ru@ads"], protocol: ["tls"], inbound: ["main"], network: "tcp,udp", port: "443" }
+  const rule = { name: "Сети", to: "out", ip: ["geoip:!!ru", "geoip:!!!ru", "geoip:ru", "::1"], domain: ["regexp:x{2,4}", "geosite:ru@ads"], protocol: ["tls"], inbound: ["main"], network: "tcp,udp", port: "443" }
   p.doc.rules.unshift(rule)
   const { writes } = setup("/routing/2?rule=0", { profiles: [p] })
   await screen.findByRole("dialog")

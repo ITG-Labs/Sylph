@@ -64,7 +64,7 @@ function splitConditions(rule: Match | undefined, sources: GeoSource[], refs: st
   return { refs: rule ? selected : refs, manual: manual.join("\n"), port: rule?.port ?? "", network: rule?.network || "any" }
 }
 
-function useCheckedRefs(refs: string[], sources: GeoSource[]) {
+function useCheckedRefs(scope: GeoScope, refs: string[], sources: GeoSource[]) {
   const names = new Set(refs.map(prefix))
   const used = sources.filter((s) => names.has(s.name) && geoAvailable(s))
   const checks = useQueries({ queries: used.map(({ id, revision }) => geoCategoriesQuery(id, revision)) })
@@ -72,8 +72,9 @@ function useCheckedRefs(refs: string[], sources: GeoSource[]) {
   const error = checks.some((q) => q.isError)
   const pending = checks.some((q, i) => q.data?.revision !== used[i].revision)
   const missing = pending ? [] : refs.filter((ref) => {
-    const code = ref.split(":")[1].toLowerCase().split("@")[0].replace(/^!/, "")
-    return !codes.get(prefix(ref))?.has(code)
+    const code = ref.split(":")[1].toLowerCase().split("@")[0]
+    const ip = scope === "server" && used.some((s) => s.name === prefix(ref) && s.kind === "ip")
+    return !codes.get(prefix(ref))?.has(ip ? code.replace(/^!+/, "") : code)
   })
   return { missing, status: error ? "Не удалось проверить категории." : pending ? "Проверяем категории…" : null }
 }
@@ -96,7 +97,7 @@ export function useConditions(scope: GeoScope, sources: GeoSource[], rule?: Matc
     else domain.push(v)
   }
   const selectors = values.filter((v) => /^[a-z0-9-]+:[^:]+$/i.test(v) && kinds.has(prefix(v)))
-  const checked = useCheckedRefs(selectors, sources)
+  const checked = useCheckedRefs(scope, selectors, sources)
   const current = new Set(values.map((v) => v.toLowerCase()))
   const lost = [...new Set([...checked.missing, ...missing.filter((v) => current.has(v.toLowerCase())), ...draft.refs.filter((v) => !kinds.has(prefix(v)))])]
   const problem = lost.length ? `Замените отсутствующие категории: ${lost.join(", ")}` : checked.status

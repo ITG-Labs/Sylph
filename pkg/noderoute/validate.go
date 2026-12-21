@@ -550,7 +550,7 @@ func normalizeIP(v string) (string, error) {
 		return addr.String(), nil
 	}
 	prefix, rest, ok := splitPrefix(v)
-	if !ok || !geoCodeOK(rest) || strings.Contains(rest, "@") || rest == "!" || strings.HasPrefix(rest, "!!") {
+	if !ok || !geoCodeOK(rest) || strings.Contains(rest, "@") || strings.TrimLeft(rest, "!") == "" {
 		return "", valueError("must be an IP, a CIDR, geoip:<code> or <source>:<code>")
 	}
 	if prefix == "geoip" {
@@ -662,7 +662,7 @@ func (p *Profile) SourceCodes() map[string][]string {
 			if !ok || slices.Contains(builtin, prefix) {
 				continue
 			}
-			code, _, _ := strings.Cut(strings.TrimPrefix(rest, "!"), "@")
+			code, _, _ := strings.Cut(strings.TrimLeft(rest, "!"), "@")
 			code = strings.ToUpper(code)
 			if !slices.Contains(out[prefix], code) {
 				out[prefix] = append(out[prefix], code)

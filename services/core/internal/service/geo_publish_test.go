@@ -133,7 +133,7 @@ func TestGeoPublishLegacyNegatedDomains(t *testing.T) {
 		{Domain: []string{"my-src:!ru"}, To: "block"},
 		{Protocol: []string{"bittorrent"}, To: "block"},
 		{Domain: []string{"geosite:google@ads"}, To: "block"},
-		{IP: []string{"geoip:!ru", "countries:!ru"}, To: "direct"},
+		{IP: []string{"geoip:!!ru", "countries:!!!ru"}, To: "block"},
 	}
 	row, err := s.store.CreateProfile(ctx, "legacy", docOf(t, d))
 	if err != nil {
@@ -160,7 +160,7 @@ func TestGeoPublishLegacyNegatedDomains(t *testing.T) {
 	}
 	p, err := parseProfile(v.Doc)
 	if err != nil || len(p.Rules) != 5 || p.Rules[0].Disabled || p.Rules[1].Disabled || p.Rules[2].Disabled ||
-		p.Rules[4].Disabled || !slices.Equal(p.Rules[4].IP, []string{"geoip:!ru", "countries:!ru"}) ||
+		p.Rules[4].Disabled || p.Rules[4].To != "block" || !slices.Equal(p.Rules[4].IP, []string{"geoip:!!ru", "countries:!!!ru"}) ||
 		!p.Rules[3].Disabled || p.Rules[3].DisabledReason != "missing_geo" ||
 		!slices.Equal(p.Rules[0].Domain, []string{"geosite:!cn", "example.com"}) || !slices.Equal(p.Rules[1].Domain, []string{"my-src:!ru"}) {
 		t.Fatalf("legacy rules changed or wrong index disabled: %+v %v", p, err)
