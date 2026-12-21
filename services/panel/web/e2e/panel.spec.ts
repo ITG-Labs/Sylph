@@ -282,7 +282,8 @@ test("a routing profile is built, saved, assigned to a node and removed", async 
   const free = nodes.find((n) => n.profile_id === null && n.agent_geo_v2)
   if (!free) throw new Error("A free node with managed geo support is required")
   const name = `e2e-${randomUUID()}`
-  cleanupGeo = trackProfile(shared, name, free.id)
+  const guard = trackProfile(shared, name, free.id)
+  cleanupGeo = guard.cleanup
   await shared.goto("/routing")
   await shared.getByRole("button", { name: "Новый профиль" }).click()
   await shared.locator("#pf-name").fill(name)
@@ -308,6 +309,7 @@ test("a routing profile is built, saved, assigned to a node and removed", async 
 
   await expect(shared.getByText("Есть несохранённые изменения")).toBeVisible()
   await shared.getByRole("button", { name: "Сохранить", exact: true }).click()
+  guard.expectUpdate()
   await shared.getByRole("dialog").getByRole("button", { name: "Сохранить" }).click()
   await expect(shared.getByText("Есть несохранённые изменения")).toHaveCount(0)
   await shared.reload()
@@ -331,6 +333,7 @@ test("a routing profile is built, saved, assigned to a node and removed", async 
   await expect(shared.getByText('"sylph-guard"')).toBeVisible()
   await expect(shared.getByText('"pass": "***"')).toBeVisible()
 
+  guard.expectUpdate()
   await geoRule(shared, `${name}-server`, name)
   await expect(shared).toHaveURL(url)
   await shared.goto(`/nodes/${free.id}`)
@@ -348,11 +351,13 @@ test("a routing profile is built, saved, assigned to a node and removed", async 
   await expect(shared.getByRole("link", { name: "открыть профиль" })).toHaveAttribute("href", new URL(url).pathname)
   await shared.getByRole("combobox", { name: "Профиль маршрутизации" }).click()
   await shared.getByRole("option", { name: /без профиля/ }).click()
+  await guard.beforeUnassign()
   await shared.getByRole("dialog").getByRole("button", { name: "Снять" }).click()
   await expect(shared.getByRole("link", { name: "открыть профиль" })).toHaveCount(0)
 
   await shared.goto(url)
   await shared.getByRole("button", { name: "Удалить", exact: true }).click()
+  await guard.beforeDelete()
   await shared.getByRole("dialog").getByRole("button", { name: "Удалить", exact: true }).click()
   await expect(shared).toHaveURL(/\/routing$/)
   await expect(shared.getByText(name)).toHaveCount(0)
@@ -362,7 +367,8 @@ test("mobile client catalog creates a shared Incy rule and removes it through th
   const page = shared
   const viewport = page.viewportSize()!
   const name = `e2e-client-${randomUUID()}`
-  cleanupGeo = trackClientRule(page, name)
+  const guard = trackClientRule(page, name)
+  cleanupGeo = guard.cleanup
   try {
     await page.setViewportSize({ width: 390, height: 844 })
     const card = await geoRule(page, name)
@@ -372,7 +378,9 @@ test("mobile client catalog creates a shared Incy rule and removes it through th
     await expect(card).toContainText("Блокировать")
     await card.getByRole("button", { name: `Действия · ${name}` }).click()
     await page.getByRole("menuitem", { name: "Удалить" }).click()
+    await guard.beforeDelete()
     await page.getByRole("dialog").getByRole("button", { name: "Удалить" }).click()
+    await guard.beforeDelete()
     await page.getByRole("button", { name: "Сохранить", exact: true }).click()
     await expect(page.getByText(/^Правила сохранены/)).toBeVisible()
     await page.reload()

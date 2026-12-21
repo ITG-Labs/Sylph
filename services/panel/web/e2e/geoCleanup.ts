@@ -15,8 +15,8 @@ function watchWrites(page: Page, record: (response: Response) => void) {
     }))
   }
   page.on("request", start)
-  return async () => {
-    page.off("request", start)
+  return async (finish = false) => {
+    if (finish) page.off("request", start)
     await Promise.all(pending)
   }
 }
@@ -24,20 +24,33 @@ function watchWrites(page: Page, record: (response: Response) => void) {
 export function trackClientRule(page: Page, name: string) {
   const path = `${root}/client-routing`
   let created: ClientRule | undefined
-  const finish = watchWrites(page, (response) => {
+  let removed = false
+  const sync = watchWrites(page, (response) => {
     const request = response.request()
     if (request.method() !== "PUT" || new URL(response.url()).pathname !== path) return
     const { rules }: Pick<ClientRoutingView, "rules"> = request.postDataJSON()
-    created = rules.find((r) => r.name === name)
+    const rule = rules.find((r) => r.name === name)
+    if (created && !rule) removed = true
+    created ??= rule
   })
-  return async () => {
-    await finish()
-    if (!created) return
+  const read = async () => {
+    if (!created || removed) return
     const { rules, revision }: ClientRoutingView = await (await page.request.get(path, options)).json()
     const matches = rules.filter((r) => r.name === name)
     if (!matches.length) return
     if (matches.length !== 1 || !isDeepStrictEqual(matches[0], created)) throw new Error(`Client rule ${name} changed during test`)
-    await page.request.put(path, { ...options, data: { revision, rules: rules.filter((r) => r !== matches[0]) } })
+    return { revision, rules: rules.filter((r) => r !== matches[0]) }
+  }
+  return {
+    async beforeDelete() {
+      await sync()
+      if (!await read()) throw new Error(`Missing client rule ${name}`)
+    },
+    async cleanup() {
+      await sync(true)
+      const data = await read()
+      if (data) await page.request.put(path, { ...options, data })
+    },
   }
 }
 
@@ -46,20 +59,21 @@ export function trackProfile(page: Page, name: string, nodeID: number) {
   const node = `${root}/nodes/${nodeID}`
   let created: Promise<Profile | null> | undefined
   const updates: { path: string; revision: number }[] = []
+  let expectingUpdate = false
   let assigned: number | null = null
-  const finish = watchWrites(page, (response) => {
+  const sync = watchWrites(page, (response) => {
     const request = response.request()
     const path = new URL(response.url()).pathname
-    if (request.method() === "POST" && path === profiles && request.postDataJSON().name === name) {
+    if (!created && request.method() === "POST" && path === profiles && request.postDataJSON().name === name) {
       created = response.json().catch(() => null)
     }
-    if (request.method() === "PUT" && path.startsWith(`${profiles}/`) && request.postDataJSON().name === name) {
+    if (expectingUpdate && request.method() === "PUT" && path.startsWith(`${profiles}/`) && request.postDataJSON().name === name) {
+      expectingUpdate = false
       updates.push({ path, revision: request.postDataJSON().revision })
     }
     if (request.method() === "PATCH" && path === node) assigned = request.postDataJSON().profile_id
   })
-  return async () => {
-    await finish()
+  const read = async () => {
     if (!created) return
     const original = await created
     if (!original || original.name !== name) throw new Error(`Could not identify created profile ${name}`)
@@ -68,23 +82,42 @@ export function trackProfile(page: Page, name: string, nodeID: number) {
     for (const update of updates) {
       if (update.path === path && update.revision === revision) revision++
     }
-    const read = async (): Promise<Profile | null> => {
-      const response = await page.request.get(path, { ...options, failOnStatusCode: false })
-      if (response.status() === 404) return null
-      if (!response.ok()) throw new Error(`Could not read profile ${name}: HTTP ${response.status()}`)
-      const profile: Profile = await response.json()
-      if (profile.id !== original.id || profile.name !== name || profile.revision !== revision) {
-        throw new Error(`Profile ${name} changed during test`)
+    const response = await page.request.get(path, { ...options, failOnStatusCode: false })
+    if (response.status() === 404) return
+    if (!response.ok()) throw new Error(`Could not read profile ${name}: HTTP ${response.status()}`)
+    const profile: Profile = await response.json()
+    if (profile.id !== original.id || profile.name !== name || profile.revision !== revision) {
+      throw new Error(`Profile ${name} changed during test`)
+    }
+    return profile
+  }
+  const ownsAssignment = (profile: Profile) => assigned === profile.id && profile.node_ids.includes(nodeID)
+  const deletable = async () => {
+    const profile = await read()
+    if (profile?.node_ids.length) throw new Error(`Profile ${name} is still in use`)
+    return profile
+  }
+  return {
+    expectUpdate() {
+      expectingUpdate = true
+    },
+    async beforeUnassign() {
+      await sync()
+      const profile = await read()
+      if (!profile || !ownsAssignment(profile)) throw new Error(`Assignment of ${name} changed during test`)
+    },
+    async beforeDelete() {
+      await sync()
+      if (!await deletable()) throw new Error(`Missing profile ${name}`)
+    },
+    async cleanup() {
+      await sync(true)
+      const profile = await read()
+      if (!profile) return
+      if (ownsAssignment(profile)) {
+        await page.request.patch(node, { ...options, data: { profile_id: null, confirm_unassign: true } })
       }
-      return profile
-    }
-    let profile = await read()
-    if (profile && assigned === original.id && profile.node_ids.includes(nodeID)) {
-      await page.request.patch(node, { ...options, data: { profile_id: null, confirm_unassign: true } })
-      profile = await read()
-    }
-    if (!profile) return
-    if (profile.node_ids.length) throw new Error(`Profile ${name} is still in use`)
-    await page.request.delete(path, options)
+      if (await deletable()) await page.request.delete(`${profiles}/${profile.id}`, options)
+    },
   }
 }
