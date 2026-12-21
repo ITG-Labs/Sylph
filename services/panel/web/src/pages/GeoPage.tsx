@@ -89,7 +89,7 @@ function Catalog({ scope, onCreateRule }: GeoPageProps) {
                     <span className="hidden min-[380px]:inline">Выбрано: </span>{refs.length.toLocaleString("ru-RU")}
                   </button>
                 </DialogTrigger>
-                <DialogContent>
+                <DialogContent className="grid-cols-1 [overflow-wrap:anywhere]">
                   <DialogHeader>
                     <DialogTitle>Выбранные категории</DialogTitle>
                     <DialogDescription>Выбрано: {refs.length}</DialogDescription>

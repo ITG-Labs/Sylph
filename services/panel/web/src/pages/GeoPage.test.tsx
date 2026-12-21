@@ -124,27 +124,33 @@ it("selects just filtered matches and clears the selection", async () => {
   expect((await check("geoip:ru")).getAttribute("aria-checked")).toBe("false")
 })
 
-it("waits for the accepted job, reports failure and keeps the verified snapshot and failed candidate", async () => {
+it.each(["server", "client"] as const)("replaces the %s URL, waits for validation, reports failure and keeps the verified snapshot and failed candidate", async (scope) => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
   const error = vi.spyOn(toast, "error")
   const server = catalog()
-  const s = server.sources[0]
+  const client = catalog("client")
+  const s = scope === "client" ? client.sources[0] : server.sources[0]
   let patch
   let polls = 0
   let started: () => void
   const firstPoll = new Promise<void>((resolve) => { started = resolve })
   const qc = setup(server, (path, req) => {
-    if (path !== "/1") return
+    if (path === "?scope=client") return Response.json(client)
+    if (path !== (scope === "client" ? "/3" : "/1")) return
     if (req.method === "PATCH") {
       patch = JSON.parse(String(req.body))
       s.candidate_url = replacement
       s.job = { id: 8, state: "running", error: "" }
-      return Response.json({ id: 1, job_id: 8 }, { status: 202 })
+      return Response.json({ id: s.id, job_id: 8 }, { status: 202 })
     }
     polls++
     started()
     return Response.json(s)
   })
+  if (scope === "client") {
+    clients()
+    await screen.findByText(/20\.12\.2026/, { selector: "time" })
+  }
   await edit()
   await firstPoll
   expect(patch).toEqual({ revision: 2, url: replacement, sha256_url: "" })
@@ -167,6 +173,63 @@ it("waits for the accepted job, reports failure and keeps the verified snapshot 
   fireEvent.click((await menu()).getByText("Изменить"))
   expect((await screen.findByLabelText<HTMLInputElement>("Ссылка на .dat")).value).toBe(replacement)
   expect(screen.getByLabelText<HTMLInputElement>("Ссылка на SHA-256").value).toBe("")
+})
+
+it("stops a forbidden job once, ignores the same pending job on catalog reload and follows a new one", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+  const error = vi.spyOn(toast, "error")
+  const success = vi.spyOn(toast, "success")
+  const server = catalog()
+  const s = server.sources[0]
+  s.job = { id: 8, state: "running", error: "" }
+  let polls = 0
+  const qc = setup(server, (path) => {
+    if (path !== "/1") return
+    polls++
+    if (s.job?.id === 8) return Response.json({ code: "forbidden" }, { status: 403 })
+    s.job = { id: 9, state: "succeeded", error: "" }
+    return Response.json(s)
+  })
+  await expect.poll(() => error.mock.calls[0]?.[0]).toMatch(/доступ/)
+  const reload = () => act(() => qc.invalidateQueries({ queryKey: ["geo-catalog", "server"] }))
+  await reload()
+  await act(() => vi.advanceTimersByTimeAsync(6000))
+  expect(polls).toBe(1)
+  expect(error).toHaveBeenCalledTimes(1)
+  expect(success).not.toHaveBeenCalled()
+  s.job = { id: 8, state: "succeeded", error: "" }
+  await reload()
+  expect((await menu()).getByText("Изменить").hasAttribute("data-disabled")).toBe(false)
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" })
+  s.job = { id: 9, state: "queued", error: "" }
+  await reload()
+  await expect.poll(() => success.mock.calls.length).toBe(1)
+  expect(polls).toBe(2)
+})
+
+it("reports transient status unavailability once, continues polling and reports recovery", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+  const error = vi.spyOn(toast, "error")
+  const success = vi.spyOn(toast, "success")
+  const server = catalog()
+  const s = server.sources[0]
+  s.job = { id: 8, state: "running", error: "" }
+  let polls = 0
+  setup(server, (path) => {
+    if (path !== "/1") return
+    polls++
+    if (polls < 3) return Response.json({ code: "too_many_requests" }, { status: 429 })
+    s.job = { id: 8, state: "succeeded", error: "" }
+    return Response.json(s)
+  })
+  await expect.poll(() => error.mock.calls[0]?.[0]).toMatch(/статус/)
+  await act(() => vi.advanceTimersByTimeAsync(2000))
+  expect(polls).toBe(2)
+  expect(error).toHaveBeenCalledTimes(1)
+  expect(success).not.toHaveBeenCalled()
+  await act(() => vi.advanceTimersByTimeAsync(2000))
+  await expect.poll(() => success.mock.calls.length).toBe(1)
+  expect(error).toHaveBeenCalledTimes(1)
 })
 
 it("refreshes categories even if publication finished before the first status read", async () => {

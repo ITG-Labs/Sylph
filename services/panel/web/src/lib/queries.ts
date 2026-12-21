@@ -1,4 +1,4 @@
-import { useEffect } from "react"
+import { useEffect, useRef } from "react"
 import { skipToken, useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 import { core } from "./api"
@@ -45,44 +45,71 @@ export function useGeoSources() {
 }
 
 const jobKey = ["geo-jobs"]
+type GeoJobs = { active: GeoAccepted[]; stopped: Record<number, number> }
+const emptyJobs: GeoJobs = { active: [], stopped: {} }
 
 export function trackGeoJob(qc: QueryClient, job: GeoAccepted) {
-  qc.setQueryData<GeoAccepted[]>(jobKey, (jobs = []) =>
-    jobs.some((j) => j.id === job.id && j.job_id >= job.job_id) ? jobs : [...jobs.filter((j) => j.id !== job.id), job],
-  )
+  qc.setQueryData<GeoJobs>(jobKey, (jobs = emptyJobs) => {
+    if (jobs.stopped[job.id] >= job.job_id || jobs.active.some((j) => j.id === job.id && j.job_id >= job.job_id)) return jobs
+    return { ...jobs, active: [...jobs.active.filter((j) => j.id !== job.id), job] }
+  })
 }
 
 export function useGeoJobs() {
-  return useQuery<GeoAccepted[]>({ queryKey: jobKey, queryFn: skipToken, initialData: [] }).data ?? []
+  return useQuery<GeoJobs>({ queryKey: jobKey, queryFn: skipToken, initialData: emptyJobs }).data?.active ?? []
+}
+
+async function geoJobStatus(id: number): Promise<ScopedSource | "denied" | "gone" | "unavailable"> {
+  try {
+    return await core.get<ScopedSource>(`/v1/admin/geo-sources/${id}`)
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 401 || err.status === 403)) return "denied"
+    if (err instanceof ApiError && err.status === 404) return "gone"
+    return "unavailable"
+  }
 }
 
 export function useGeoJobMonitor(enabled: boolean) {
   const qc = useQueryClient()
   const jobs = useGeoJobs()
+  const unavailable = useRef(new Set<number>())
   const results = useQueries({
     queries: jobs.map(({ id, job_id }) => ({
       queryKey: ["geo-job", id, job_id],
-      queryFn: () => core.get<ScopedSource>(`/v1/admin/geo-sources/${id}`),
+      queryFn: () => geoJobStatus(id),
       enabled,
       retry: false,
       refetchInterval: 2000,
     })),
   })
   useEffect(() => {
-    results.forEach(({ data, error }, i) => {
+    results.forEach(({ data }, i) => {
+      if (!data) return
       const { id, job_id } = jobs[i]
-      const gone = error instanceof ApiError && error.status === 404
-      if (!gone && (!data?.job || data.job.id < job_id || (data.job.id === job_id && geoBusy(data)))) return
-      const pending = qc.getQueryData<GeoAccepted[]>(jobKey)
-      if (!pending?.some((j) => j.id === id && j.job_id === job_id)) return
-      qc.setQueryData(jobKey, pending.filter((j) => j.id !== id))
-      if (data?.job?.id === job_id && !gone) {
+      const current = qc.getQueryData<GeoJobs>(jobKey)
+      if (!current?.active.some((j) => j.id === id && j.job_id === job_id)) return
+      if (data === "unavailable") {
+        if (!unavailable.current.has(id)) toast.error(`Не удалось получить статус проверки геобазы №${id}. Повторяем запрос.`)
+        unavailable.current.add(id)
+        return
+      }
+      unavailable.current.delete(id)
+      if (typeof data !== "string" && (!data.job || data.job.id < job_id || (data.job.id === job_id && geoBusy(data)))) return
+      qc.setQueryData<GeoJobs>(jobKey, {
+        active: current.active.filter((j) => j.id !== id),
+        stopped: { ...current.stopped, [id]: job_id },
+      })
+      if (data === "denied") {
+        toast.error(`Нет доступа к статусу проверки геобазы №${id}. Отслеживание остановлено.`)
+      } else if (data === "gone") {
+        toast.error(`Геобаза №${id} больше не найдена. Отслеживание остановлено.`)
+      } else if (data.job?.id === job_id) {
         if (data.job.state === "failed") {
           toast.error(`${sourceTitle(data)}: ${geoFailure(data)}${data.active_id !== null ? " Действующая версия сохранена." : ""}`)
         } else {
           toast.success(`Геобаза ${sourceTitle(data)} обновлена`)
         }
-      } else if (data?.job && geoBusy(data) && !gone) {
+      } else if (data.job && geoBusy(data)) {
         trackGeoJob(qc, { id, job_id: data.job.id })
       }
       for (const key of ["geo-catalog", "geo-sources", "profiles", "profile", "profile-preview", "nodes", "client-routing", "client-geo-tags", "audit"]) {

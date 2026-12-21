@@ -35,7 +35,7 @@ function initialLinks(s?: GeoSource) {
 function SourceDetails({ source: s, close }: { source: GeoSource; close: () => void }) {
   return (
     <Dialog open onOpenChange={close}>
-      <DialogContent>
+      <DialogContent className="grid-cols-1 [overflow-wrap:anywhere]">
         <DialogHeader>
           <DialogTitle className="break-all">{sourceTitle(s)}</DialogTitle>
           <DialogDescription>
@@ -129,7 +129,9 @@ export function GeoSourceDialog({ action, catalog, close, onSaved, onDeleted }: 
     }
   }
   const nodes = live?.nodes.map((n) => n.name) ?? []
-  const restart = nodes.length ? `Если файл изменится, Xray перезапустится на нодах: ${nodes.join(", ")}. Активные соединения прервутся.` : undefined
+  const restart = nodes.length ? (
+    <span className="[overflow-wrap:anywhere]">Если файл изменится, Xray перезапустится на нодах: {nodes.join(", ")}. Активные соединения прервутся.</span>
+  ) : undefined
   const changed = base && (!live || live.revision !== base.revision) && !conflict
   const notice = changed && <p role="alert" className="text-sm text-warning">Источник изменён. Откройте его заново, чтобы сверить данные.</p>
 
@@ -137,7 +139,7 @@ export function GeoSourceDialog({ action, catalog, close, onSaved, onDeleted }: 
   if (action.kind === "refresh") {
     const s = action.source
     return (
-      <ActionDialog open onOpenChange={close} title={`Обновить ${geoKinds[s.kind]}?`} description={s.label}
+      <ActionDialog open onOpenChange={close} title={`Обновить ${geoKinds[s.kind]}?`} description={<span className="break-all">{s.label}</span>}
         consequences={restart} confirmLabel="Обновить" canConfirm={!busy}
         onConfirm={() => save(() => core.post(`${root}/${s.id}/refresh`, { revision: s.revision }))}>
         {notice}
@@ -151,7 +153,7 @@ export function GeoSourceDialog({ action, catalog, close, onSaved, onDeleted }: 
     const s = action.source
     const dependencies = live?.dependencies ?? s.dependencies
     return (
-      <ActionDialog open onOpenChange={close} title={`Удалить ${sourceTitle(s)}?`} destructive confirmLabel="Удалить"
+      <ActionDialog open onOpenChange={close} title={`Удалить ${geoKinds[s.kind]}?`} description={<span className="break-all">{s.label}</span>} destructive confirmLabel="Удалить"
         canConfirm={!busy && !frozen && !s.protected && !dependencies.length}
         consequences={dependencies.length ? "Сначала измените правила, в которых используется база, включая отключённые." : undefined}
         onConfirm={() => save(() => core.del(`${root}/${s.id}?revision=${s.revision}`))}>
@@ -189,8 +191,8 @@ export function GeoSourceDialog({ action, catalog, close, onSaved, onDeleted }: 
       ) : (urlsChanged || (base?.candidate_url && !rename)) ? restart : undefined}
       consequencesBelow onConfirm={submit}>
       {notice}
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="Название" id="source-name" hint={base && `Ключ: ${base.name}`}>
+      <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2">
+        <Field label="Название" id="source-name" hint={base && <span className="break-all">Ключ: {base.name}</span>}>
           <Input id="source-name" value={label} disabled={frozen} maxLength={64} placeholder="my-sites" onChange={(e) => setLabel(e.target.value)} />
         </Field>
         <Field label="Тип базы" id="source-kind">
