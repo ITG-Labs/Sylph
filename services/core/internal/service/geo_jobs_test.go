@@ -159,6 +159,7 @@ func TestGeoRejectedCandidateKeepsSnapshot(t *testing.T) {
 	for _, tc := range []struct{ name, kind, body string }{
 		{"geoip", "ip", "\x0a\x0e\x0a\x02ru\x12\x08\x0a\x04\x05\x00\x00\x00\x10\x08"},
 		{"geosite", "domain", "\x0a\x0d\x0a\x06Google\x12\x03\x12\x01x"},
+		{"geosite", "domain", "\x0a\x52\x0a\x06GOOGLE\x12\x48\x12\x01x\x1a\x43\x0a\x41" + strings.Repeat("a", 65)},
 	} {
 		source := func() store.GeoSource {
 			t.Helper()

@@ -3,8 +3,10 @@ package geodb
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -94,4 +96,44 @@ func TestScanGeoRegex(t *testing.T) {
 	if _, err := Scan("domain", path); err == nil {
 		t.Fatal("accepted invalid regex with value before type")
 	}
+}
+
+func TestCatalogBudgets(t *testing.T) {
+	check := func(name string, data []byte, valid bool) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "list.dat")
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Scan("domain", path); (err == nil) != valid {
+			t.Errorf("%s valid=%v: %v", name, valid, err)
+		}
+	}
+	key := strings.Repeat("a", 64)
+	check("key", entry("A", domain("x", key+"b")), false)
+	check("attribute vector", entry("A", domain("x", strings.Split(strings.Repeat("x", 17), "")...)), false)
+	check("regex", entry("A", message(2, number(1, 1), message(2, bytes.Repeat([]byte("x"), 16385)))), false)
+	var cats []byte
+	for i := range 8192 {
+		cats = append(cats, entry(fmt.Sprintf("C%d", i), domain("x"))...)
+	}
+	check("categories", cats, true)
+	check("categories+1", append(cats, entry("X", domain("x"))...), false)
+	var short, long []byte
+	for i := range 512 {
+		attr := fmt.Sprint(i)
+		short = append(short, domain("x", attr)...)
+		long = append(long, domain("x", attr, key)...)
+	}
+	check("sets", entry("A", short), true)
+	check("sets+1", entry("A", short, domain("x", "other")), false)
+	var total, large []byte
+	for i := range 64 {
+		code := fmt.Sprintf("C%d", i)
+		total = append(total, entry(code, short)...)
+		large = append(large, entry(code, long)...)
+	}
+	check("total", total, true)
+	check("total+1", append(total, entry("X", domain("x"))...), false)
+	check("aggregate JSON", large, false)
 }

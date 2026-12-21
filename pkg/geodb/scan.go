@@ -18,9 +18,20 @@ import (
 )
 
 const (
-	maxFile  = 200 << 20
-	maxEntry = 100 << 20
+	maxFile           = 200 << 20
+	maxEntry          = 100 << 20
+	maxCategories     = 8192
+	maxAttributes     = 16
+	maxAttributeBytes = 64
+	maxCategorySets   = 512
+	maxCatalogSets    = 32768
+	maxCatalogBytes   = 4 << 20
+	maxRegexBytes     = 16 << 10
 )
+
+type catalogBudget struct {
+	bytes, sets int
+}
 
 type Catalog struct {
 	Kind       string              `json:"kind"`
@@ -86,13 +97,14 @@ func scan(ctx context.Context, kind, path string) (Catalog, error) {
 	limited := &io.LimitedReader{R: f, N: maxFile + 1}
 	r := bufio.NewReaderSize(limited, 64<<10)
 	c := Catalog{Kind: kind, Categories: make(map[string]Category)}
+	budget := catalogBudget{bytes: 64}
 	var buf []byte
 	for {
 		tag, err := r.ReadByte()
 		if err == io.EOF {
 			break
 		}
-		if err != nil || tag != 0x0a {
+		if err != nil || tag != 0x0a || len(c.Categories) >= maxCategories {
 			return Catalog{}, bad
 		}
 		n, err := binary.ReadUvarint(r)
@@ -108,7 +120,7 @@ func scan(ctx context.Context, kind, path string) (Catalog, error) {
 		if _, err := io.ReadFull(r, buf[:n]); err != nil {
 			return Catalog{}, bad
 		}
-		code, category, ok := scanEntry(ctx, kind, buf[:n])
+		code, category, ok := budget.scanEntry(ctx, kind, buf[:n])
 		if err := ctx.Err(); err != nil {
 			return Catalog{}, err
 		}
@@ -156,7 +168,7 @@ func (f field) text() bool {
 	return len(bytes.TrimSpace(f.b)) > 0 && utf8.Valid(f.b) && !bytes.ContainsRune(f.b, 0)
 }
 
-func scanEntry(ctx context.Context, kind string, buf []byte) (string, Category, bool) {
+func (budget *catalogBudget) scanEntry(ctx context.Context, kind string, buf []byte) (string, Category, bool) {
 	if len(buf) < 2 || buf[0] != 0x0a || buf[1] > 127 || int(buf[1]) > len(buf)-2 {
 		return "", Category{}, false
 	}
@@ -165,7 +177,8 @@ func scanEntry(ctx context.Context, kind string, buf []byte) (string, Category, 
 		return "", Category{}, false
 	}
 	code := strings.ToLower(string(raw))
-	if strings.ToUpper(code) != string(raw) {
+	budget.bytes += 128 + 6*len(code)
+	if budget.bytes > maxCatalogBytes || strings.ToUpper(code) != string(raw) {
 		return "", Category{}, false
 	}
 	buf = buf[2+len(raw):]
@@ -185,6 +198,13 @@ func scanEntry(ctx context.Context, kind string, buf []byte) (string, Category, 
 			attrs, ok := scanDomain(f.b)
 			if !ok {
 				return "", Category{}, false
+			}
+			if cat.AttributeSets[attrs] == 0 {
+				budget.sets++
+				budget.bytes += 32 + 6*len(attrs)
+				if len(cat.AttributeSets) >= maxCategorySets || budget.sets > maxCatalogSets || budget.bytes > maxCatalogBytes {
+					return "", Category{}, false
+				}
 			}
 			cat.AttributeSets[attrs]++
 		} else if !validCIDR(f.b) {
@@ -223,7 +243,7 @@ func scanDomain(buf []byte) (string, bool) {
 			typ = f.v
 		case f.num == 2 && f.text():
 			value = f.b
-		case f.num == 3 && f.typ == protowire.BytesType:
+		case f.num == 3 && f.typ == protowire.BytesType && len(attrs) < maxAttributes:
 			key := attributeKey(f.b)
 			if key == "" {
 				return "", false
@@ -234,6 +254,9 @@ func scanDomain(buf []byte) (string, bool) {
 		}
 	}
 	if typ == 1 {
+		if len(value) > maxRegexBytes {
+			return "", false
+		}
 		if _, err := regexp.Compile(string(value)); err != nil {
 			return "", false
 		}
@@ -247,7 +270,7 @@ func attributeKey(buf []byte) string {
 	for len(buf) > 0 {
 		f := next(&buf)
 		switch {
-		case f.num == 1 && f.text() && !bytes.ContainsRune(f.b, '@'):
+		case f.num == 1 && len(f.b) <= maxAttributeBytes && f.text() && !bytes.ContainsRune(f.b, '@'):
 			key = string(f.b)
 		case (f.num == 2 || f.num == 3) && f.typ == protowire.VarintType:
 		default:
