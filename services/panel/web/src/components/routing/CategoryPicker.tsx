@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { filterCategories, geoAvailable, listCategories, sourceTitle, type GeoScope, type GeoSource } from "@/lib/geo"
+import { filterCategories, geoAvailable, geoSourceCaptions, listCategories, type GeoScope, type GeoSource } from "@/lib/geo"
 import { useGeoCatalog, useGeoCategories } from "@/lib/queries"
 import { cn } from "@/lib/utils"
 import { Field } from "./parts"
@@ -19,6 +19,8 @@ interface Selection {
 export function CategoryPicker({ scope, initialSource, ...selection }: Selection & { scope: GeoScope; initialSource?: string }) {
   const catalog = useGeoCatalog(scope)
   const [name, choose] = useState(initialSource)
+  const allSources = catalog.data?.sources
+  const caption = useMemo(() => geoSourceCaptions(allSources ?? [], { showCustomKeys: true }), [allSources])
   if (catalog.isPending) return <LoadingBlock rows={2} />
   if (!catalog.data) return <LoadError error={catalog.error} onRetry={() => void catalog.refetch()} />
   const sources = catalog.data.sources.filter(geoAvailable)
@@ -32,7 +34,7 @@ export function CategoryPicker({ scope, initialSource, ...selection }: Selection
           <SelectContent collisionPadding={12} className="max-w-[calc(100vw-1.5rem)]">
             {sources.map((s) => (
               <SelectItem key={s.id} value={s.name} className="break-all">
-                {sourceTitle(s)}{!s.protected && s.name !== s.label && ` (${s.name})`}
+                {caption(s).title}
               </SelectItem>
             ))}
           </SelectContent>

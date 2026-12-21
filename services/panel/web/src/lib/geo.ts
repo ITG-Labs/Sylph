@@ -66,6 +66,29 @@ export const defaultGeoURL = (name: string) => `https://github.com/runetfreedom/
 export const geoBusy = (s: Pick<GeoSource, "job">) => s.job?.state === "queued" || s.job?.state === "running"
 export const geoAvailable = (s: GeoSource) => s.ready && s.active_id !== null
 
+function sourceCaption(source: GeoSource, showKey: boolean) {
+  const base = source.label.trim().replace(/\s+/g, " ")
+  const label = showKey && base !== source.name ? `${base} (${source.name})` : base
+  return { label, title: sourceTitle({ kind: source.kind, label }), showKey }
+}
+
+export function geoSourceCaptions(sources: GeoSource[], { showCustomKeys = false } = {}) {
+  const byTitle = new Map<string, GeoSource>()
+  const keyed = new Map<number, GeoSource>()
+  for (const source of sources) {
+    const { title } = sourceCaption(source, false)
+    const first = byTitle.get(title)
+    if (first) keyed.set(first.id, first)
+    else byTitle.set(title, source)
+    if (first || (showCustomKeys && !source.protected)) keyed.set(source.id, source)
+  }
+  for (const source of keyed.values()) {
+    const collision = byTitle.get(sourceCaption(source, true).title)
+    if (collision) keyed.set(collision.id, collision)
+  }
+  return (source: GeoSource) => sourceCaption(source, keyed.has(source.id))
+}
+
 export function rulePath(rule: Pick<GeoDependency, "profile_id" | "rule_index">) {
   return `/routing/${rule.profile_id ?? "clients"}?rule=${rule.rule_index}`
 }

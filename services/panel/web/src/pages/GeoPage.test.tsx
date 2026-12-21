@@ -150,6 +150,52 @@ it("keeps standard titles concise and never repeats a key that is already the la
   }
 })
 
+it("distinguishes built-in and custom sources in the picker using the full catalog", async ({ onTestFinished }) => {
+  const server = catalog()
+  server.sources.push(
+    { ...source(6, "runetfreedom"), protected: false },
+    { ...source(7, "inactive"), kind: "domain", protected: false, active_id: null },
+  )
+  const qc = setup(server)
+  await check("geoip:ru")
+  cleanup()
+  HTMLElement.prototype.scrollIntoView = vi.fn()
+  onTestFinished(() => { Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView") })
+  render(
+    <QueryClientProvider client={qc}>
+      <CategoryPicker scope="server" value={[]} onChange={vi.fn()} />
+    </QueryClientProvider>,
+  )
+  const picker = await screen.findByRole("combobox", { name: "Геобаза" })
+  fireEvent.keyDown(picker, { key: "Enter" })
+  const options = await screen.findAllByRole("option")
+  expect(options.map((option) => option.textContent)).toEqual([
+    "GeoIP · runetfreedom (geoip)", "GeoSite · runetfreedom (geosite)", "GeoIP · Extra (custom)", "GeoIP · runetfreedom",
+  ])
+  fireEvent.keyDown(screen.getByRole("option", { name: "GeoIP · runetfreedom" }), { key: "Enter" })
+  expect(await check("runetfreedom:ru")).toBeTruthy()
+  expect(picker.textContent).toBe("GeoIP · runetfreedom")
+})
+
+it.each([
+  ["Обновить", "runetfreedom (geoip)"],
+  ["Удалить", "Extra (backup) (mirror)"],
+])("identifies the source by key in the %s confirmation after a catalog refetch", async (action, label) => {
+  const server = catalog()
+  server.sources.push(
+    { ...source(6, "runetfreedom"), protected: false },
+    { ...source(7, "custom"), name: "backup", active_id: null },
+    { ...source(8, "custom"), name: "mirror", label: "Extra (backup)" },
+  )
+  const qc = setup(server)
+  fireEvent.click((await menu(`GeoIP · ${label}`)).getByText(action))
+  const dialog = await screen.findByRole("dialog")
+  expect(within(dialog).getByText(label)).toBeTruthy()
+  server.sources.forEach((s) => { s.size++ })
+  await act(() => qc.invalidateQueries({ queryKey: ["geo-catalog", "server"] }))
+  expect(within(dialog).getByText(label)).toBeTruthy()
+})
+
 it("keeps full refs across filters and sources, then resets on scope change", async () => {
   setup()
   fireEvent.click(await check("geoip:ru"))

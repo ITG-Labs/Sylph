@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import { Link } from "react-router"
 import { Server } from "lucide-react"
@@ -13,7 +13,7 @@ import { core } from "@/lib/api"
 import { ApiError } from "@/lib/errors"
 import { fmtBytes, fmtDateTime } from "@/lib/format"
 import {
-  defaultGeoURL, geoBusy, geoError, geoFailure, geoKinds, geoURLValid, rulePath, ruleTitle, sourceTitle,
+  defaultGeoURL, geoBusy, geoError, geoFailure, geoKinds, geoSourceCaptions, geoURLValid, rulePath, ruleTitle, sourceTitle,
   type GeoAccepted, type GeoCatalog, type GeoSource,
 } from "@/lib/geo"
 import { trackGeoJob, useInvalidate } from "@/lib/queries"
@@ -97,6 +97,7 @@ export function GeoSourceDialog({ action, catalog, close, onSaved, onDeleted }: 
   const invalidate = useInvalidate()
   const base = action.source
   const live = catalog.sources.find((s) => s.id === base?.id)
+  const caption = useMemo(() => geoSourceCaptions(catalog.sources), [catalog.sources])
   const [label, setLabel] = useState(base?.label ?? "")
   const [key, setKey] = useState(base?.name)
   const [kind, setKind] = useState(base?.kind ?? "ip")
@@ -139,7 +140,7 @@ export function GeoSourceDialog({ action, catalog, close, onSaved, onDeleted }: 
   if (action.kind === "refresh") {
     const s = action.source
     return (
-      <ActionDialog open onOpenChange={close} title={`Обновить ${geoKinds[s.kind]}?`} description={<span className="break-all">{s.label}</span>}
+      <ActionDialog open onOpenChange={close} title={`Обновить ${geoKinds[s.kind]}?`} description={<span className="break-all">{caption(s).label}</span>}
         consequences={restart} confirmLabel="Обновить" canConfirm={!busy}
         onConfirm={() => save(() => core.post(`${root}/${s.id}/refresh`, { revision: s.revision }))}>
         {notice}
@@ -153,7 +154,7 @@ export function GeoSourceDialog({ action, catalog, close, onSaved, onDeleted }: 
     const s = action.source
     const dependencies = live?.dependencies ?? s.dependencies
     return (
-      <ActionDialog open onOpenChange={close} title={`Удалить ${geoKinds[s.kind]}?`} description={<span className="break-all">{s.label}</span>} destructive confirmLabel="Удалить"
+      <ActionDialog open onOpenChange={close} title={`Удалить ${geoKinds[s.kind]}?`} description={<span className="break-all">{caption(s).label}</span>} destructive confirmLabel="Удалить"
         canConfirm={!busy && !frozen && !s.protected && !dependencies.length}
         consequences={dependencies.length ? "Сначала измените правила, в которых используется база, включая отключённые." : undefined}
         onConfirm={() => save(() => core.del(`${root}/${s.id}?revision=${s.revision}`))}>
