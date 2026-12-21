@@ -26,7 +26,10 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/ITG-Labs/sylph/pkg/noderoute"
+	"github.com/ITG-Labs/sylph/services/agent/internal/xrayapi/geodata"
 	"github.com/ITG-Labs/sylph/services/agent/internal/xraygrpc"
 )
 
@@ -403,8 +406,16 @@ func TestLiveManagedGeo(t *testing.T) {
 	}
 	previous, next := siteDat(t, "previous.example"), siteDat(t, "next.example")
 	previousSHA, nextSHA := sumOf(previous), sumOf(next)
+	previousIP := ipDat(t)
+	nextIP, err := proto.Marshal(&geodata.GeoIPList{Entry: []*geodata.GeoIP{
+		{Code: "RU", Cidr: []*geodata.CIDR{{Ip: []byte{6, 0, 0, 0}, Prefix: 8}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousIPSHA, nextIPSHA := sumOf(previousIP), sumOf(nextIP)
 	fc := &fakeCore{syncUsers: users(liveUser), syncInbounds: liveNodeInbounds()}
-	assign := func(data []byte, broken bool) {
+	assign := func(site, ip []byte, broken bool) {
 		setCore(fc, func(f *fakeCore) {
 			f.syncVersion++
 			f.syncExtra = map[string]any{
@@ -413,30 +424,35 @@ func TestLiveManagedGeo(t *testing.T) {
 						{Tag: "direct", Kind: noderoute.KindDirect, Direct: &noderoute.Direct{IP: "auto"}},
 						{Tag: "block", Kind: noderoute.KindBlock},
 					},
-					Rules:   []noderoute.Rule{{Domain: []string{"geosite:ru"}, To: "block"}},
+					Rules: []noderoute.Rule{
+						{Domain: []string{"geosite:ru"}, To: "block"},
+						{IP: []string{"geoip:ru"}, To: "block"},
+					},
 					Default: "direct",
 				},
-				"geo": &SyncGeo{Version: 2, Sources: []GeoSource{managedSource("geosite", "domain", data)}},
+				"geo": &SyncGeo{Version: 2, Sources: []GeoSource{
+					managedSource("geosite", "domain", site),
+					managedSource("geoip", "ip", ip),
+				}},
 			}
 			if broken {
 				f.syncInbounds[1].Reality.PrivateKey = "not-a-key"
 			}
 		})
 	}
-	assign(previous, false)
+	assign(previous, previousIP, false)
+	files := map[string][]byte{previousSHA: previous, previousIPSHA: previousIP, nextSHA: next, nextIPSHA: nextIP}
 	var requests atomic.Int32
 	mux := http.NewServeMux()
 	mux.Handle("/", fc)
 	mux.HandleFunc("GET /v1/sync/geo/{sha}", func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		switch r.PathValue("sha") {
-		case previousSHA:
-			_, _ = w.Write(previous)
-		case nextSHA:
-			_, _ = w.Write(next)
-		default:
+		data, ok := files[r.PathValue("sha")]
+		if !ok {
 			http.NotFound(w, r)
+			return
 		}
+		_, _ = w.Write(data)
 	})
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
@@ -470,9 +486,27 @@ func TestLiveManagedGeo(t *testing.T) {
 	}
 	loop := start()
 	syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.AppliedSHA256 == previousSHA })
+	checkPair := func(stage string, l *Loop) {
+		t.Helper()
+		status := l.node.geo.Status()
+		for name, want := range map[string]string{"geosite": previousSHA, "geoip": previousIPSHA} {
+			if appliedSHA := status[name].AppliedSHA256; appliedSHA != want {
+				t.Fatalf("%s: %s applied SHA = %s, want %s", stage, name, appliedSHA, want)
+			}
+			if data, err := os.ReadFile(filepath.Join(cfg.GeoDir, want+".dat")); err != nil || sumOf(data) != want {
+				t.Fatalf("%s: missing or corrupt %s: %v", stage, name, err)
+			}
+		}
+	}
+	checkPair("initial", loop)
 	before, err := os.ReadFile(cfg.XrayConfig)
-	if err != nil || !bytes.Contains(before, []byte(previousSHA+".dat:ru")) || requests.Load() != 1 {
+	if err != nil || requests.Load() != 2 {
 		t.Fatalf("initial config: %v, downloads = %d", err, requests.Load())
+	}
+	for _, sha := range []string{previousSHA, previousIPSHA} {
+		if !bytes.Contains(before, []byte("ext:sylph/"+sha+".dat:ru")) {
+			t.Fatalf("initial config missing selector for %s", sha)
+		}
 	}
 	conn, err := net.DialTimeout("tcp", liveClientA, 3*time.Second)
 	if err != nil {
@@ -483,7 +517,7 @@ func TestLiveManagedGeo(t *testing.T) {
 		t.Fatal(err)
 	}
 	requests.Store(0)
-	assign(previous, false)
+	assign(previous, previousIP, false)
 	tick(t, loop)
 	if requestsForUnchangedSHA := requests.Load(); requestsForUnchangedSHA != 0 || !loop.node.Settled() {
 		t.Fatalf("unchanged SHA: %d downloads, settled = %v", requestsForUnchangedSHA, loop.node.Settled())
@@ -491,15 +525,16 @@ func TestLiveManagedGeo(t *testing.T) {
 	if err := echoOver(conn, "unchanged"); err != nil {
 		t.Fatalf("unchanged SHA broke an open session: %v", err)
 	}
-	assign(next, true)
+	assign(next, nextIP, true)
 	syncGeoUntil(t, loop, func(s GeoStatus) bool {
 		return s.SHA256 == nextSHA && strings.HasPrefix(s.Error, "xray_config_rejected:")
 	})
+	if st := loop.node.geo.Status()["geoip"]; st.SHA256 != nextIPSHA || !strings.HasPrefix(st.Error, "xray_config_rejected:") {
+		t.Fatalf("GeoIP candidate was not rejected with GeoSite: %+v", st)
+	}
 	check := func(stage string, l *Loop) {
 		t.Helper()
-		if appliedSHA := l.node.geo.Status()["geosite"].AppliedSHA256; appliedSHA != previousSHA {
-			t.Fatalf("%s: applied SHA = %s, want %s", stage, appliedSHA, previousSHA)
-		}
+		checkPair(stage, l)
 		if disk, err := os.ReadFile(cfg.XrayConfig); err != nil || !bytes.Equal(disk, before) {
 			t.Fatalf("%s: previous config not restored: %v", stage, err)
 		}

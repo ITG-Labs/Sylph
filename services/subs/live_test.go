@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -293,6 +294,29 @@ rules:
 		liveEventually(t, 30*time.Second, "a user of another plan still leaves through the first node", func() error {
 			return env.sourceIs(viaDirect, env.node)
 		})
+		t.Run("assigned nodes can download only their own geo files over mTLS", func(t *testing.T) {
+			for _, tc := range []struct{ node, own, other string }{
+				{"node-1", "geoip", "geosite"},
+				{"node-2", "geosite", "geoip"},
+			} {
+				t.Run(tc.node, func(t *testing.T) {
+					dir := filepath.Join(filepath.Dir(os.Getenv("SYLPH_E2E_CA")), "certs", tc.node)
+					api := liveCore(t, filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"), "")
+					const path = "/v1/sync/geo/"
+					own, other := server[tc.own], server[tc.other]
+					hash := sha256.New()
+					n, err := api.Download(t.Context(), path+own.SHA256, hash, own.Size)
+					if err != nil || n != own.Size || fmt.Sprintf("%x", hash.Sum(nil)) != own.SHA256 {
+						t.Fatalf("assigned %s: %d bytes, digest %x, error %v", tc.own, n, hash.Sum(nil), err)
+					}
+					n, err = api.Download(t.Context(), path+other.SHA256, io.Discard, other.Size)
+					var denied *apiclient.APIError
+					if n != 0 || !errors.As(err, &denied) || denied.StatusCode != http.StatusNotFound {
+						t.Fatalf("unassigned %s: %d bytes, error %v, want 404", tc.other, n, err)
+					}
+				})
+			}
+		})
 		t.Run("separate profiles apply only their own SHA and isolate server category loss", func(t *testing.T) {
 			env.waitGeo(t, node.ID, profile.ID, server["geoip"])
 			env.waitGeo(t, exit.ID, exitProfile.ID, server["geosite"])
@@ -315,8 +339,8 @@ rules:
 }
 
 type liveGeoSource struct {
-	ID, Revision      int64
-	Name, SHA256, URL string
+	ID, Revision, Size int64
+	Name, SHA256, URL  string
 }
 
 type liveRuleState struct {
@@ -516,15 +540,20 @@ func (e *liveEnv) waitOnline(t *testing.T, u liveUser, proxy *url.URL) {
 
 func livePanel(t *testing.T, query string) *apiclient.Client {
 	t.Helper()
-	read := func(key string) []byte {
-		b, err := os.ReadFile(os.Getenv(key))
+	return liveCore(t, os.Getenv("SYLPH_E2E_PANEL_CERT"), os.Getenv("SYLPH_E2E_PANEL_KEY"), query)
+}
+
+func liveCore(t *testing.T, cert, key, query string) *apiclient.Client {
+	t.Helper()
+	read := func(path string) []byte {
+		b, err := os.ReadFile(path)
 		if err != nil {
-			t.Fatalf("%s: %v", key, err)
+			t.Fatal(err)
 		}
 		return b
 	}
 	tlsCfg, err := mtls.NewClientTLSConfig(mtls.ClientConfig{
-		CertPEM: read("SYLPH_E2E_PANEL_CERT"), KeyPEM: read("SYLPH_E2E_PANEL_KEY"), CAPEM: read("SYLPH_E2E_CA"), ServerName: "core.sylph.internal",
+		CertPEM: read(cert), KeyPEM: read(key), CAPEM: read(os.Getenv("SYLPH_E2E_CA")), ServerName: "core.sylph.internal",
 	})
 	if err != nil {
 		t.Fatal(err)
