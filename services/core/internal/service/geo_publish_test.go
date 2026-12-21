@@ -237,8 +237,6 @@ func TestGeoPublishTransition(t *testing.T) {
 	mustConflict(t, s.DeleteProfile(ctx, p.ID), "geo")
 	_, err = s.CreateGeoSource(ctx, GeoSourceInput{Name: "new", Kind: "ip", URL: "https://example.org/a"})
 	mustConflict(t, err, "geo")
-	_, err = s.RequestGeoRefresh(ctx)
-	mustConflict(t, err, "geo")
 	remove := NodePatch{ProfileID: Optional[int64]{Set: true}}
 	_, err = s.UpdateNode(ctx, n.ID, assign)
 	mustConflict(t, err, "geo")

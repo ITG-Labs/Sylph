@@ -8,7 +8,6 @@ import (
 
 	"github.com/ITG-Labs/sylph/pkg/logging"
 	"github.com/ITG-Labs/sylph/pkg/mtls"
-	"github.com/ITG-Labs/sylph/services/core/internal/service"
 )
 
 func (s *Server) registerRoutingRoutes(mux *http.ServeMux) {
@@ -22,7 +21,9 @@ func (s *Server) registerRoutingRoutes(mux *http.ServeMux) {
 	s.route(mux, "POST /v1/admin/geo-sources", s.handleGeoCreate, mtls.RolePanel)
 	s.route(mux, "PATCH /v1/admin/geo-sources/{id}", s.handleGeoUpdate, mtls.RolePanel)
 	s.route(mux, "DELETE /v1/admin/geo-sources/{id}", s.handleGeoDelete, mtls.RolePanel)
-	s.route(mux, "POST /v1/admin/geo-sources/refresh", s.handleGeoRefresh, mtls.RolePanel)
+	s.route(mux, "GET /v1/admin/geo-sources/{id}", s.handleGeoGet, mtls.RolePanel)
+	s.route(mux, "GET /v1/admin/geo-sources/{id}/categories", s.handleGeoCategories, mtls.RolePanel)
+	s.route(mux, "POST /v1/admin/geo-sources/{id}/refresh", s.handleGeoRefresh, mtls.RolePanel)
 }
 
 func (s *Server) handleProfileList(w http.ResponseWriter, r *http.Request) {
@@ -122,89 +123,6 @@ func (s *Server) handleProfilePreview(w http.ResponseWriter, r *http.Request) {
 	if _, err := w.Write(raw); err != nil {
 		logging.RecordError(w, fmt.Errorf("write response: %w", err))
 	}
-}
-
-func (s *Server) handleGeoList(w http.ResponseWriter, r *http.Request) {
-	list, err := s.svc.ListGeoSources(r.Context())
-	if err != nil {
-		s.writeServiceError(w, err, "geo sources")
-		return
-	}
-	writeJSON(w, http.StatusOK, list)
-}
-
-func (s *Server) handleGeoCreate(w http.ResponseWriter, r *http.Request) {
-	var body service.GeoSourceInput
-	if !decodeBody(w, r, &body) {
-		return
-	}
-	g, err := s.svc.CreateGeoSource(r.Context(), body)
-	if err != nil {
-		s.writeServiceError(w, err, "geo source")
-		return
-	}
-	s.logChange(r, "geo_source", "create", g.ID)
-	writeJSON(w, http.StatusOK, g)
-}
-
-func (s *Server) handleGeoUpdate(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathID(w, r)
-	if !ok {
-		return
-	}
-	var patch struct {
-		Name      *string `json:"name"`
-		Kind      *string `json:"kind"`
-		URL       *string `json:"url"`
-		SHA256URL *string `json:"sha256_url"`
-	}
-	if !decodeBody(w, r, &patch) {
-		return
-	}
-	current, err := s.svc.GetGeoSource(r.Context(), id)
-	if err != nil {
-		s.writeServiceError(w, err, "geo source")
-		return
-	}
-	in := service.GeoSourceInput{Name: current.Name, Kind: current.Kind, URL: current.URL, SHA256URL: current.SHA256URL}
-	for _, f := range []struct {
-		src *string
-		dst *string
-	}{{patch.Name, &in.Name}, {patch.Kind, &in.Kind}, {patch.URL, &in.URL}, {patch.SHA256URL, &in.SHA256URL}} {
-		if f.src != nil {
-			*f.dst = *f.src
-		}
-	}
-	g, err := s.svc.UpdateGeoSource(r.Context(), id, in)
-	if err != nil {
-		s.writeServiceError(w, err, "geo source")
-		return
-	}
-	s.logChange(r, "geo_source", "update", id)
-	writeJSON(w, http.StatusOK, g)
-}
-
-func (s *Server) handleGeoDelete(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathID(w, r)
-	if !ok {
-		return
-	}
-	if err := s.svc.DeleteGeoSource(r.Context(), id); err != nil {
-		s.writeServiceError(w, err, "geo source")
-		return
-	}
-	s.logChange(r, "geo_source", "delete", id)
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (s *Server) handleGeoRefresh(w http.ResponseWriter, r *http.Request) {
-	gen, err := s.svc.RequestGeoRefresh(r.Context())
-	if err != nil {
-		s.writeServiceError(w, err, "geo sources")
-		return
-	}
-	s.logChange(r, "geo_source", "refresh", "")
-	writeJSON(w, http.StatusOK, map[string]int64{"generation": gen})
 }
 
 func geoStatusOf(raw json.RawMessage) json.RawMessage {

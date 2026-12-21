@@ -1,15 +1,9 @@
 package api
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"testing"
-
-	"github.com/ITG-Labs/sylph/pkg/mtls"
 
 	"github.com/ITG-Labs/sylph/pkg/clientroute"
 )
@@ -61,24 +55,5 @@ func TestAdminClientGeoTagsNotLoaded(t *testing.T) {
 	mustStatus(t, r, http.StatusOK)
 	if string(r.body) != "{\"release\":\"\",\"geosite\":[],\"geoip\":[],\"fetched_at\":\"0001-01-01T00:00:00Z\",\"changed_at\":\"0001-01-01T00:00:00Z\"}\n" {
 		t.Fatalf("body = %s", r.body)
-	}
-}
-
-func TestMaintenanceGeoTagsAcceptsLargeLists(t *testing.T) {
-	e := newAPIEnv(t)
-	cron := e.client(t, "cron", mtls.RoleCron)
-	geosite := make([]string, 5000)
-	for i := range geosite {
-		geosite[i] = fmt.Sprintf("category-long-name-%05d", i)
-	}
-	raw, _ := json.Marshal(clientroute.Tags{Release: "r", Geosite: geosite, Geoip: []string{"ru"}})
-	resp, err := cron.Post(e.ts.URL+"/v1/maintenance/geo-tags", "application/json", bytes.NewReader(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		t.Fatalf("status %d: %s", resp.StatusCode, b)
 	}
 }

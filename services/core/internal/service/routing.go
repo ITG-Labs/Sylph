@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/netip"
 	"net/url"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/ITG-Labs/sylph/pkg/geodb"
 	"github.com/ITG-Labs/sylph/pkg/netaddr"
 	"github.com/ITG-Labs/sylph/pkg/noderoute"
 	"github.com/ITG-Labs/sylph/services/core/internal/inbound"
@@ -42,6 +44,8 @@ type ProfileView struct {
 }
 
 type GeoSourceInput struct {
+	Scope     string `json:"scope"`
+	Label     string `json:"label"`
 	Name      string `json:"name"`
 	Kind      string `json:"kind"`
 	URL       string `json:"url"`
@@ -200,23 +204,12 @@ func (s *Service) checkProfile(ctx context.Context, p *noderoute.Profile, profil
 	return nil
 }
 
-func (s *Service) profileView(ctx context.Context, row *store.ProfileRow) (*ProfileView, error) {
-	catalogs, err := s.store.ActiveGeo(ctx, "server")
-	if err != nil {
-		return nil, err
-	}
-	return s.profileViewWithGeo(ctx, row, catalogs)
-}
-
 func (s *Service) profileViewWithGeo(ctx context.Context, row *store.ProfileRow, catalogs store.GeoCatalogs) (*ProfileView, error) {
 	p, err := parseProfile(row.Doc)
 	if err != nil {
 		return nil, err
 	}
-	nodes, err := s.nodesWithProfile(ctx, row.ID)
-	if err != nil {
-		return nil, err
-	}
+	nodes := row.NodeIDs
 	var from int64
 	if len(nodes) > 0 {
 		from = nodes[0]
@@ -263,7 +256,7 @@ func (s *Service) CreateProfile(ctx context.Context, name string, doc json.RawMe
 	if err != nil {
 		return nil, geoWriteError(conflictOr(err, "name", "profile already exists"))
 	}
-	return s.profileView(ctx, row)
+	return s.GetProfile(ctx, row.ID)
 }
 
 func (s *Service) UpdateProfile(ctx context.Context, id int64, name string, doc json.RawMessage, revision int64) (*ProfileView, error) {
@@ -305,23 +298,22 @@ func (s *Service) UpdateProfile(ctx context.Context, id int64, name string, doc 
 	if err != nil {
 		return nil, geoWriteError(conflictOr(err, "name", "profile already exists"))
 	}
-	return s.profileView(ctx, row)
+	return s.GetProfile(ctx, row.ID)
 }
 
 func (s *Service) GetProfile(ctx context.Context, id int64) (*ProfileView, error) {
-	row, err := s.store.GetProfile(ctx, id)
+	rows, catalogs, err := s.store.ProfilesWithGeo(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	return s.profileView(ctx, row)
+	if len(rows) == 0 || id <= 0 {
+		return nil, store.ErrNotFound
+	}
+	return s.profileViewWithGeo(ctx, &rows[0], catalogs)
 }
 
 func (s *Service) ListProfiles(ctx context.Context) ([]ProfileView, error) {
-	rows, err := s.store.ListProfiles(ctx)
-	if err != nil {
-		return nil, err
-	}
-	catalogs, err := s.store.ActiveGeo(ctx, "server")
+	rows, catalogs, err := s.store.ProfilesWithGeo(ctx, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -599,13 +591,29 @@ func validSourceURL(field, v string, required bool) error {
 		return nil
 	}
 	u, err := url.Parse(v)
-	if err != nil || u.Scheme != "https" || !netaddr.PublicHost(u.Hostname()) || len(v) > maxGeoURLBytes {
+	if err != nil || !publicGeoURL(u) || len(v) > maxGeoURLBytes {
 		return fieldErr(field, "must be a public https URL")
 	}
 	return validText(field, v, maxGeoURLBytes)
 }
 
+func publicGeoURL(u *url.URL) bool {
+	if u.Scheme != "https" || u.User != nil || !netaddr.PublicHost(u.Hostname()) {
+		return false
+	}
+	_, err := netip.ParseAddr(u.Hostname())
+	return err != nil || geodb.PublicAddr(u.Hostname())
+}
+
 func checkGeoSource(in GeoSourceInput) error {
+	if in.Scope != "" && in.Scope != "server" {
+		return fieldErr("scope", "only server sources can be created")
+	}
+	if in.Label != "" {
+		if err := validName("label", in.Label); err != nil {
+			return err
+		}
+	}
 	if !noderoute.SourcePattern.MatchString(in.Name) || noderoute.ReservedSource(in.Name) {
 		return fieldErr("name", "must be 1-32 characters of a-z, 0-9 and -, not a built-in prefix")
 	}
@@ -648,7 +656,7 @@ func (s *Service) CreateGeoSource(ctx context.Context, in GeoSourceInput) (*stor
 	if err := checkGeoSource(in); err != nil {
 		return nil, err
 	}
-	g, err := s.store.CreateGeoSource(ctx, store.GeoSource{Name: in.Name, Kind: in.Kind, URL: in.URL, SHA256URL: in.SHA256URL})
+	g, err := s.store.CreateGeoSource(ctx, store.GeoSource{Name: in.Name, Label: in.Label, Kind: in.Kind, URL: in.URL, SHA256URL: in.SHA256URL})
 	return g, geoWriteError(conflictOr(err, "name", "geo source already exists"))
 }
 
@@ -704,11 +712,6 @@ func (s *Service) DeleteGeoSource(ctx context.Context, id int64) error {
 
 func (s *Service) ListGeoSources(ctx context.Context) ([]store.GeoSource, error) {
 	return s.store.ListGeoSources(ctx)
-}
-
-func (s *Service) RequestGeoRefresh(ctx context.Context) (int64, error) {
-	gen, err := s.store.RequestGeoRefresh(ctx)
-	return gen, geoWriteError(err)
 }
 
 func ptrSlice(p *int64) []int64 {

@@ -25,6 +25,7 @@ type ProfileRow struct {
 	Doc       json.RawMessage `json:"doc"`
 	Revision  int64           `json:"revision"`
 	Nodes     int             `json:"nodes"`
+	NodeIDs   []int64         `json:"-"`
 	CreatedAt time.Time       `json:"created_at"`
 	UpdatedAt time.Time       `json:"updated_at"`
 }
@@ -37,26 +38,28 @@ type NodeKey struct {
 }
 
 type GeoSource struct {
-	ID        int64      `json:"id"`
-	Scope     string     `json:"scope"`
-	Name      string     `json:"name"`
-	Label     string     `json:"label"`
-	Kind      string     `json:"kind"`
-	URL       string     `json:"url"`
-	SHA256URL string     `json:"sha256_url"`
-	Revision  int64      `json:"revision"`
-	ActiveID  *int64     `json:"active_id"`
-	CheckedAt *time.Time `json:"checked_at"`
-	LastError string     `json:"last_error"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
+	ID           int64      `json:"id"`
+	Scope        string     `json:"scope"`
+	Name         string     `json:"name"`
+	Label        string     `json:"label"`
+	Kind         string     `json:"kind"`
+	URL          string     `json:"url"`
+	SHA256URL    string     `json:"sha256_url"`
+	Revision     int64      `json:"revision"`
+	ActiveID     *int64     `json:"active_id"`
+	CheckedAt    *time.Time `json:"checked_at"`
+	LastError    string     `json:"last_error"`
+	InitialJobID int64      `json:"-"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
-const profileColumns = `p.id, p.name, p.doc, p.revision, (SELECT count(*) FROM nodes n WHERE n.profile_id = p.id), p.created_at, p.updated_at`
+const profileColumns = `p.id, p.name, p.doc, p.revision, ARRAY(SELECT n.id FROM nodes n WHERE n.profile_id = p.id ORDER BY n.id), p.created_at, p.updated_at`
 
 func scanProfile(row pgxRow) (*ProfileRow, error) {
 	var p ProfileRow
-	err := row.Scan(&p.ID, &p.Name, &p.Doc, &p.Revision, &p.Nodes, &p.CreatedAt, &p.UpdatedAt)
+	err := row.Scan(&p.ID, &p.Name, &p.Doc, &p.Revision, &p.NodeIDs, &p.CreatedAt, &p.UpdatedAt)
+	p.Nodes = len(p.NodeIDs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -192,7 +195,11 @@ func (s *Store) GetProfile(ctx context.Context, id int64) (*ProfileRow, error) {
 }
 
 func (s *Store) ListProfiles(ctx context.Context) ([]ProfileRow, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+profileColumns+` FROM routing_profiles p ORDER BY p.id`)
+	return listProfiles(ctx, s.pool, 0)
+}
+
+func listProfiles(ctx context.Context, q querier, id int64) ([]ProfileRow, error) {
+	rows, err := q.Query(ctx, `SELECT `+profileColumns+` FROM routing_profiles p WHERE $1::bigint=0 OR p.id=$1 ORDER BY p.id`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -500,8 +507,8 @@ func (s *Store) CreateGeoSource(ctx context.Context, g GeoSource) (*GeoSource, e
 			`INSERT INTO geo_sources (name, kind, url, sha256_url, label) VALUES ($1, $2, $3, $4, COALESCE(NULLIF($5, ''), $1)) RETURNING `+geoColumns,
 			g.Name, g.Kind, g.URL, g.SHA256URL, g.Label))
 		if err == nil && active {
-			_, err = tx.Exec(ctx, `INSERT INTO geo_jobs(source_id,expected_revision,operation,url,sha256_url)
-				VALUES($1,$2,'initial',$3,$4)`, out.ID, out.Revision, out.URL, out.SHA256URL)
+			err = tx.QueryRow(ctx, `INSERT INTO geo_jobs(source_id,expected_revision,operation,url,sha256_url)
+				VALUES($1,$2,'initial',$3,$4) RETURNING id`, out.ID, out.Revision, out.URL, out.SHA256URL).Scan(&out.InitialJobID)
 		}
 		return err
 	})
@@ -611,27 +618,4 @@ func (s *Store) ListGeoSources(ctx context.Context) ([]GeoSource, error) {
 		out = append(out, *g)
 	}
 	return out, rows.Err()
-}
-
-func (s *Store) RequestGeoRefresh(ctx context.Context) (int64, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(ctx)
-	active, err := s.lockRouting(ctx, tx, "server")
-	if err != nil {
-		return 0, err
-	}
-	if active {
-		return 0, ErrGeoManaged
-	}
-	var gen int64
-	if err := tx.QueryRow(ctx, `UPDATE settings SET geo_generation = geo_generation + 1 RETURNING geo_generation`).Scan(&gen); err != nil {
-		return 0, err
-	}
-	if _, err := tx.Exec(ctx, `SELECT bump_nodes_ordered(ARRAY(SELECT id FROM nodes WHERE profile_id IS NOT NULL))`); err != nil {
-		return 0, err
-	}
-	return gen, tx.Commit(ctx)
 }

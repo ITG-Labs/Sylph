@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -131,6 +132,14 @@ func lockGeoJobScope(ctx context.Context, tx pgx.Tx, jobID int64) (string, bool,
 }
 
 func (s *Store) PublishGeo(ctx context.Context, jobID int64, snap geodb.Snapshot) error {
+	return s.PublishGeoResult(ctx, jobID, snap, nil)
+}
+
+type SRSUpdate struct {
+	Tags json.RawMessage
+}
+
+func (s *Store) PublishGeoResult(ctx context.Context, jobID int64, snap geodb.Snapshot, srs *SRSUpdate) error {
 	return s.withTx(ctx, func(tx pgx.Tx) error {
 		scope, active, err := lockGeoJobScope(ctx, tx, jobID)
 		if err != nil {
@@ -155,10 +164,19 @@ func (s *Store) PublishGeo(ctx context.Context, jobID int64, snap geodb.Snapshot
 		if err := saveGeoSnapshot(ctx, tx, j, snap, oldSHA, active); err != nil {
 			return err
 		}
+		changed := snap.SHA256 != oldSHA || j.Scope == "client" && oldURL != j.URL
+		ready := active
 		if !active {
-			_, err = activateGeo(ctx, tx, j.Scope)
-		} else if snap.SHA256 != oldSHA || j.Scope == "client" && oldURL != j.URL {
+			ready, err = activateGeo(ctx, tx, j.Scope)
+		} else if changed {
 			err = applyGeo(ctx, tx, j.Scope, j.Name)
+		}
+		if err == nil && ready && scope == "client" && srs != nil {
+			if srs.Tags == nil {
+				_, err = tx.Exec(ctx, `UPDATE settings SET client_srs_checked_at=now(),client_srs_error='SRS download or validation failed'`)
+			} else {
+				err = putClientGeoTags(ctx, tx, srs.Tags, active && !changed)
+			}
 		}
 		if err != nil {
 			return err

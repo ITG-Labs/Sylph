@@ -91,6 +91,12 @@ func run(logger *slog.Logger) error {
 	}
 	logger.Info("stats_timezone", slog.String("tz", tz))
 	svc := service.NewService(st, logger)
+	geoDir := envOr("SYLPH_GEO_DIR", "/var/lib/sylph/geo")
+	if err := os.MkdirAll(geoDir, 0700); err != nil {
+		return fmt.Errorf("geo directory: %w", err)
+	}
+	svc.SetGeoDir(geoDir)
+	svc.EnableManagedGeo()
 	offline, stale, err := nodeThresholds()
 	if err != nil {
 		return err
@@ -144,12 +150,24 @@ func run(logger *slog.Logger) error {
 	httpSrv := newHTTPServer(addr, server.Handler(), tlsConfig)
 
 	errCh := make(chan error, 1)
+	workerDone := make(chan struct{})
+	workerErr := make(chan error, 1)
+	go func() {
+		defer close(workerDone)
+		workerErr <- svc.RunGeoJobs(ctx, geoDir)
+	}()
+	defer func() { stop(); <-workerDone }()
+	defer httpSrv.Close()
 	go func() {
 		logger.Info("listening", slog.String("addr", addr))
 		errCh <- httpSrv.ListenAndServeTLS("", "")
 	}()
 
 	select {
+	case err := <-workerErr:
+		if err != nil {
+			return fmt.Errorf("geo worker: %w", err)
+		}
 	case err := <-errCh:
 		if !errors.Is(err, http.ErrServerClosed) {
 			return fmt.Errorf("listen: %w", err)

@@ -22,9 +22,21 @@ type ClientRouting struct {
 }
 
 func (s *Store) GetClientRouting(ctx context.Context) (ClientRouting, error) {
+	return readClientRouting(ctx, s.pool, false)
+}
+
+func (s *Store) ClientRoutingAdmin(ctx context.Context) (ClientRouting, error) {
+	return readClientRouting(ctx, s.pool, true)
+}
+
+func readClientRouting(ctx context.Context, q querier, full bool) (ClientRouting, error) {
 	var cr ClientRouting
-	err := s.pool.QueryRow(ctx, `SELECT client_rules,client_rules_revision,client_rules_updated_at,client_geo_tags,client_srs_error<>'',
-		(SELECT jsonb_object_agg(g.name,jsonb_build_object('url',x.url,'sha256',x.sha256,'size',x.size))
+	fields := ""
+	if full {
+		fields = ",'catalog',x.catalog"
+	}
+	err := q.QueryRow(ctx, `SELECT client_rules,client_rules_revision,client_rules_updated_at,client_geo_tags,client_srs_error<>'',
+		(SELECT jsonb_object_agg(g.name,jsonb_build_object('url',x.url,'sha256',x.sha256,'size',x.size`+fields+`))
 		 FROM geo_sources g JOIN geo_snapshots x ON x.id=g.active_id JOIN geo_scopes c ON c.scope=g.scope
 		 WHERE g.scope='client' AND c.activated_at IS NOT NULL) FROM settings`).
 		Scan(&cr.Rules, &cr.Revision, &cr.UpdatedAt, &cr.SRS, &cr.SRSFailed, &cr.Geo)
@@ -118,25 +130,29 @@ func (s *Store) PutClientGeoTags(ctx context.Context, tags json.RawMessage) erro
 		if err != nil {
 			return err
 		}
-		changed := false
-		if active {
-			var prev, next *clientroute.Tags
-			var rules []clientroute.Rule
-			if err := tx.QueryRow(ctx, `SELECT client_geo_tags,client_rules FROM settings FOR UPDATE`).Scan(&prev, &rules); err != nil {
-				return err
-			}
-			if err := json.Unmarshal(tags, &next); err != nil {
-				return err
-			}
-			for _, r := range rules {
-				if !r.Disabled && (len(prev.Missing(r)) == 0) != (len(next.Missing(r)) == 0) {
-					changed = true
-					break
-				}
+		return putClientGeoTags(ctx, tx, tags, active)
+	})
+}
+
+func putClientGeoTags(ctx context.Context, tx pgx.Tx, tags json.RawMessage, active bool) error {
+	changed := false
+	if active {
+		var prev, next *clientroute.Tags
+		var rules []clientroute.Rule
+		if err := tx.QueryRow(ctx, `SELECT client_geo_tags,client_rules FROM settings FOR UPDATE`).Scan(&prev, &rules); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(tags, &next); err != nil {
+			return err
+		}
+		for _, r := range rules {
+			if !r.Disabled && (len(prev.Missing(r)) == 0) != (len(next.Missing(r)) == 0) {
+				changed = true
+				break
 			}
 		}
-		_, err = tx.Exec(ctx, `UPDATE settings SET client_geo_tags=$1,client_srs_checked_at=now(),client_srs_error='',
+	}
+	_, err := tx.Exec(ctx, `UPDATE settings SET client_geo_tags=$1,client_srs_checked_at=now(),client_srs_error='',
 			client_rules_updated_at=CASE WHEN $2 THEN `+nextClientTime+` ELSE client_rules_updated_at END`, tags, changed)
-		return err
-	})
+	return err
 }

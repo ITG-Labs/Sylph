@@ -7,13 +7,11 @@ import (
 	"github.com/ITG-Labs/sylph/pkg/mtls"
 )
 
-const maxGeoTagsBody = 2 << 20
-
 func (s *Server) registerClientRoutingRoutes(mux *http.ServeMux) {
 	s.route(mux, "GET /v1/admin/client-routing", s.handleClientRoutingGet, mtls.RolePanel)
 	s.route(mux, "PUT /v1/admin/client-routing", s.handleClientRoutingPut, mtls.RolePanel)
 	s.route(mux, "GET /v1/admin/client-routing/geo-tags", s.handleClientGeoTagsGet, mtls.RolePanel)
-	s.route(mux, "POST /v1/maintenance/geo-tags", s.handleClientGeoTagsPut, mtls.RoleCron)
+	s.route(mux, "POST /v1/admin/client-routing/issues", s.handleClientRoutingIssues, mtls.RolePanel)
 }
 
 func (s *Server) handleClientRoutingGet(w http.ResponseWriter, r *http.Request) {
@@ -54,15 +52,17 @@ func (s *Server) handleClientGeoTagsGet(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, tags)
 }
 
-func (s *Server) handleClientGeoTagsPut(w http.ResponseWriter, r *http.Request) {
-	var body clientroute.Tags
-	if !decodeJSON(w, r, &body, maxGeoTagsBody, true) {
+func (s *Server) handleClientRoutingIssues(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Rule clientroute.Rule `json:"rule"`
+	}
+	if !decodeBody(w, r, &body) {
 		return
 	}
-	changed, err := s.svc.PutClientGeoTags(r.Context(), body)
+	issues, err := s.svc.ClientRoutingIssues(r.Context(), body.Rule)
 	if err != nil {
 		s.writeServiceError(w, err, "client_routing")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"changed": changed})
+	writeJSON(w, http.StatusOK, issues)
 }

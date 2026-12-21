@@ -55,25 +55,33 @@ func (s *Service) ClientGeoTags(ctx context.Context) (*clientroute.Tags, error) 
 func cleanTags(in []string) []string {
 	out := []string{}
 	for _, v := range in {
-		if geoTagPattern.MatchString(v) && !slices.Contains(out, v) {
+		if geoTagPattern.MatchString(v) {
 			out = append(out, v)
 		}
 	}
 	slices.Sort(out)
-	return out
+	return slices.Compact(out)
 }
 
 func (s *Service) PutClientGeoTags(ctx context.Context, t clientroute.Tags) (bool, error) {
+	raw, changed, err := s.prepareClientTags(ctx, t)
+	if err != nil {
+		return false, err
+	}
+	return changed, s.store.PutClientGeoTags(ctx, raw)
+}
+
+func (s *Service) prepareClientTags(ctx context.Context, t clientroute.Tags) (json.RawMessage, bool, error) {
 	if len(t.Geosite) > maxGeoTags || len(t.Geoip) > maxGeoTags {
-		return false, fieldErr("tags", fmt.Sprintf("at most %d tags per list", maxGeoTags))
+		return nil, false, fieldErr("tags", fmt.Sprintf("at most %d tags per list", maxGeoTags))
 	}
 	next := clientroute.Tags{Release: t.Release, Geosite: cleanTags(t.Geosite), Geoip: cleanTags(t.Geoip), FetchedAt: time.Now().UTC()}
 	if len(next.Geosite) == 0 || len(next.Geoip) == 0 {
-		return false, fieldErr("tags", "geosite and geoip lists must not be empty")
+		return nil, false, fieldErr("tags", "geosite and geoip lists must not be empty")
 	}
 	prev, err := s.ClientGeoTags(ctx)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	listsChanged := prev == nil || !slices.Equal(prev.Geosite, next.Geosite) || !slices.Equal(prev.Geoip, next.Geoip)
 	changed := listsChanged || prev.Release != next.Release
@@ -82,14 +90,10 @@ func (s *Service) PutClientGeoTags(ctx context.Context, t clientroute.Tags) (boo
 		next.ChangedAt = prev.ChangedAt
 	}
 	raw, err := json.Marshal(next)
-	if err != nil {
-		return false, err
-	}
-	return changed, s.store.PutClientGeoTags(ctx, raw)
+	return raw, changed, err
 }
 
-func (s *Service) loadClientRouting(ctx context.Context) (store.ClientRouting, []clientroute.Rule, error) {
-	cr, err := s.store.GetClientRouting(ctx)
+func clientRules(cr store.ClientRouting, err error) (store.ClientRouting, []clientroute.Rule, error) {
 	if err != nil {
 		return cr, nil, err
 	}
@@ -128,26 +132,19 @@ func clientGeoConfig(cr store.ClientRouting, rules []clientroute.Rule) clientrou
 	return geo
 }
 
-func (s *Service) clientValidationTags(ctx context.Context, cr store.ClientRouting) (*clientroute.Tags, error) {
+func clientValidationTags(cr store.ClientRouting) *clientroute.Tags {
 	if cr.Geo == nil {
-		return cr.SRS, nil
+		return cr.SRS
 	}
-	catalogs, err := s.store.ActiveGeo(ctx, "client")
-	if err != nil {
-		return nil, err
-	}
-	return catalogs.ClientTags(), nil
+	return cr.Geo.ClientTags()
 }
 
 func (s *Service) ClientRoutingIssues(ctx context.Context, rule clientroute.Rule) ([]clientroute.Issue, error) {
-	cr, err := s.store.GetClientRouting(ctx)
+	cr, err := s.store.ClientRoutingAdmin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	tags, err := s.clientValidationTags(ctx, cr)
-	if err != nil {
-		return nil, err
-	}
+	tags := clientValidationTags(cr)
 	rules, err := clientroute.Validate([]clientroute.Rule{rule}, tags)
 	if err != nil {
 		return nil, geoWriteError(err)
@@ -156,14 +153,11 @@ func (s *Service) ClientRoutingIssues(ctx context.Context, rule clientroute.Rule
 }
 
 func (s *Service) GetClientRouting(ctx context.Context) (*ClientRoutingView, error) {
-	cr, rules, err := s.loadClientRouting(ctx)
+	cr, rules, err := clientRules(s.store.ClientRoutingAdmin(ctx))
 	if err != nil {
 		return nil, err
 	}
-	tags, err := s.clientValidationTags(ctx, cr)
-	if err != nil {
-		return nil, err
-	}
+	tags := clientValidationTags(cr)
 	geo := clientGeoConfig(cr, rules)
 	v := &ClientRoutingView{
 		Rules: rules, Revision: cr.Revision, UpdatedAt: cr.UpdatedAt,
@@ -232,7 +226,7 @@ func (s *Service) PutClientRouting(ctx context.Context, rules []clientroute.Rule
 }
 
 func (s *Service) clientRoutingFeed(ctx context.Context) (*ClientRoutingFeed, error) {
-	cr, rules, err := s.loadClientRouting(ctx)
+	cr, rules, err := clientRules(s.store.GetClientRouting(ctx))
 	if err != nil || len(rules) == 0 || cr.UpdatedAt == nil {
 		return nil, err
 	}

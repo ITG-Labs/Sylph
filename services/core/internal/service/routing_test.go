@@ -340,7 +340,7 @@ func TestSyncCarriesPlansAndGeo(t *testing.T) {
 	if _, err := svc.UpdateNode(ctx, n.ID, NodePatch{ProfileID: Optional[int64]{Set: true, Value: &p.ID}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.RequestGeoRefresh(ctx); err != nil {
+	if _, err := poolOf(svc).Exec(ctx, `UPDATE settings SET geo_generation=1`); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := svc.SyncNodeUsers(ctx, n.CertCN, 0, AgentCaps{PerInbound: true})

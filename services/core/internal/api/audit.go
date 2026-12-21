@@ -111,7 +111,7 @@ func (s *Server) servePanel(w http.ResponseWriter, r *http.Request, next http.Ha
 		return
 	}
 	ctx := context.WithValue(r.Context(), operatorKey, op)
-	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Pattern == "POST /v1/admin/client-routing/issues" {
 		next.ServeHTTP(w, r.WithContext(ctx))
 		return
 	}
@@ -135,7 +135,7 @@ func (s *Server) servePanel(w http.ResponseWriter, r *http.Request, next http.Ha
 	}
 	entry := store.AuditEntry{
 		PeerCN: clientCN(r), Operator: op, Method: r.Method, Route: r.Pattern, Path: r.URL.Path,
-		Entity: entity, EntityID: id, Action: action, Details: redact(captured.buf.Bytes()),
+		Entity: entity, EntityID: id, Action: action, Details: redact(captured.buf.Bytes(), entity),
 	}
 	if err := s.svc.RecordAudit(context.WithoutCancel(r.Context()), entry); err != nil {
 		s.log.Error("admin_audit_failed", "route", r.Pattern, "entity", entity, "id", id, "error", err.Error())
@@ -166,7 +166,7 @@ func routeParts(r *http.Request) (string, string, string) {
 	return entity, action, id
 }
 
-func redact(raw []byte) json.RawMessage {
+func redact(raw []byte, entity string) json.RawMessage {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil
 	}
@@ -175,6 +175,13 @@ func redact(raw []byte) json.RawMessage {
 	dec.UseNumber()
 	if err := dec.Decode(&v); err != nil {
 		return nil
+	}
+	if fields, ok := v.(map[string]any); ok && entity == "geo_source" {
+		for key := range fields {
+			if strings.EqualFold(key, "url") || strings.EqualFold(key, "sha256_url") {
+				fields[key] = "***"
+			}
+		}
 	}
 	out, err := json.Marshal(redactValue(v))
 	if err != nil {

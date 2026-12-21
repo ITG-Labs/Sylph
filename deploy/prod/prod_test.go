@@ -140,8 +140,14 @@ func TestGeoVolume(t *testing.T) {
 	compose := string(data)
 	core, perms := serviceBlock(t, compose, "core"), serviceBlock(t, compose, "perms")
 	if !strings.Contains(core, "    <<: *locked\n") || !strings.Contains(compose, "x-locked: &locked\n  read_only: true\n") ||
-		strings.Contains(core, "read_only: false") || !strings.Contains(core, "      - ./data/geo:/var/lib/sylph/geo\n") {
+		strings.Contains(core, "read_only: false") {
 		t.Error("core needs a writable geo bind mount under its read-only root")
+	}
+	for _, dir := range []string{"/var/lib/sylph/geo", "/srv/catalog"} {
+		resolved := strings.ReplaceAll(core, "${SYLPH_GEO_DIR:-/var/lib/sylph/geo}", dir)
+		if !strings.Contains(resolved, "      SYLPH_GEO_DIR: "+dir+"\n") || !strings.Contains(resolved, "      - ./data/geo:"+dir+"\n") {
+			t.Errorf("missing writable mount for SYLPH_GEO_DIR=%s", dir)
+		}
 	}
 	if !strings.Contains(core, "      perms:\n        condition: service_completed_successfully") ||
 		!strings.Contains(perms, "      - ./data/geo:/geo\n") || !strings.Contains(perms, "chown -R 65532:65532 /geo") ||
