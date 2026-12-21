@@ -75,6 +75,11 @@ func Issues(r Rule) []Issue {
 	return IssuesFor(r, GeoConfig{})
 }
 
+func usesCustomGeo(r Rule, geo GeoConfig) bool {
+	return geo.GeositeURL != GeositeURL && hasPrefix(r.Domain, "geosite:") ||
+		geo.GeoipURL != GeoipURL && hasPrefix(r.IP, "geoip:")
+}
+
 func IssuesFor(r Rule, geo GeoConfig) []Issue {
 	if r.Disabled {
 		return nil
@@ -82,6 +87,9 @@ func IssuesFor(r Rule, geo GeoConfig) []Issue {
 	geo = geo.withDefaults()
 	var out []Issue
 	for _, c := range Clients {
+		if c == ITGRay && usesCustomGeo(r, geo) {
+			out = append(out, Issue{Client: c, Reason: "srs_source"})
+		}
 		if issue, ok := issueOf(r, c, geo); ok {
 			out = append(out, issue)
 		}
@@ -121,8 +129,7 @@ func issueOf(r Rule, c Client, geo GeoConfig) (Issue, bool) {
 			return skip("domain_format")
 		}
 	case ITGRay:
-		site, ip := hasPrefix(r.Domain, "geosite:"), hasPrefix(r.IP, "geoip:")
-		if !site && !ip {
+		if !hasPrefix(r.Domain, "geosite:") && !hasPrefix(r.IP, "geoip:") {
 			return Issue{}, false
 		}
 		if geo.SRSStatus == SRSUnavailable {
@@ -135,9 +142,6 @@ func issueOf(r Rule, c Client, geo GeoConfig) (Issue, bool) {
 		}
 		if geo.SRSStatus == SRSStale {
 			return Issue{Client: c, Reason: "srs_stale"}, true
-		}
-		if site && geo.GeositeURL != GeositeURL || ip && geo.GeoipURL != GeoipURL {
-			return Issue{Client: c, Reason: "srs_source"}, true
 		}
 	}
 	return Issue{}, false

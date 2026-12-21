@@ -128,6 +128,37 @@ func TestClientGeoIssuesAndDelivery(t *testing.T) {
 	}
 }
 
+func TestClientGeoSourceAndSRS(t *testing.T) {
+	const custom = "https://db.example/custom.dat"
+	site := Rule{Domain: []string{"domain:also.ru", "geosite:google", "geosite:google"}}
+	ip := Rule{IP: []string{"geoip:ru", "geoip:de"}}
+	source := Issue{Client: ITGRay, Reason: "srs_source"}
+	stale := Issue{Client: ITGRay, Reason: "srs_stale"}
+	unavailable := Issue{Client: ITGRay, Reason: "srs_unavailable"}
+	missing := Issue{Client: ITGRay, Skip: true, Reason: "srs_missing"}
+	for _, tc := range []struct {
+		name string
+		rule Rule
+		geo  GeoConfig
+		want []Issue
+	}{
+		{"custom stale", site, GeoConfig{GeositeURL: custom, SRSStatus: "stale"}, []Issue{source, stale}},
+		{"custom unavailable", ip, GeoConfig{GeoipURL: custom, SRSStatus: "unavailable"}, []Issue{source, unavailable}},
+		{"custom missing", ip, GeoConfig{GeoipURL: custom, SRSStatus: "loaded", MissingSRS: []string{"geoip:ru", "geoip:de"}}, []Issue{source, missing}},
+		{"other site", ip, GeoConfig{GeositeURL: custom, SRSStatus: "stale"}, []Issue{stale}},
+		{"other ip", site, GeoConfig{GeoipURL: custom, SRSStatus: "unavailable"}, []Issue{unavailable}},
+		{"literal", Rule{Domain: []string{"domain:also.ru"}}, GeoConfig{GeositeURL: custom, SRSStatus: "stale"}, nil},
+		{"disabled", Rule{Disabled: true, Domain: site.Domain}, GeoConfig{GeositeURL: custom, SRSStatus: "unavailable"}, nil},
+		{"legacy", site, GeoConfig{}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IssuesFor(tc.rule, tc.geo); !slices.Equal(got, tc.want) {
+				t.Fatalf("issues = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestIssuesCategoryFormat(t *testing.T) {
 	issues := Issues(Rule{Action: ActionDirect, Domain: []string{"geosite:a.b"}})
 	if len(issues) != 1 || issues[0] != (Issue{Client: SimpleXray, Skip: true, Reason: "category_format"}) {

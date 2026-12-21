@@ -140,6 +140,10 @@ func TestClientGeoMatrix(t *testing.T) {
 		}
 	})
 	t.Run("ITGRay", func(t *testing.T) {
+		want := []Issue{{Client: ITGRay, Reason: "srs_source"}, {Client: ITGRay, Skip: true, Reason: "srs_missing"}}
+		if got := IssuesFor(in.Rules[0].Rule, in.Geo); !slices.Equal(got, want) {
+			t.Errorf("mixed rule: %+v", got)
+		}
 		rules := checkITGRay(t, mustRender(t, ITGRay, in)).Groups[0].Rules
 		if len(rules) != 2 || rules[0].Name != "ip" || rules[1].Name != "exact" {
 			t.Fatalf("ITG Ray = %+v", rules)

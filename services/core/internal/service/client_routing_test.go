@@ -174,6 +174,11 @@ func TestClientGeoFeed(t *testing.T) {
 		!slices.Contains(stale.Issues[1], clientroute.Issue{Client: "itgray", Reason: "srs_stale"}) {
 		t.Fatalf("last successful list: %+v %v", stale, err)
 	}
+	want := []clientroute.Issue{{Client: "itgray", Reason: "srs_source"}, {Client: "itgray", Skip: true, Reason: "srs_missing"}}
+	draft, err := s.ClientRoutingIssues(ctx, v.Rules[0])
+	if err != nil || !slices.Equal(draft, want) || !slices.Equal(stale.Issues[0], want) || len(stale.Issues[1]) != 1 || len(stale.Issues[2]) != 0 {
+		t.Fatalf("custom source: draft=%+v saved=%+v err=%v", draft, stale.Issues, err)
+	}
 	feed := f.view(t, "hw-1").ClientRouting
 	if feed == nil || len(feed.Rules) != 2 || feed.UpdatedAt.Unix() <= v.UpdatedAt.Unix() {
 		t.Fatalf("same SHA replacement: %+v", feed)
