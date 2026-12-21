@@ -82,6 +82,12 @@ function SourceStatus({ source: s, busy }: { source: GeoSource; busy: boolean })
 
 type OpenDialog = (action: SourceAction, trigger: HTMLButtonElement | null) => void
 
+function cardCaption(source: GeoSource, duplicate: boolean) {
+  const base = source.label.trim().replace(/\s+/g, " ")
+  const label = duplicate && base !== source.name ? `${base} (${source.name})` : base
+  return { label, title: sourceTitle({ kind: source.kind, label }) }
+}
+
 function SourceCard({ source: s, duplicate, selected, busy, frozen, choose, open }: {
   source: GeoSource
   duplicate: boolean
@@ -96,8 +102,7 @@ function SourceCard({ source: s, duplicate, selected, busy, frozen, choose, open
   const categories = useGeoCategories(s.id, s.revision)
   const count = categories.data?.revision === s.revision ? categories.data.categories.length : undefined
   const Icon = s.kind === "ip" ? Network : Globe2
-  const suffix = duplicate && s.name !== s.label ? ` (${s.name})` : ""
-  const title = sourceTitle(s) + suffix
+  const { label, title } = cardCaption(s, duplicate)
   const show = (kind: Exclude<SourceAction["kind"], "add">) => {
     openingDialog.current = true
     open({ kind, source: s }, trigger.current)
@@ -113,7 +118,7 @@ function SourceCard({ source: s, duplicate, selected, busy, frozen, choose, open
           </span>
           <span className="min-w-0 flex-1">
             <span className="block font-semibold tracking-tight">{geoKinds[s.kind]}</span>
-            <span className={cn("block text-xs text-muted-foreground sm:text-sm", duplicate ? "[overflow-wrap:anywhere]" : "truncate")} title={s.label}>{s.label}{suffix}</span>
+            <span className={cn("block text-xs text-muted-foreground sm:text-sm", duplicate ? "[overflow-wrap:anywhere]" : "truncate")} title={label}>{label}</span>
           </span>
           <span className="hidden sm:flex"><SourceStatus source={s} busy={busy} /></span>
         </span>
@@ -164,12 +169,21 @@ export function GeoSourcesSection({ catalog, selected, choose, open }: {
 }) {
   const jobs = useGeoJobs()
   const duplicates = useMemo(() => {
-    const seen = new Set<string>()
-    const repeated = new Set<string>()
+    const byTitle = new Map<string, GeoSource>()
+    const repeated = new Set<GeoSource>()
     for (const source of catalog.sources) {
-      const title = sourceTitle(source)
-      if (seen.has(title)) repeated.add(title)
-      seen.add(title)
+      const { title } = cardCaption(source, false)
+      const first = byTitle.get(title)
+      if (first) {
+        repeated.add(first)
+        repeated.add(source)
+      } else {
+        byTitle.set(title, source)
+      }
+    }
+    for (const source of repeated) {
+      const collision = byTitle.get(cardCaption(source, true).title)
+      if (collision) repeated.add(collision)
     }
     return repeated
   }, [catalog.sources])
@@ -178,7 +192,7 @@ export function GeoSourcesSection({ catalog, selected, choose, open }: {
       <CatalogNotices catalog={catalog} />
       <div className="grid grid-cols-2 gap-2 sm:gap-4">
         {catalog.sources.map((s) => (
-          <SourceCard key={s.id} source={s} duplicate={duplicates.has(sourceTitle(s))} selected={selected === s.id} choose={() => choose(s.id)} open={open}
+          <SourceCard key={s.id} source={s} duplicate={duplicates.has(s)} selected={selected === s.id} choose={() => choose(s.id)} open={open}
             frozen={!catalog.ready || !s.ready} busy={geoBusy(s) || jobs.some((j) => j.id === s.id)} />
         ))}
       </div>

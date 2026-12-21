@@ -104,6 +104,40 @@ it("shows distinct keys on same-kind namesakes and their action buttons, even fo
   expect(await screen.findByText("Источник · backup")).toBeTruthy()
 })
 
+it("keeps card and menu labels distinct when literal names match a chain of generated titles", async () => {
+  const server = catalog()
+  server.sources.push(
+    { ...source(6, "custom"), name: "archive", label: "Extra (backup) (mirror)" },
+    { ...source(9, "custom"), name: "copy", label: "Extra   (custom)" },
+    { ...source(7, "custom"), name: "mirror", label: "Extra (backup)" },
+    { ...source(8, "custom"), name: "backup" },
+  )
+  const qc = setup(server)
+  await check("geoip:ru")
+  const expectSource = (label: string) => {
+    const title = `GeoIP · ${label}`
+    expect(within(button(title)).getByText(label)).toBeTruthy()
+    expect(button(`Действия ${title}`)).toBeTruthy()
+  }
+  expectSource("runetfreedom")
+  expectSource("Extra (custom)")
+  expectSource("Extra (custom) (copy)")
+  expectSource("Extra (backup)")
+  expectSource("Extra (backup) (mirror)")
+  expectSource("Extra (backup) (mirror) (archive)")
+  fireEvent.click((await menu("GeoIP · Extra (backup) (mirror)")).getByText("Сведения"))
+  expect(await screen.findByText("Источник · mirror")).toBeTruthy()
+  fireEvent.click(button("Закрыть"))
+
+  server.sources.pop()
+  await act(() => qc.invalidateQueries({ queryKey: ["geo-catalog", "server"] }))
+  await screen.findByRole("button", { name: "GeoIP · Extra" })
+  expectSource("Extra")
+  expectSource("Extra (custom)")
+  expectSource("Extra (backup)")
+  expectSource("Extra (backup) (mirror)")
+})
+
 it("keeps standard titles concise and never repeats a key that is already the label", async () => {
   const server = catalog()
   server.sources[2].label = "custom"
