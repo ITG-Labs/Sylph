@@ -62,11 +62,16 @@ func (s *Service) SyncNodeUsers(ctx context.Context, nodeCN string, knownVersion
 	if err != nil {
 		return nil, err
 	}
-	changed := node.AgentCaps != caps
-	if err := s.store.TouchNodeSync(ctx, node.ID, caps); err != nil {
-		return nil, err
+	full := node.AgentCaps != caps
+	if node.GeoV2 != caps.GeoV2 {
+		if err := s.store.RegisterNodeGeo(ctx, node.ID, caps.GeoV2); err != nil {
+			return nil, err
+		}
+		node, err = s.store.NodeSync(ctx, nodeCN)
+		if err != nil {
+			return nil, err
+		}
 	}
-	node.AgentCaps = caps
 	if !node.GeoActive && s.store.ManagedGeo() {
 		active, err := s.store.TryActivateGeo(ctx, "server")
 		if err != nil {
@@ -80,30 +85,41 @@ func (s *Service) SyncNodeUsers(ctx context.Context, nodeCN string, knownVersion
 		}
 	}
 	for range 3 {
-		if node.AgentCaps != caps {
+		if node.GeoV2 != caps.GeoV2 {
 			return nil, store.ErrConflict
 		}
 		if node.GeoActive && node.ProfileID != 0 && !caps.GeoV2 {
 			return nil, store.ErrGeoAgent
 		}
-		if !changed && node.UsersVersion == knownVersion {
-			return &SyncResponse{Version: node.UsersVersion}, nil
+		resp := &SyncResponse{Version: node.UsersVersion}
+		var buildErr error
+		full = full || node.AgentCaps != caps || node.UsersVersion != knownVersion
+		if full {
+			resp, buildErr = s.syncResponse(ctx, node, caps)
 		}
-		resp, buildErr := s.syncResponse(ctx, node)
+		if buildErr == nil {
+			confirmed, err := s.store.ConfirmNodeSync(ctx, nodeCN, node, caps)
+			if err != nil {
+				return nil, err
+			}
+			if confirmed {
+				return resp, nil
+			}
+		}
 		current, err := s.store.NodeSync(ctx, nodeCN)
 		if err != nil {
 			return nil, err
 		}
-		if current == node {
-			return resp, buildErr
+		if buildErr != nil && current == node {
+			return nil, buildErr
 		}
 		node = current
 	}
 	return nil, store.ErrConflict
 }
 
-func (s *Service) syncResponse(ctx context.Context, node store.NodeSyncState) (*SyncResponse, error) {
-	perInbound := node.PerInbound
+func (s *Service) syncResponse(ctx context.Context, node store.NodeSyncState, caps AgentCaps) (*SyncResponse, error) {
+	perInbound := caps.PerInbound
 	list := s.store.ListNodeKeysLegacy
 	if perInbound {
 		list = s.store.ListNodeKeys
@@ -130,7 +146,7 @@ func (s *Service) syncResponse(ctx context.Context, node store.NodeSyncState) (*
 		if err != nil {
 			return nil, err
 		}
-		if spec.Transport != inbound.TransportTCP && !node.XHTTP {
+		if spec.Transport != inbound.TransportTCP && !caps.XHTTP {
 			continue
 		}
 		inbounds = append(inbounds, SyncInbound{

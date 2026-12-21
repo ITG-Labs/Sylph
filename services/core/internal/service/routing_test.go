@@ -472,6 +472,128 @@ func TestGeoConcurrentPublication(t *testing.T) {
 	}
 }
 
+func TestGeoKnownVersionWaitsForAssignment(t *testing.T) {
+	s := setupService(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	n, _ := realityNode(t, s, "entry")
+	p := geoProfile(t, s, "mixed")
+	caps := AgentCaps{GeoV2: true}
+	if err := s.store.TouchNodeSync(ctx, n.ID, caps); err != nil {
+		t.Fatal(err)
+	}
+	initialGeo(t, s, true)
+	assigned, err := s.UpdateNode(ctx, n.ID, NodePatch{ProfileID: Optional[int64]{Set: true, Value: &p.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := poolOf(s)
+	gate, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Rollback(ctx)
+	var version int64
+	if err := gate.QueryRow(ctx, `UPDATE nodes SET profile_id=NULL WHERE id=$1 RETURNING users_version`, n.ID).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	var resp *SyncResponse
+	go func() {
+		var syncErr error
+		resp, syncErr = s.SyncNodeUsers(ctx, n.CertCN, assigned.UsersVersion, caps)
+		done <- syncErr
+	}()
+	for {
+		var blocked bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))`, gate.Conn().PgConn().PID()).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := gate.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if resp.Version != version || resp.Users == nil || resp.Routing != nil || resp.Geo != nil {
+		t.Fatalf("got %+v after unassignment, want full version %d replacing %d", resp, version, assigned.UsersVersion)
+	}
+}
+
+func TestGeoCapabilityRetryAfterFailure(t *testing.T) {
+	ctx := t.Context()
+	s := setupService(t)
+	n, _ := realityNode(t, s, "retry")
+	p := geoProfile(t, s, "mixed")
+	assigned, err := s.UpdateNode(ctx, n.ID, NodePatch{ProfileID: Optional[int64]{Set: true, Value: &p.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps := AgentCaps{GeoV2: true}
+	breakProfile := func() func() {
+		t.Helper()
+		row, err := s.store.GetProfile(ctx, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := poolOf(s).Exec(ctx, `UPDATE routing_profiles SET doc='{"outbounds":1}' WHERE id=$1`, p.ID); err != nil {
+			t.Fatal(err)
+		}
+		return func() {
+			if _, err := poolOf(s).Exec(ctx, `UPDATE routing_profiles SET doc=$2 WHERE id=$1`, p.ID, row.Doc); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	retry := func(version int64) int64 {
+		t.Helper()
+		heal := breakProfile()
+		before, err := s.store.GetNode(ctx, n.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp, err := s.SyncNodeUsers(ctx, n.CertCN, version, caps); err == nil || resp != nil {
+			t.Fatalf("broken profile sync: %+v %v", resp, err)
+		}
+		failed, err := s.store.GetNode(ctx, n.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(failed.LastSyncAt, before.LastSyncAt) || !failed.AgentGeoV2 ||
+			failed.AgentPerInbound != before.AgentPerInbound || failed.AgentXHTTP != before.AgentXHTTP {
+			t.Errorf("failure marked as success: last_sync_at %v -> %v, geo=%v xhttp=%v per_inbound=%v", before.LastSyncAt, failed.LastSyncAt, failed.AgentGeoV2, failed.AgentXHTTP, failed.AgentPerInbound)
+		}
+		heal()
+		resp, err := s.SyncNodeUsers(ctx, n.CertCN, version, caps)
+		if err != nil || resp.Users == nil || resp.Routing == nil {
+			t.Errorf("retry after capability change returned %+v %v", resp, err)
+			return version
+		}
+		ok, err := s.store.GetNode(ctx, n.ID)
+		if err != nil || ok.LastSyncAt == nil || ok.AgentPerInbound != caps.PerInbound || ok.AgentXHTTP != caps.XHTTP || ok.UsersVersion != resp.Version {
+			t.Fatalf("retry was not recorded: %+v %v", ok, err)
+		}
+		return resp.Version
+	}
+	version := retry(assigned.UsersVersion)
+	caps.PerInbound = true
+	if got := retry(version); got != version {
+		t.Fatalf("per-inbound sync changed version %d -> %d", version, got)
+	}
+	caps.XHTTP = true
+	if got := retry(version); got != version {
+		t.Fatalf("XHTTP sync changed version %d -> %d", version, got)
+	}
+	if resp, err := s.SyncNodeUsers(ctx, n.CertCN, version, caps); err != nil || resp.Users != nil {
+		t.Fatalf("successful retry did not restore short sync: %+v %v", resp, err)
+	}
+}
+
 func TestGeoNodeStatus(t *testing.T) {
 	s := NewService(nil, nil)
 	now := time.Now()

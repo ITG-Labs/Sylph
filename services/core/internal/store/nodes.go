@@ -236,6 +236,22 @@ func (s *Store) NodeSync(ctx context.Context, cn string) (NodeSyncState, error) 
 	return n, err
 }
 
+func (s *Store) RegisterNodeGeo(ctx context.Context, id int64, capable bool) error {
+	_, err := s.pool.Exec(ctx, `UPDATE nodes SET agent_geo_v2=$2,users_version=next_users_version(users_version)
+		WHERE id=$1 AND agent_geo_v2<>$2`, id, capable)
+	return err
+}
+
+func (s *Store) ConfirmNodeSync(ctx context.Context, cn string, n NodeSyncState, caps AgentCaps) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE nodes SET last_sync_at=clock_timestamp(),agent_per_inbound=$1,agent_xhttp=$2
+		WHERE id=$3 AND cert_cn=$4 AND users_version=$5 AND coalesce(profile_id,0)=$6
+		AND agent_geo_v2=$7 AND agent_per_inbound=$8 AND agent_xhttp=$9
+		AND (SELECT activated_at IS NOT NULL FROM geo_scopes WHERE scope='server')=$10`,
+		caps.PerInbound, caps.XHTTP, n.ID, cn, n.UsersVersion, n.ProfileID,
+		n.GeoV2, n.PerInbound, n.XHTTP, n.GeoActive)
+	return tag.RowsAffected() == 1, err
+}
+
 type GeoFile struct {
 	Name   string
 	Kind   string

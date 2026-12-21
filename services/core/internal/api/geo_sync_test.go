@@ -176,20 +176,38 @@ func TestGeoCapabilities(t *testing.T) {
 	if raw := sync(version, true, 200); strings.Contains(raw, `"geo"`) || strings.Contains(raw, `"users":[]`) {
 		t.Fatalf("unchanged sync: %s", raw)
 	}
-	for range 2 {
-		if raw := sync(version, false, 409); strings.Contains(raw, `"routing"`) || strings.Contains(raw, `"geo"`) {
+	before, err := e.svc.GetNodeByCN(ctx, a.CertCN)
+	if err != nil || before.LastSyncAt == nil {
+		t.Fatalf("last successful sync: %+v %v", before, err)
+	}
+	downgrade := func(known int64) {
+		t.Helper()
+		if raw := sync(known, false, 409); strings.Contains(raw, `"routing"`) || strings.Contains(raw, `"geo"`) {
 			t.Fatalf("downgrade overwrote assignment: %s", raw)
 		}
 	}
+	downgrade(version)
 	current, err := e.svc.GetNodeByCN(ctx, a.CertCN)
 	if err != nil || current.AgentGeoV2 || current.ProfileID == nil || *current.ProfileID != *a.ProfileID {
 		t.Fatalf("downgrade: %+v %v", current, err)
 	}
+	if current.LastSyncAt == nil || !current.LastSyncAt.Equal(*before.LastSyncAt) {
+		t.Fatalf("409 advanced last successful sync: %v -> %v", before.LastSyncAt, current.LastSyncAt)
+	}
+	downgrade(current.UsersVersion)
+	again, err := e.svc.GetNodeByCN(ctx, a.CertCN)
+	if err != nil || again.UsersVersion != current.UsersVersion || again.LastSyncAt == nil || !again.LastSyncAt.Equal(*before.LastSyncAt) {
+		t.Fatalf("repeat downgrade changed version or sync time: %+v %v", again, err)
+	}
 	if status, _ := do(t, c, "GET", e.ts.URL+"/v1/sync/geo/"+shas["server/geoip"], "", nil); status != 404 {
 		t.Fatalf("downgraded agent download: %d", status)
 	}
-	if got := full(version); got != version {
-		t.Fatalf("upgrade changed version %d -> %d", version, got)
+	upgraded := full(current.UsersVersion)
+	if upgraded <= current.UsersVersion {
+		t.Fatalf("geo capability change did not invalidate version %d", current.UsersVersion)
+	}
+	if raw := sync(upgraded, true, 200); strings.Contains(raw, `"geo"`) || strings.Contains(raw, `"users":[]`) {
+		t.Fatalf("unchanged sync after upgrade: %s", raw)
 	}
 	b, err := e.svc.GetNodeByCN(ctx, "node-b")
 	if err != nil {
