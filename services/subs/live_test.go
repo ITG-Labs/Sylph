@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -51,7 +53,7 @@ func TestSubsLive(t *testing.T) {
 		t.Skip("SYLPH_TEST_SUBS not set, run make test-subs")
 	}
 	env := &liveEnv{
-		panel:  livePanel(t),
+		panel:  livePanel(t, ""),
 		subs:   os.Getenv("SYLPH_E2E_SUBS"),
 		node:   os.Getenv("SYLPH_E2E_NODE"),
 		target: "http://" + os.Getenv("SYLPH_E2E_TARGET") + "/",
@@ -211,9 +213,39 @@ rules:
 		env.waitTraffic(t, linksUser)
 	})
 
+	server := liveGeoCatalog(t, "server")
+	client := liveGeoCatalog(t, "client")
+	t.Run("Incy subscription drops the whole block rule after client category loss", func(t *testing.T) {
+		const path = "/v1/admin/client-routing"
+		var routing struct {
+			Revision int64
+			Rules    []liveRuleState
+		}
+		env.call(t, http.MethodGet, path, nil, &routing)
+		env.call(t, http.MethodPut, path, map[string]any{"revision": routing.Revision, "rules": []any{
+			map[string]any{"name": "block", "action": "block", "ip": []string{"geoip:ru", "192.0.2.1"}},
+			map[string]any{"name": "direct", "action": "direct", "domain": []string{"domain:direct.example"}},
+			map[string]any{"name": "proxy", "action": "proxy", "domain": []string{"geosite:ru"}},
+		}}, &routing)
+		before := env.importIncy(t, linksUser)
+		if !slices.Equal(before.BlockIP, []string{"geoip:ru", "192.0.2.1"}) || before.GeoIPURL != client["geoip"].URL || before.LastUpdated <= 0 {
+			t.Fatalf("initial block = %v, URL = %s", before.BlockIP, before.GeoIPURL)
+		}
+		env.replaceGeoIP(t, client["geoip"])
+		revision := routing.Revision
+		env.call(t, http.MethodGet, path, nil, &routing)
+		if routing.Revision <= revision || len(routing.Rules) != 3 || !routing.Rules[0].Disabled || routing.Rules[0].Reason != "missing_geo" {
+			t.Fatalf("client rules after category loss: %+v", routing)
+		}
+		after := env.importIncy(t, linksUser)
+		if len(after.BlockIP) != 0 || after.GeoIPURL != replacementIP || after.LastUpdated <= before.LastUpdated {
+			t.Fatalf("subscription after category loss: %+v", after)
+		}
+	})
+
 	t.Run("a plan rule sends traffic out through the second node", func(t *testing.T) {
 		exitAddr := os.Getenv("SYLPH_E2E_NODE2")
-		var exitGroup, exit, profile, other struct {
+		var exitGroup, exit, profile, exitProfile, other struct {
 			ID int64 `json:"id"`
 		}
 		env.call(t, http.MethodPost, "/v1/admin/groups", map[string]any{"name": "Выход"}, &exitGroup)
@@ -224,14 +256,34 @@ rules:
 		env.call(t, http.MethodPost, "/v1/admin/plans", map[string]any{"name": "Без выхода", "price_rub": 149, "period_days": 30, "location_group_id": group.ID}, &other)
 		cascaded := env.user(t, 1005, plan.ID)
 		direct := env.user(t, 1006, other.ID)
+		env.call(t, http.MethodPost, "/v1/admin/profiles", map[string]any{"name": "Выход", "doc": map[string]any{
+			"outbounds": []any{map[string]any{"tag": "direct", "kind": "direct"}, map[string]any{"tag": "block", "kind": "block"}},
+			"rules":     []any{map[string]any{"domain": []string{"geosite:ru"}, "to": "block"}},
+			"default":   "direct",
+		}}, &exitProfile)
 		env.call(t, http.MethodPost, "/v1/admin/profiles", map[string]any{"name": "Через выход", "doc": map[string]any{
 			"outbounds": []any{
 				map[string]any{"tag": "direct", "kind": "direct", "direct": map[string]any{"ip": "auto"}},
+				map[string]any{"tag": "block", "kind": "block"},
 				map[string]any{"tag": "exit", "kind": "cascade", "cascade": map[string]any{"node_id": exit.ID}},
 			},
-			"rules":   []any{map[string]any{"plans": []int64{plan.ID}, "to": "exit"}},
+			"rules":   []any{map[string]any{"ip": []string{"geoip:ru"}, "to": "block"}, map[string]any{"plans": []int64{plan.ID}, "to": "exit"}},
 			"default": "direct",
 		}}, &profile)
+		liveEventually(t, 60*time.Second, "exit supports managed geo", func() error {
+			var nodes []struct {
+				ID         int64
+				Compatible bool `json:"agent_geo_v2"`
+			}
+			env.call(t, http.MethodGet, "/v1/admin/nodes", nil, &nodes)
+			for _, n := range nodes {
+				if n.ID == exit.ID && n.Compatible {
+					return nil
+				}
+			}
+			return errors.New("exit has not synced")
+		})
+		env.call(t, http.MethodPatch, fmt.Sprintf("/v1/admin/nodes/%d", exit.ID), map[string]any{"profile_id": exitProfile.ID}, nil)
 		env.call(t, http.MethodPatch, fmt.Sprintf("/v1/admin/nodes/%d", node.ID), map[string]any{"profile_id": profile.ID}, nil)
 		viaCascade := startMihomo(t, []byte(base64Mihomo(env, cascaded, 7892)), 7892)
 		viaDirect := startMihomo(t, []byte(base64Mihomo(env, direct, 7893)), 7893)
@@ -241,18 +293,132 @@ rules:
 		liveEventually(t, 30*time.Second, "a user of another plan still leaves through the first node", func() error {
 			return env.sourceIs(viaDirect, env.node)
 		})
+		t.Run("separate profiles apply only their own SHA and isolate server category loss", func(t *testing.T) {
+			env.waitGeo(t, node.ID, profile.ID, server["geoip"])
+			env.waitGeo(t, exit.ID, exitProfile.ID, server["geosite"])
+			env.replaceGeoIP(t, server["geoip"])
+			var saved struct {
+				Doc struct {
+					Rules []liveRuleState
+				}
+			}
+			env.call(t, http.MethodGet, fmt.Sprintf("/v1/admin/profiles/%d", profile.ID), nil, &saved)
+			rules := saved.Doc.Rules
+			if len(rules) != 2 || !rules[0].Disabled || rules[0].Reason != "missing_geo" || rules[1].Disabled {
+				t.Fatalf("server rules after category loss: %+v", rules)
+			}
+			env.waitGeo(t, node.ID, profile.ID, liveGeoSource{})
+			env.waitGeo(t, exit.ID, exitProfile.ID, server["geosite"])
+			liveEventually(t, 30*time.Second, "cascade after category loss", func() error { return env.sourceIs(viaCascade, exitAddr) })
+		})
+	})
+}
+
+type liveGeoSource struct {
+	ID, Revision      int64
+	Name, SHA256, URL string
+}
+
+type liveRuleState struct {
+	Disabled bool
+	Reason   string `json:"disabled_reason"`
+}
+
+func liveGeoCatalog(t *testing.T, scope string) map[string]liveGeoSource {
+	t.Helper()
+	api := livePanel(t, "?scope="+url.QueryEscape(scope))
+	sources := map[string]liveGeoSource{}
+	liveEventually(t, 30*time.Second, scope+" geo activation", func() error {
+		var list struct {
+			Ready   bool
+			Sources []liveGeoSource
+			SRS     struct{ Status string }
+		}
+		if err := api.Do(t.Context(), http.MethodGet, "/v1/admin/geo-sources", nil, &list); err != nil {
+			return err
+		}
+		if !list.Ready || scope == "client" && list.SRS.Status != "loaded" {
+			return fmt.Errorf("ready = %v, SRS = %s", list.Ready, list.SRS.Status)
+		}
+		for _, src := range list.Sources {
+			sources[src.Name] = src
+		}
+		return nil
+	})
+	if len(sources["geoip"].SHA256) != 64 || len(sources["geosite"].SHA256) != 64 {
+		t.Fatal("incomplete geo catalog")
+	}
+	return sources
+}
+
+const replacementIP = "https://github.com/fixtures/geoip.dat"
+
+func (e *liveEnv) replaceGeoIP(t *testing.T, source liveGeoSource) {
+	t.Helper()
+	path := fmt.Sprintf("/v1/admin/geo-sources/%d", source.ID)
+	e.call(t, http.MethodPatch, path, map[string]any{"revision": source.Revision, "url": replacementIP, "sha256_url": replacementIP + ".sha256sum"}, nil)
+	liveEventually(t, 30*time.Second, "replacement published", func() error {
+		var current liveGeoSource
+		e.call(t, http.MethodGet, path, nil, &current)
+		if current.Revision <= source.Revision || current.URL != replacementIP || current.SHA256 == source.SHA256 {
+			return fmt.Errorf("source %d still at revision %d", source.ID, current.Revision)
+		}
+		return nil
+	})
+}
+
+func (e *liveEnv) waitGeo(t *testing.T, node, profile int64, source liveGeoSource) {
+	t.Helper()
+	liveEventually(t, 60*time.Second, "managed geo heartbeat", func() error {
 		var nodes []struct {
-			ID           int64   `json:"id"`
+			ID           int64
+			Profile      int64   `json:"profile_id"`
 			ConfigError  *string `json:"config_error"`
 			RoutingError *string `json:"routing_error"`
+			Geo          map[string]struct {
+				Applied string `json:"applied_sha256"`
+				Error   string
+			} `json:"geo_status"`
 		}
-		env.call(t, http.MethodGet, "/v1/admin/nodes", nil, &nodes)
+		e.call(t, http.MethodGet, "/v1/admin/nodes", nil, &nodes)
 		for _, n := range nodes {
-			if n.ConfigError != nil || n.RoutingError != nil {
-				t.Fatalf("node %d: config_error %v, routing_error %v", n.ID, n.ConfigError, n.RoutingError)
+			if n.ID != node {
+				continue
 			}
+			st := n.Geo[source.Name]
+			matches := len(n.Geo) == 1 && st.Applied == source.SHA256 && st.Error == ""
+			if source.Name == "" {
+				matches = len(n.Geo) == 0
+			}
+			if n.Profile == profile && n.ConfigError == nil && n.RoutingError == nil && matches {
+				return nil
+			}
+			return fmt.Errorf("node %d: profile %d, geo = %+v", node, n.Profile, n.Geo)
 		}
+		return fmt.Errorf("no node %d", node)
 	})
+}
+
+type liveIncy struct {
+	GeoIPURL                         string
+	LastUpdated                      int64 `json:"LastUpdated,string"`
+	BlockIP, DirectSites, ProxySites []string
+}
+
+func (e *liveEnv) importIncy(t *testing.T, u liveUser) liveIncy {
+	t.Helper()
+	code, headers, body := e.fetch(t, "/"+u.SubToken, map[string]string{"User-Agent": "INCY/1"})
+	links, err := base64.StdEncoding.DecodeString(string(body))
+	encoded, ok := strings.CutPrefix(headers.Get("Routing"), "incy://routing/onadd/")
+	if code != http.StatusOK || !ok || err != nil || !bytes.HasPrefix(links, []byte("vless://")) || !bytes.Contains(links, []byte("@"+e.node+":443")) {
+		t.Fatalf("invalid Incy subscription: status %d, routing present = %v", code, ok)
+	}
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	var p liveIncy
+	if err != nil || json.Unmarshal(raw, &p) != nil || !slices.Equal(p.DirectSites, []string{"direct.example"}) || !slices.Equal(p.ProxySites, []string{"geosite:ru"}) {
+		t.Fatal("Incy routing lost direct or proxy settings")
+	}
+	return p
 }
 
 func base64Mihomo(e *liveEnv, u liveUser, port int) string {
@@ -348,7 +514,7 @@ func (e *liveEnv) waitOnline(t *testing.T, u liveUser, proxy *url.URL) {
 	})
 }
 
-func livePanel(t *testing.T) *apiclient.Client {
+func livePanel(t *testing.T, query string) *apiclient.Client {
 	t.Helper()
 	read := func(key string) []byte {
 		b, err := os.ReadFile(os.Getenv(key))
@@ -363,7 +529,7 @@ func livePanel(t *testing.T) *apiclient.Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	api, err := apiclient.New("e2e", os.Getenv("SYLPH_E2E_CORE"), tlsCfg, logging.NewWithWriter("e2e", "error", io.Discard))
+	api, err := apiclient.New("e2e", os.Getenv("SYLPH_E2E_CORE")+query, tlsCfg, logging.NewWithWriter("e2e", "error", io.Discard))
 	if err != nil {
 		t.Fatal(err)
 	}

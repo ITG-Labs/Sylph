@@ -8,4 +8,5 @@ RUN chown -R 65532:65532 /out \
 FROM ghcr.io/xtls/xray-core:26.11.9
 COPY --from=caps /out/sylph/ /sylph/
 COPY --chown=65532:65532 bin/xray/ /etc/xray/
+COPY --chown=65532:65532 bin/xray/ /usr/local/share/xray/sylph/
 ENTRYPOINT []

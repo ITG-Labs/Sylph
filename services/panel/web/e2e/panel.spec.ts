@@ -63,6 +63,9 @@ test("every screen renders without console errors under the real CSP", async () 
     ["/payments", "Платежи"],
     ["/nodes", "Ноды"],
     ["/routing", "Маршрутизация"],
+    ["/geo", "Геобазы"],
+    ["/geo/clients", "Геобазы"],
+    ["/routing/clients", "Клиентский роутинг"],
     ["/plans", "Тарифы"],
     ["/groups", "Группы локаций"],
     ["/audit", "Аудит"],
@@ -118,9 +121,10 @@ test("a node card shows its traffic", async () => {
   test.skip(nodes.length === 0, "no nodes on this stand")
   await shared.goto(`/nodes/${nodes[0].id}`)
   await expect(shared.getByText("входящий и исходящий, сутки по московскому времени")).toBeVisible()
-  const chart = shared.getByRole("img", { name: "Трафик ноды по дням за 30 дней" })
+  const chart = shared.getByRole("group", { name: /^Трафик по дням/ })
   await expect(chart.or(shared.getByText("За 30 дней через ноду не прошло трафика"))).toBeVisible()
   if (await chart.isVisible()) {
+    await expect(shared.getByRole("table", { name: "Трафик ноды по дням" }).locator("tbody tr")).toHaveCount(30)
     await shared.getByRole("tab", { name: "7 дней" }).click()
     await expect(shared.getByText("за 7 дней")).toBeVisible()
   }
@@ -197,7 +201,77 @@ test("an xhttp inbound over tls is built from the form like a cdn one", async ()
   await expect(shared.locator(".well", { hasText: domain })).toHaveCount(0)
 })
 
+async function geoRule(page: Page, name: string, profile?: string) {
+  await page.goto(profile ? "/geo" : "/geo/clients")
+  await page.getByRole("button", { name: /^GeoIP ·/ }).first().click()
+  await page.getByRole("textbox", { name: "Поиск категорий" }).fill("ru")
+  await page.getByRole("checkbox", { name: "geoip:ru", exact: true }).click()
+  await page.getByRole("button", { name: "Создать правило" }).click()
+  const dialog = page.getByRole("dialog", { name: "Новое правило" })
+  if (profile) {
+    await dialog.getByRole("combobox", { name: "Серверный профиль" }).click()
+    await page.getByRole("option", { name: profile, exact: true }).click()
+  }
+  await dialog.getByRole("textbox", { name: "Название" }).fill(name)
+  await dialog.getByRole("combobox", { name: "Направление" }).click()
+  await page.getByRole("option", { name: profile ? /^direct ·/ : "Блокировать" }).click()
+  await dialog.getByRole("button", { name: "Добавить правило" }).click()
+  await expect(page.getByText(profile ? `Правило добавлено в профиль «${profile}»` : "Правило добавлено", { exact: true })).toBeVisible()
+  await page.reload()
+  const card = page.getByRole("article").filter({ hasText: name })
+  await expect(card).toContainText("geoip:ru")
+  await expect(card.getByRole("switch", { name: `Включить ${name}` })).toBeChecked()
+  return card
+}
+
+test("both geo catalogs fit desktop and mobile screens", async () => {
+  test.setTimeout(60_000)
+  const page = shared
+  const viewport = page.viewportSize()!
+  try {
+    for (const width of [320, 390, 768, 1024, 1280, 1440]) {
+      await page.setViewportSize({ width, height: 900 })
+      await page.goto("/geo")
+      for (const name of ["Серверные", "Клиентские"]) {
+        await page.getByRole("tab", { name }).click()
+        await expect(page.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true")
+        await expect(page.getByRole("checkbox", { name: "geoip:ru", exact: true })).toBeVisible()
+        await page.getByRole("button", { name: /^Действия GeoIP/ }).first().click()
+        await expect(page.getByRole("menuitem", { name: "Сведения" })).toBeVisible()
+        await expect(page.getByRole("menuitem", { name: "Обновить" })).toBeVisible()
+        expect(await page.locator("html").evaluate((root) => root.scrollWidth)).toBeLessThanOrEqual(width)
+        await page.keyboard.press("Escape")
+      }
+    }
+  } finally {
+    await page.setViewportSize(viewport)
+  }
+})
+
+test("category loss links to a disabled rule in each catalog", async () => {
+  for (const path of ["/geo", "/geo/clients"]) {
+    await shared.goto(path)
+    const warning = shared.getByRole("alert").filter({ hasText: "Из-за отсутствующих категорий" })
+    await expect(warning).toContainText("Отключение блокировки может разрешить ранее запрещённый трафик")
+    const problem = warning.getByRole("listitem").filter({ hasText: /geo(ip|site):/ }).first()
+    await expect(problem).toBeVisible()
+    const ref = (await problem.innerText()).match(/geo(ip|site):[^\s,]+/)![0]
+    await problem.getByRole("link").click()
+    const dialog = shared.getByRole("dialog", { name: "Изменить правило" })
+    await expect(dialog.getByRole("button", { name: `Убрать ${ref}`, exact: true })).toBeVisible()
+    await expect(dialog.getByRole("button", { name: "Сохранить" })).toBeDisabled()
+    await dialog.getByRole("button", { name: "Отмена" }).click()
+    const rule = shared.getByRole("article").filter({ hasText: `Нет в базе: ${ref}` }).first()
+    await expect(rule.getByRole("switch")).toBeDisabled()
+    await expect(rule.getByRole("switch")).not.toBeChecked()
+  }
+})
+
 test("a routing profile is built, saved, assigned to a node and removed", async () => {
+  test.setTimeout(60_000)
+  const nodes = await shared.evaluate(async () => (await (await fetch("/api/core/v1/admin/nodes")).json()) as { id: number; profile_id: number | null; agent_geo_v2: boolean }[])
+  const free = nodes.find((n) => n.profile_id === null && n.agent_geo_v2)
+  if (!free) throw new Error("A free node with managed geo support is required")
   const name = `e2e-${Date.now() % 1_000_000}`
   await shared.goto("/routing")
   await shared.getByRole("button", { name: "Новый профиль" }).click()
@@ -215,10 +289,12 @@ test("a routing profile is built, saved, assigned to a node and removed", async 
   await shared.getByRole("button", { name: "Шаблон" }).click()
   await shared.getByRole("menuitem", { name: /Блокировка торрентов/ }).click()
   await shared.getByRole("button", { name: "Правило", exact: true }).click()
-  await shared.getByLabel("Домены").fill("example.org")
-  await shared.getByRole("dialog").getByRole("combobox").last().click()
+  const dialog = shared.getByRole("dialog", { name: "Новое правило" })
+  await dialog.getByRole("button", { name: "Домены, IP, порты и сеть" }).click()
+  await dialog.getByLabel("Домены, IP и подсети", { exact: true }).fill("example.org")
+  await dialog.getByRole("combobox", { name: "Направление" }).click()
   await shared.getByRole("option", { name: /^e2e/ }).click()
-  await shared.getByRole("dialog").getByRole("button", { name: "Добавить" }).click()
+  await dialog.getByRole("button", { name: "Добавить правило" }).click()
 
   await expect(shared.getByText("Есть несохранённые изменения")).toBeVisible()
   await shared.getByRole("button", { name: "Сохранить", exact: true }).click()
@@ -231,31 +307,53 @@ test("a routing profile is built, saved, assigned to a node and removed", async 
   await expect(shared.getByText('"sylph-guard"')).toBeVisible()
   await expect(shared.getByText('"pass": "***"')).toBeVisible()
 
-  const nodes = await shared.evaluate(async () => (await (await fetch("/api/core/v1/admin/nodes")).json()) as { id: number; profile_id: number | null }[])
-  const free = nodes.find((n) => n.profile_id === null)
-  if (free) {
-    await shared.goto(`/nodes/${free.id}`)
-    await shared.getByRole("combobox", { name: "Профиль маршрутизации" }).click()
-    await shared.getByRole("option", { name }).click()
-    await expect(shared.getByRole("dialog")).toContainText("перезапустит xray")
-    await shared.getByRole("dialog").getByRole("button", { name: "Назначить" }).click()
-    await expect(shared.getByRole("link", { name: "открыть профиль" })).toBeVisible()
-    await shared.goto(url)
-    await shared.getByRole("button", { name: "Удалить", exact: true }).click()
-    await expect(shared.getByRole("dialog").getByRole("button", { name: "Удалить" })).toBeDisabled()
-    await shared.keyboard.press("Escape")
-    await shared.goto(`/nodes/${free.id}`)
-    await shared.getByRole("combobox", { name: "Профиль маршрутизации" }).click()
-    await shared.getByRole("option", { name: /без профиля/ }).click()
-    await shared.getByRole("dialog").getByRole("button", { name: "Снять" }).click()
-    await expect(shared.getByRole("link", { name: "открыть профиль" })).toHaveCount(0)
-  }
+  await geoRule(shared, `${name}-server`, name)
+  await expect(shared).toHaveURL(url)
+  await shared.goto(`/nodes/${free.id}`)
+  await shared.getByRole("combobox", { name: "Профиль маршрутизации" }).click()
+  await shared.getByRole("option", { name }).click()
+  await expect(shared.getByRole("dialog")).toContainText("перезапустит xray")
+  await shared.getByRole("dialog").getByRole("button", { name: "Назначить" }).click()
+  await expect(shared.getByRole("link", { name: "открыть профиль" })).toHaveAttribute("href", new URL(url).pathname)
+  await shared.goto(url)
+  await shared.getByRole("button", { name: "Удалить", exact: true }).click()
+  await expect(shared.getByRole("dialog").getByRole("button", { name: "Удалить" })).toBeDisabled()
+  await shared.keyboard.press("Escape")
+  await shared.goto(`/nodes/${free.id}`)
+  await shared.getByRole("combobox", { name: "Профиль маршрутизации" }).click()
+  await shared.getByRole("option", { name: /без профиля/ }).click()
+  await shared.getByRole("dialog").getByRole("button", { name: "Снять" }).click()
+  await expect(shared.getByRole("link", { name: "открыть профиль" })).toHaveCount(0)
 
   await shared.goto(url)
   await shared.getByRole("button", { name: "Удалить", exact: true }).click()
   await shared.getByRole("dialog").getByRole("button", { name: "Удалить", exact: true }).click()
   await expect(shared).toHaveURL(/\/routing$/)
   await expect(shared.getByText(name)).toHaveCount(0)
+})
+
+test("mobile client catalog creates a shared Incy rule and removes it through the actions menu", async () => {
+  const page = shared
+  const viewport = page.viewportSize()!
+  const name = `e2e-client-${Date.now()}`
+  try {
+    await page.setViewportSize({ width: 390, height: 844 })
+    const card = await geoRule(page, name)
+    await expect(page).toHaveURL(/\/routing\/clients$/)
+    await expect(page.getByText("Happ, ITG Ray, SimpleXray и Incy")).toBeVisible()
+    await expect(page.getByRole("button", { name: "Профиль Incy" })).toHaveCount(0)
+    await expect(card).toContainText("Блокировать")
+    await card.getByRole("button", { name: `Действия · ${name}` }).click()
+    await page.getByRole("menuitem", { name: "Удалить" }).click()
+    await page.getByRole("dialog").getByRole("button", { name: "Удалить" }).click()
+    await page.getByRole("button", { name: "Сохранить", exact: true }).click()
+    await expect(page.getByText(/^Правила сохранены/)).toBeVisible()
+    await page.reload()
+    await expect(page.getByRole("heading", { name: "Клиентский роутинг" })).toBeVisible()
+    await expect(card).toHaveCount(0)
+  } finally {
+    await page.setViewportSize(viewport)
+  }
 })
 
 test("users are found by nick", async () => {

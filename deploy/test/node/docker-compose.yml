@@ -27,6 +27,10 @@ services:
     networks:
       default:
         aliases: [cdn.test, rx.test, beta.test]
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/caddy-admin/admin.sock"]
+      interval: 1s
+      retries: 30
   bootstrap:
     build:
       context: .
@@ -38,6 +42,7 @@ services:
     entrypoint: ["/sylph/sylph-agent", "bootstrap"]
     volumes:
       - xray-config:/etc/xray
+      - xray-geo:/usr/local/share/xray/sylph
   xray:
     image: ghcr.io/xtls/xray-core:26.11.9
     network_mode: service:caddy
@@ -48,11 +53,12 @@ services:
       XRAY_BUF_SPLICE: disable
     volumes:
       - xray-config:/etc/xray:ro
+      - xray-geo:/usr/local/share/xray/sylph:ro
     depends_on:
       bootstrap:
         condition: service_completed_successfully
       caddy:
-        condition: service_started
+        condition: service_healthy
   client:
     image: ghcr.io/xtls/xray-core:26.11.9
     command: ["run", "-c", "/etc/sylph/client.json"]
@@ -74,7 +80,7 @@ services:
     security_opt: [no-new-privileges:true]
     network_mode: service:caddy
     pid: service:caddy
-    entrypoint: ["/sylph/agent.test", "-test.run", "^TestNodeLive", "-test.v", "-test.count=1"]
+    entrypoint: ["/sylph/agent.test", "-test.run", "^(TestNodeLive|TestLiveManagedGeo$$)", "-test.v", "-test.count=1"]
     environment:
       SYLPH_TEST_NODE: "1"
       SYLPH_ACME_CA: https://pebble:14000/dir
@@ -82,6 +88,7 @@ services:
     volumes:
       - roots:/roots:ro
       - xray-config:/etc/xray
+      - xray-geo:/usr/local/share/xray/sylph
       - caddy-admin:/run/caddy-admin
     depends_on:
       xray:
@@ -93,5 +100,6 @@ services:
     profiles: ["test"]
 volumes:
   xray-config:
+  xray-geo:
   caddy-admin:
   roots:

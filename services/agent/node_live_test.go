@@ -17,10 +17,12 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -393,4 +395,142 @@ func TestNodeLive(t *testing.T) {
 			t.Fatalf("pid 1 = %q (%v): restarting xray took the namespace owner down", cmdline, err)
 		}
 	})
+}
+
+func TestLiveManagedGeo(t *testing.T) {
+	if os.Getenv("SYLPH_TEST_NODE") == "" {
+		t.Skip("SYLPH_TEST_NODE not set, run make test-node")
+	}
+	previous, next := siteDat(t, "previous.example"), siteDat(t, "next.example")
+	previousSHA, nextSHA := sumOf(previous), sumOf(next)
+	fc := &fakeCore{syncUsers: users(liveUser), syncInbounds: liveNodeInbounds()}
+	assign := func(data []byte, broken bool) {
+		setCore(fc, func(f *fakeCore) {
+			f.syncVersion++
+			f.syncExtra = map[string]any{
+				"routing": &noderoute.Profile{
+					Outbounds: []noderoute.Outbound{
+						{Tag: "direct", Kind: noderoute.KindDirect, Direct: &noderoute.Direct{IP: "auto"}},
+						{Tag: "block", Kind: noderoute.KindBlock},
+					},
+					Rules:   []noderoute.Rule{{Domain: []string{"geosite:ru"}, To: "block"}},
+					Default: "direct",
+				},
+				"geo": &SyncGeo{Version: 2, Sources: []GeoSource{managedSource("geosite", "domain", data)}},
+			}
+			if broken {
+				f.syncInbounds[1].Reality.PrivateKey = "not-a-key"
+			}
+		})
+	}
+	assign(previous, false)
+	var requests atomic.Int32
+	mux := http.NewServeMux()
+	mux.Handle("/", fc)
+	mux.HandleFunc("GET /v1/sync/geo/{sha}", func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		switch r.PathValue("sha") {
+		case previousSHA:
+			_, _ = w.Write(previous)
+		case nextSHA:
+			_, _ = w.Write(next)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	dir := t.TempDir()
+	cfg := &Config{
+		CoreURL: server.URL, XrayAPI: defaultXrayAPI, XrayConfig: defaultXrayConfig, CaddyAdmin: defaultCaddyAdmin,
+		GeoDir: defaultGeoDir, XrayGeoPrefix: defaultGeoPrefix, GeoStatePath: filepath.Join(dir, "geo.json"),
+		NodeStatePath: filepath.Join(dir, "node.json"), CachePath: filepath.Join(dir, "cache.json"),
+	}
+	x, err := xraygrpc.Dial(cfg.XrayAPI, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = x.Close() })
+	if !WaitForXray(t.Context(), x, 30*time.Second, 200*time.Millisecond, discardLogger()) {
+		t.Fatal("xray did not start")
+	}
+	serveMaskSite(t)
+	serveEcho(t)
+	start := func() *Loop {
+		logger := discardLogger()
+		core := newCoreClientForTest(cfg, logger)
+		engine := NewEngine(cfg, core, x, logger)
+		node := NewNodeConfig(cfg, x, NewCaddyAPI(cfg.CaddyAdmin, 5*time.Second), logger)
+		node.restartWait = 15 * time.Second
+		node.buildXray = allowLoopback(cfg.XrayAPI)
+		if err := node.Load(); err != nil {
+			t.Fatal(err)
+		}
+		return NewLoop(engine, NewStatsCollector(x, logger), core, x, node, cfg, logger)
+	}
+	loop := start()
+	syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.AppliedSHA256 == previousSHA })
+	before, err := os.ReadFile(cfg.XrayConfig)
+	if err != nil || !bytes.Contains(before, []byte(previousSHA+".dat:ru")) || requests.Load() != 1 {
+		t.Fatalf("initial config: %v, downloads = %d", err, requests.Load())
+	}
+	conn, err := net.DialTimeout("tcp", liveClientA, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := echoOver(conn, "before"); err != nil {
+		t.Fatal(err)
+	}
+	requests.Store(0)
+	assign(previous, false)
+	tick(t, loop)
+	if requestsForUnchangedSHA := requests.Load(); requestsForUnchangedSHA != 0 || !loop.node.Settled() {
+		t.Fatalf("unchanged SHA: %d downloads, settled = %v", requestsForUnchangedSHA, loop.node.Settled())
+	}
+	if err := echoOver(conn, "unchanged"); err != nil {
+		t.Fatalf("unchanged SHA broke an open session: %v", err)
+	}
+	assign(next, true)
+	syncGeoUntil(t, loop, func(s GeoStatus) bool {
+		return s.SHA256 == nextSHA && strings.HasPrefix(s.Error, "xray_config_rejected:")
+	})
+	check := func(stage string, l *Loop) {
+		t.Helper()
+		if appliedSHA := l.node.geo.Status()["geosite"].AppliedSHA256; appliedSHA != previousSHA {
+			t.Fatalf("%s: applied SHA = %s, want %s", stage, appliedSHA, previousSHA)
+		}
+		if disk, err := os.ReadFile(cfg.XrayConfig); err != nil || !bytes.Equal(disk, before) {
+			t.Fatalf("%s: previous config not restored: %v", stage, err)
+		}
+		eventually(t, stage, func() error { return echoVia(liveClientA, stage) })
+	}
+	check("rollback", loop)
+	server.Close()
+	pid, err := loop.node.proc.Find()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := loop.node.proc.Terminate(pid); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "old Xray shutdown", func() error {
+		current, err := loop.node.proc.Find()
+		if err != nil && !errors.Is(err, errXrayNotFound) {
+			return err
+		}
+		if current == pid {
+			return errors.New("old Xray still running")
+		}
+		return nil
+	})
+	if !WaitForXray(t.Context(), x, 30*time.Second, 200*time.Millisecond, discardLogger()) {
+		t.Fatal("Xray did not restart from the restored config offline")
+	}
+	offline := start()
+	if err := offline.engine.LoadState(cfg.CachePath); err != nil {
+		t.Fatal(err)
+	}
+	offline.ApplyCached(t.Context())
+	check("offline", offline)
 }

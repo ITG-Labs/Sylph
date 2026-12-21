@@ -18,6 +18,19 @@ services:
       timeout: 3s
       retries: 30
     networks: [e2e]
+  geo-fixture:
+    image: sylph-test-subs
+    entrypoint: ["/geo-fixture"]
+    networks:
+      e2e:
+        aliases: [github.com]
+    volumes:
+      - ./bin/geo-fixture:/geo-fixture:ro
+      - geo-trust:/trust
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /trust/fixture.pem"]
+      interval: 1s
+      retries: 15
   core:
     build: .
     image: sylph-test-subs
@@ -28,12 +41,17 @@ services:
       SYLPH_TLS_KEY: /ca/certs/core.sylph.internal/key.pem
       SYLPH_CLIENT_CA: /ca/ca.pem
       SYLPH_LISTEN: ":8443"
+      SSL_CERT_FILE: /trust/fixture.pem
     volumes:
       - ./bin/ca:/ca:ro
+      - geo-trust:/trust:ro
+      - core-geo:/var/lib/sylph/geo
     networks:
       e2e:
         aliases: [core.sylph.internal]
     depends_on:
+      geo-fixture:
+        condition: service_healthy
       postgres:
         condition: service_healthy
   caddy:
@@ -187,6 +205,8 @@ services:
         condition: service_started
     profiles: ["test"]
 volumes:
+  geo-trust:
+  core-geo:
   xray-config:
   xray-geo:
   agent-state:

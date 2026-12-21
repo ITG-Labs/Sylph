@@ -156,6 +156,26 @@ func TestGeoVolume(t *testing.T) {
 	}
 }
 
+func TestManagedGeoSharedWithXray(t *testing.T) {
+	for _, stand := range []struct{ path, suffix, volume string }{
+		{"node/compose.yml", "", "./data/xray-geo"},
+		{"../test/node/docker-compose.yml", "", "xray-geo"},
+		{"../test/subs/docker-compose.yml", "", "xray-geo"},
+		{"../test/subs/docker-compose.yml", "-2", "xray-geo-2"},
+	} {
+		data, err := os.ReadFile(stand.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for role, mode := range map[string]string{"agent": "", "xray": ":ro"} {
+			mount := "      - " + stand.volume + ":/usr/local/share/xray/sylph" + mode + "\n"
+			if !strings.Contains(serviceBlock(t, string(data), role+stand.suffix), mount) {
+				t.Errorf("%s: %s needs %s", stand.path, role+stand.suffix, strings.TrimSpace(mount))
+			}
+		}
+	}
+}
+
 func TestNodeXrayRunsWithoutKernelSplice(t *testing.T) {
 	prod, err := fs.ReadFile(Files, "node/compose.yml")
 	if err != nil {
