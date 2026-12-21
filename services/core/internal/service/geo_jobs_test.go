@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -295,10 +296,14 @@ func TestGeoSRSStorageFailure(t *testing.T) {
 	if err != nil || j == nil || j.SourceID != src.ID {
 		t.Fatalf("claim %v %v", j, err)
 	}
-	w := geoWorker{svc: s, fetch: func(_ context.Context, _, kind, _, _ string) (geodb.Snapshot, error) {
-		return geoCandidate(src.SHA256[:1], kind, true), nil
+	candidate := geoCandidate("c", j.Kind, true)
+	if src.ActiveID == nil || src.SHA256 == "" || candidate.SHA256 == src.SHA256 {
+		t.Fatalf("expected a new candidate for an active snapshot: active=%t sha=%s candidate=%s", src.ActiveID != nil, src.SHA256, candidate.SHA256)
+	}
+	w := geoWorker{svc: s, fetch: func(context.Context, string, string, string, string) (geodb.Snapshot, error) {
+		return candidate, nil
 	}, srs: func(context.Context) (clientroute.Tags, error) {
-		return clientroute.Tags{Geosite: []string{"google"}, Geoip: []string{"de"}}, nil
+		return clientroute.Tags{Geosite: []string{"other"}, Geoip: []string{"de"}}, nil
 	}}
 	if _, err := poolOf(s).Exec(ctx, `ALTER TABLE settings RENAME client_geo_tags TO hidden_tags`); err != nil {
 		t.Fatal(err)
@@ -317,9 +322,16 @@ func TestGeoSRSStorageFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := after.Sources[0]
+	if got.ActiveID == nil || *got.ActiveID != *src.ActiveID || got.SHA256 != src.SHA256 {
+		t.Fatalf("storage failure replaced snapshot %d (%s): %+v", *src.ActiveID, src.SHA256, got.GeoRecord)
+	}
 	if got.Job == nil || got.Job.State != "failed" || got.Job.Error != "Geo publication failed" || got.Revision != src.Revision ||
 		after.SRS.Status != "loaded" || after.SRS.Error != "" || !after.SRS.CheckedAt.Equal(*before.SRS.CheckedAt) {
 		t.Fatalf("storage failure: job=%+v revision=%d SRS=%+v", got.Job, got.Revision, after.SRS)
+	}
+	cr, err := s.store.GetClientRouting(ctx)
+	if err != nil || cr.SRS == nil || !slices.Equal(cr.SRS.Geosite, []string{"google"}) || !slices.Equal(cr.SRS.Geoip, []string{"ru"}) {
+		t.Fatalf("storage failure changed SRS tags: %+v %v", cr.SRS, err)
 	}
 }
 
