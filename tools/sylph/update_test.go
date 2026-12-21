@@ -312,6 +312,11 @@ func TestCoreDowngradeNeedsExplicitConfirmation(t *testing.T) {
 			if !strings.Contains(description, "резервной копии") {
 				t.Errorf("description = %q", description)
 			}
+			for _, required := range []string{"геобаз", "версии сервисов", "файлы"} {
+				if !strings.Contains(description, required) {
+					t.Errorf("missing coordinated rollback guidance for %s", required)
+				}
+			}
 			return ok, err
 		}
 	}
