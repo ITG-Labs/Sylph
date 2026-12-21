@@ -171,6 +171,19 @@ func (s *Service) checkProfile(ctx context.Context, p *noderoute.Profile, profil
 	if err := noderoute.Validate(p); err != nil {
 		return docField(err)
 	}
+	content := *p
+	content.Rules = slices.Clone(p.Rules)
+	for i := range content.Rules {
+		content.Rules[i].Disabled = false
+		content.Rules[i].DisabledReason = ""
+	}
+	raw, err := json.Marshal(content)
+	if err != nil {
+		return err
+	}
+	if len(raw) > noderoute.MaxProfileBytes {
+		return fieldErr("doc", "normalized profile exceeds 64 KiB")
+	}
 	for i, r := range p.Rules {
 		for _, id := range r.Plans {
 			if _, err := s.store.GetPlan(ctx, id); errors.Is(err, store.ErrNotFound) {

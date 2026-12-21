@@ -19,14 +19,16 @@ import (
 )
 
 const (
-	maxOutbounds    = 64
-	maxBalancers    = 16
-	maxRules        = 200
-	maxListItems    = 1000
-	maxTextRunes    = 256
-	maxRuleName     = 64
-	maxRawBytes     = 16 << 10
-	maxPlansPerRule = 50
+	MaxProfileBytes        = 64 << 10
+	MaxProfileRequestBytes = MaxProfileBytes + (16 << 10)
+	maxOutbounds           = 64
+	maxBalancers           = 16
+	maxRules               = 200
+	maxListItems           = 1000
+	maxTextRunes           = 256
+	maxRuleName            = 64
+	maxRawBytes            = 16 << 10
+	maxPlansPerRule        = 50
 )
 
 var (

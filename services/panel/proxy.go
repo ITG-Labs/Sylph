@@ -15,6 +15,7 @@ import (
 
 	"github.com/ITG-Labs/sylph/pkg/castore"
 	"github.com/ITG-Labs/sylph/pkg/logging"
+	"github.com/ITG-Labs/sylph/pkg/noderoute"
 )
 
 const (
@@ -194,15 +195,20 @@ func (p *CoreProxy) serve(w http.ResponseWriter, r *http.Request, operator strin
 		writeError(w, http.StatusNotFound, "not_found", "no such panel route")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	limit := maxBodyBytes
+	switch route.method + " " + route.pattern {
+	case "POST /v1/admin/profiles", "PUT /v1/admin/profiles/{id}":
+		limit = noderoute.MaxProfileRequestBytes
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, int64(limit)+1))
 	if err != nil {
 		p.log.Warn("panel_proxy_body_failed", "admin", operator, "route", route.method+" "+route.pattern,
 			"request_id", logging.RequestIDFromContext(r.Context()), "error", err.Error())
 		writeError(w, http.StatusBadRequest, "bad_request", "cannot read body")
 		return
 	}
-	if len(body) > maxBodyBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "too_large", "body exceeds 64 KiB")
+	if len(body) > limit {
+		writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("body exceeds %d KiB", limit>>10))
 		return
 	}
 	target := p.base + path

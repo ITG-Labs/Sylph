@@ -1,16 +1,88 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/ITG-Labs/sylph/pkg/geodb"
 	"github.com/ITG-Labs/sylph/pkg/mtls"
+	"github.com/ITG-Labs/sylph/pkg/noderoute"
 	"github.com/ITG-Labs/sylph/services/core/internal/store"
 )
 
 const geoBase = "/v1/admin/geo-sources"
+
+func TestProfileGeoHeadroom(t *testing.T) {
+	ctx := t.Context()
+	env, _, _ := geoSyncEnv(t, true)
+	e := &adminEnv{env, env.client(t, "panel", mtls.RolePanel)}
+	st := store.NewStore(e.pool)
+	doc := profileDoc()
+	rules := make([]noderoute.Rule, 200)
+	for i := range rules {
+		rules[i] = noderoute.Rule{To: "block", IP: []string{"geoip:ru"}, Name: strings.Repeat("a", 26), Domain: []string{"keyword:" + strings.Repeat("x", 232)}}
+	}
+	doc["rules"] = rules
+	body := map[string]any{"name": "large", "doc": doc}
+	raw, _ := json.Marshal(body)
+	if len(raw) < 63<<10 || len(raw) > 64<<10 {
+		t.Fatalf("fixture size: %d", len(raw))
+	}
+	const path = "/v1/admin/profiles"
+	r := e.call(t, "POST", path, body)
+	mustStatus(t, r, 200)
+	var p profileResp
+	r.decode(t, &p)
+	var id int64
+	if err := e.pool.QueryRow(ctx, `SELECT id FROM geo_sources WHERE scope='server' AND name='geoip'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.QueueGeo(ctx, store.GeoJobInput{SourceID: id, ExpectedRevision: 2, Operation: "refresh"}); err != nil {
+		t.Fatal(err)
+	}
+	j, err := st.ClaimGeo(ctx)
+	if err != nil || j == nil {
+		t.Fatalf("claim: %v %v", j, err)
+	}
+	if err := st.PublishGeo(ctx, j.ID, geodb.Snapshot{SHA256: strings.Repeat("c", 64), Size: 100, Catalog: geodb.Catalog{Kind: "ip", Categories: map[string]geodb.Category{"de": {Count: 1}}}}); err != nil {
+		t.Fatal(err)
+	}
+	url := fmt.Sprintf("%s/%d", path, p.ID)
+	e.call(t, "GET", url, nil).decode(t, &p)
+	got := p.Doc["rules"].([]any)
+	for _, v := range got {
+		if v.(map[string]any)["disabled_reason"] != "missing_geo" {
+			t.Fatal("missing automatic state")
+		}
+	}
+	first := got[0].(map[string]any)
+	first["ip"] = []string{"geoip:de"}
+	delete(first, "disabled")
+	delete(first, "disabled_reason")
+	put := map[string]any{"name": p.Name, "doc": p.Doc, "revision": p.Revision}
+	raw, _ = json.Marshal(put)
+	if len(raw) <= 64<<10 {
+		t.Fatalf("repair size: %d", len(raw))
+	}
+	r = e.call(t, "PUT", url, put)
+	mustStatus(t, r, 200)
+	r.decode(t, &p)
+	got = p.Doc["rules"].([]any)
+	if len(got) != 200 || got[0].(map[string]any)["disabled"] != nil || got[199].(map[string]any)["disabled"] != true {
+		t.Fatal("wrong state after repair")
+	}
+	put["revision"] = p.Revision
+	for i := range rules {
+		rules[i].Name += strings.Repeat("x", 10)
+	}
+	body["name"] = "too big"
+	mustField(t, e.call(t, "POST", path, body), 400, "bad_request", "doc")
+	put["doc"] = doc
+	mustField(t, e.call(t, "PUT", url, put), 400, "bad_request", "doc")
+	mustStatus(t, e.call(t, "PUT", url, strings.Repeat(" ", (80<<10)+1)), 413)
+}
 
 func TestNoGeoCron(t *testing.T) {
 	e := newAPIEnv(t)

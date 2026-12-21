@@ -8,6 +8,7 @@ import (
 
 	"github.com/ITG-Labs/sylph/pkg/logging"
 	"github.com/ITG-Labs/sylph/pkg/mtls"
+	"github.com/ITG-Labs/sylph/pkg/noderoute"
 )
 
 func (s *Server) registerRoutingRoutes(mux *http.ServeMux) {
@@ -40,7 +41,7 @@ func (s *Server) handleProfileCreate(w http.ResponseWriter, r *http.Request) {
 		Name string          `json:"name"`
 		Doc  json.RawMessage `json:"doc"`
 	}
-	if !decodeBody(w, r, &body) {
+	if !decodeJSON(w, r, &body, noderoute.MaxProfileRequestBytes, true) {
 		return
 	}
 	v, err := s.svc.CreateProfile(r.Context(), body.Name, body.Doc)
@@ -75,7 +76,7 @@ func (s *Server) handleProfileUpdate(w http.ResponseWriter, r *http.Request) {
 		Doc      json.RawMessage `json:"doc"`
 		Revision int64           `json:"revision"`
 	}
-	if !decodeBody(w, r, &body) {
+	if !decodeJSON(w, r, &body, noderoute.MaxProfileRequestBytes, true) {
 		return
 	}
 	v, err := s.svc.UpdateProfile(r.Context(), id, body.Name, body.Doc, body.Revision)

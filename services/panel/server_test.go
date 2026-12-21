@@ -357,6 +357,25 @@ func TestProxyBodyLimit(t *testing.T) {
 	}
 }
 
+func TestProfileProxyHeadroom(t *testing.T) {
+	e := newEnv(t)
+	sid := e.login("Иван", "secret-1")
+	rule := `{"to":"block","ip":["geoip:ru"],"domain":["keyword:` + strings.Repeat("x", 240) + `"],"disabled":true,"disabled_reason":"missing_geo"}`
+	doc := `{"rules":[` + strings.Repeat(rule+",", 199) + `{"to":"block","ip":["geoip:de"]}]}`
+	for method, path := range map[string]string{"POST": "/api/core/v1/admin/profiles", "PUT": "/api/core/v1/admin/profiles/1"} {
+		body := `{"name":"bulk","doc":` + doc + `}`
+		if method == "PUT" {
+			body = `{"revision":7,` + body[1:]
+		}
+		if w := e.do(method, path, body, panelHdr(sid)); w.Code != 200 {
+			t.Errorf("%s %d", method, w.Code)
+		}
+		if w := e.do(method, path, strings.Repeat(" ", (80<<10)+1), panelHdr(sid)); w.Code != 413 {
+			t.Errorf("oversize %s %d", method, w.Code)
+		}
+	}
+}
+
 func TestProxyCoreFailures(t *testing.T) {
 	e := newEnv(t)
 	sid := e.login("Иван", "secret-1")
