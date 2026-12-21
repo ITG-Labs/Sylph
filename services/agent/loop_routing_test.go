@@ -112,6 +112,40 @@ func TestGeoReuse(t *testing.T) {
 	}
 }
 
+func TestGeoReuseSharedSHA(t *testing.T) {
+	data := siteDat(t, "good.example")
+	var requests atomic.Int32
+	loop, fc := managedLoop(t, data, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write(data)
+	})
+	setCore(fc, func(f *fakeCore) {
+		f.syncExtra["routing"].(*noderoute.Profile).Rules[0].Domain = []string{"geosite:ru", "mirror:ru"}
+		geo := f.syncExtra["geo"].(*SyncGeo)
+		geo.Sources = append(geo.Sources, managedSource("mirror", "domain", data))
+	})
+	syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.AppliedSHA256 == sumOf(data) })
+	setCore(fc, func(f *fakeCore) {
+		f.syncVersion++
+		f.syncUsers = users("updated")
+	})
+	tick(t, loop)
+	proc := loop.node.proc.(*fakeProc)
+	if !loop.node.Settled() || !proc.fx.hasUser("main", "updated") || proc.killCount() != 1 || requests.Load() != 1 {
+		t.Fatal("user update did not reuse the shared file")
+	}
+	setCore(fc, func(f *fakeCore) {
+		f.syncVersion++
+		f.syncExtra["routing"].(*noderoute.Profile).Rules[0].Domain[1] = "mirror:ru@missing"
+	})
+	syncGeoUntil(t, loop, func(s GeoStatus) bool {
+		return strings.Contains(loop.node.geo.Status()["mirror"].Error, "ru@missing")
+	})
+	if proc.killCount() != 1 || requests.Load() != 1 {
+		t.Fatal("invalid selector on shared file triggered restart or download")
+	}
+}
+
 func TestGeoCacheRetainsOnlyNeededSets(t *testing.T) {
 	files := map[string][]byte{}
 	var versions [][]byte
@@ -174,6 +208,173 @@ func TestGeoCacheRetainsOnlyNeededSets(t *testing.T) {
 	check(sumOf(versions[2])+".dat", true)
 	check(sumOf(versions[1])+".dat", false)
 	check(sumOf(versions[4])+".dat", false)
+}
+
+func waitGeoDownload(t *testing.T, loop *Loop) {
+	t.Helper()
+	if loop.geoJob == nil {
+		t.Fatal("download did not start")
+	}
+	select {
+	case result := <-loop.geoJob.done:
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		loop.geoJob.done <- result
+	case <-time.After(4 * time.Second):
+		t.Fatal("download timeout")
+	}
+}
+
+func TestGeoCacheCleanupErrorDoesNotBlockDownload(t *testing.T) {
+	data := siteDat(t, "good.example")
+	loop, _ := managedLoop(t, data, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(data)
+	})
+	previous := previousPath(loop.cfg.XrayConfig)
+	if err := os.Mkdir(previous, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unknown := loop.node.geo.path(sumOf([]byte("previous")))
+	if err := os.WriteFile(unknown, []byte("previous"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tick(t, loop)
+	waitGeoDownload(t, loop)
+	if got, err := os.ReadFile(unknown); err != nil || string(got) != "previous" {
+		t.Fatalf("pruned without a readable previous config: %v", err)
+	}
+	if err := os.Remove(previous); err != nil {
+		t.Fatal(err)
+	}
+	tick(t, loop)
+	if loop.node.geo.Status()["geosite"].AppliedSHA256 != sumOf(data) {
+		t.Fatal("download was not applied after recovery")
+	}
+	if _, err := os.Stat(unknown); !os.IsNotExist(err) {
+		t.Fatalf("cleanup did not recover: %v", err)
+	}
+}
+
+func TestGeoCacheContinuousReassignment(t *testing.T) {
+	files := map[string][]byte{}
+	var versions [][]byte
+	for i := range 14 {
+		data := siteDat(t, "a"+strconv.Itoa(i)+".example")
+		files[sumOf(data)] = data
+		versions = append(versions, data)
+	}
+	previous, working, latest := versions[0], versions[1], versions[13]
+	loop, fc := managedLoop(t, previous, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(files[r.PathValue("sha")])
+	})
+	syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.AppliedSHA256 == sumOf(previous) })
+	assignGeo(fc, working)
+	syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.AppliedSHA256 == sumOf(working) })
+	checkCache := func(markers int, want ...[]byte) {
+		t.Helper()
+		for pattern, count := range map[string]int{"*.dat": len(want), "*.reload": markers} {
+			names, err := filepath.Glob(filepath.Join(loop.cfg.GeoDir, pattern))
+			if err != nil || len(names) != count {
+				t.Errorf("%s: got %d files, want %d: %v", pattern, len(names), count, err)
+			}
+		}
+		for _, data := range want {
+			sha := sumOf(data)
+			if got, err := os.ReadFile(loop.node.geo.path(sha)); err != nil || sumOf(got) != sha {
+				t.Fatalf("missing or corrupt %s: %v", sha, err)
+			}
+		}
+	}
+	for _, data := range versions[2:] {
+		assignGeo(fc, data)
+		tick(t, loop)
+		waitGeoDownload(t, loop)
+		checkCache(1, previous, working, data)
+		if _, err := os.Stat(loop.node.geo.path(sumOf(data)) + ".reload"); err != nil {
+			t.Fatal(err)
+		}
+		if got := loop.node.geo.Status()["geosite"].AppliedSHA256; got != sumOf(working) {
+			t.Fatalf("superseded assignment applied: %s", got)
+		}
+	}
+	proc := loop.node.proc.(*fakeProc)
+	offline := NewNodeConfig(loop.cfg, proc.fx, loop.node.caddy, discardLogger())
+	offline.proc, offline.settle = proc, 0
+	if err := offline.Load(); err != nil {
+		t.Fatal(err)
+	}
+	engine := deadEngine(t, proc.fx, loop.cfg.CachePath)
+	if err := engine.LoadState(loop.cfg.CachePath); err != nil {
+		t.Fatal(err)
+	}
+	NewLoop(engine, loop.stats, engine.core, proc.fx, offline, loop.cfg, discardLogger()).ApplyCached(t.Context())
+	if !offline.Settled() || offline.geo.Status()["geosite"].AppliedSHA256 != sumOf(working) {
+		t.Fatalf("offline recovery: %+v", offline.geo.Status())
+	}
+	tick(t, loop)
+	if !loop.node.Settled() || loop.node.geo.Status()["geosite"].AppliedSHA256 != sumOf(latest) {
+		t.Fatalf("latest assignment: %+v", loop.node.geo.Status())
+	}
+	checkCache(0, working, latest)
+	orphan := loop.node.geo.path(sumOf(previous))
+	if err := os.WriteFile(orphan, previous, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tick(t, loop)
+	if _, err := os.Stat(orphan); err != nil {
+		t.Fatalf("idle sync ran cache cleanup: %v", err)
+	}
+}
+
+func TestGeoCacheCancellationDuringPublication(t *testing.T) {
+	old, next := siteDat(t, "old.example"), siteDat(t, "next.example")
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var stale string
+	loop, fc := managedLoop(t, old, func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("sha") == sumOf(old) {
+			_, _ = w.Write(old)
+			return
+		}
+		for _, path := range []string{stale, stale + ".reload"} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Errorf("superseded file still present when replacement started: %s: %v", path, err)
+			}
+		}
+		_, _ = w.Write(next)
+	})
+	stale = loop.node.geo.path(sumOf(old))
+	origSync := fsync
+	t.Cleanup(func() { fsync = origSync })
+	fsync = func(f *os.File) error {
+		if f.Name() == stale+".reload.tmp" {
+			close(started)
+			select {
+			case <-release:
+			case <-time.After(4 * time.Second):
+				t.Error("sync waited for the canceled transfer")
+			}
+		}
+		return origSync(f)
+	}
+	tick(t, loop)
+	select {
+	case <-started:
+	case <-time.After(4 * time.Second):
+		t.Fatal("publication never started")
+	}
+	assignGeo(fc, next)
+	tick(t, loop)
+	if _, err := os.Stat(stale + ".reload.tmp"); err != nil {
+		t.Fatalf("cleanup touched a live transfer: %v", err)
+	}
+	unblock()
+	syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.AppliedSHA256 == sumOf(next) })
+	if loop.node.proc.(*fakeProc).killCount() != 1 {
+		t.Fatal("canceled publication restarted Xray")
+	}
 }
 
 func TestGeoRepairWhileXrayStarts(t *testing.T) {
@@ -297,9 +498,10 @@ func TestGeoTransferSurvivesUserChanges(t *testing.T) {
 func TestGeoRollback(t *testing.T) {
 	old, next := siteDat(t, "good.example"), siteDat(t, "next.example")
 	oldSHA, nextSHA := sumOf(old), sumOf(next)
-	for _, mode := range []string{"short", "hash", "late", "xray", "interrupted"} {
+	for _, mode := range []string{"short", "hash", "late", "cancel", "xray", "interrupted"} {
 		t.Run(mode, func(t *testing.T) {
 			started, release := make(chan struct{}), make(chan struct{})
+			canceled := make(chan struct{})
 			loop, fc := managedLoop(t, old, func(w http.ResponseWriter, r *http.Request) {
 				if r.PathValue("sha") == oldSHA {
 					_, _ = w.Write(old)
@@ -313,11 +515,13 @@ func TestGeoRollback(t *testing.T) {
 				case "hash":
 					_, _ = w.Write(old)
 					return
-				case "late":
+				case "late", "cancel":
 					close(started)
 					select {
 					case <-release:
 					case <-r.Context().Done():
+						close(canceled)
+						return
 					}
 				}
 				_, _ = w.Write(next)
@@ -331,7 +535,7 @@ func TestGeoRollback(t *testing.T) {
 			proc := loop.node.proc.(*fakeProc)
 			assignGeo(fc, next)
 			switch mode {
-			case "late":
+			case "late", "cancel":
 				tick(t, loop)
 				select {
 				case <-started:
@@ -339,7 +543,17 @@ func TestGeoRollback(t *testing.T) {
 					t.Fatal("transfer never started")
 				}
 				assignGeo(fc, old)
-				close(release)
+				if mode == "cancel" {
+					defer close(release)
+					tick(t, loop)
+					select {
+					case <-canceled:
+					case <-time.After(time.Second):
+						t.Fatal("superseded download was not canceled")
+					}
+				} else {
+					close(release)
+				}
 				syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.SHA256 == oldSHA && loop.node.Settled() })
 				if proc.killCount() != 1 {
 					t.Fatal("late transfer restarted Xray")

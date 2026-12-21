@@ -83,10 +83,15 @@ func (g *GeoManager) reuse(e *Engine) bool {
 		return false
 	}
 	if s.version != e.version {
+		checked := make(map[string]bool)
 		for _, src := range e.geo.Sources {
+			if checked[src.SHA256] {
+				continue
+			}
 			if !geoMatches(g.path(src.SHA256), src) {
 				return false
 			}
+			checked[src.SHA256] = true
 		}
 		s.version = e.version
 	}
@@ -229,17 +234,21 @@ var geoTempName = regexp.MustCompile(`^\.geo-[0-9]{1,10}\.tmp$`)
 var geoConfigFile = regexp.MustCompile(`[0-9a-f]{64}\.dat`)
 var geoCacheName = regexp.MustCompile(`^([0-9a-f]{64}\.dat)(\.reload(\.tmp)?)?$`)
 
-func (n *NodeConfig) collectGeo(desired *SyncGeo) {
+func (n *NodeConfig) collectGeo(desired *SyncGeo) (transferActive bool) {
 	g := n.geo
-	if g == nil || !g.collect || !g.transfers.TryLock() {
-		return
+	if g == nil || !g.collect {
+		return false
+	}
+	if !g.transfers.TryLock() {
+		return true
 	}
 	defer g.transfers.Unlock()
 	if err := n.pruneGeo(desired); err != nil {
 		n.logger.Error("geo_cleanup_failed", "error", err.Error())
-		return
+	} else {
+		g.collect = false
 	}
-	g.collect = false
+	return false
 }
 
 func (n *NodeConfig) pruneGeo(desired *SyncGeo) error {
@@ -374,7 +383,10 @@ func (l *Loop) syncGeo(ctx context.Context) {
 	s := newGeoSet(e.geo, e.routing)
 	s.version = e.version
 	g.setManaged(s)
-	if s.err != nil || len(e.geo.Sources) == 0 {
+	if s.err != nil || len(e.geo.Sources) == 0 || ctx.Err() != nil {
+		return
+	}
+	if busy := l.node.collectGeo(e.geo); busy {
 		return
 	}
 	ctx, cancel := context.WithCancel(ctx)
