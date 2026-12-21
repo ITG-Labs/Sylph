@@ -195,6 +195,9 @@ func (n *NodeConfig) recoverXray(d NodeDesired) (bool, error) {
 	if !s.ready(n.geo, d.Geo, d.Routing) {
 		return false, nil
 	}
+	if len(s.pending) > 0 {
+		n.interrupted = true
+	}
 	n.geo.applied = d.Geo
 	return true, nil
 }
@@ -418,7 +421,8 @@ func (n *NodeConfig) ensureXray(ctx context.Context, desired NodeDesired, want [
 		return
 	}
 	started := time.Now().Add(-uptime)
-	if !n.interrupted && bytes.Equal(disk, want) && mtime.Before(started) && geoChanged.Before(started) {
+	reload := desired.Geo.managed() && len(n.geo.managed.pending) > 0
+	if !reload && !n.interrupted && bytes.Equal(disk, want) && mtime.Before(started) && geoChanged.Before(started) {
 		n.acceptXray(desired)
 		return
 	}
@@ -468,6 +472,9 @@ func (n *NodeConfig) restartXray(ctx context.Context, desired NodeDesired, want 
 		if !n.acceptXray(desired) {
 			n.rollbackXray(ctx, sum)
 			return
+		}
+		if desired.Geo.managed() {
+			n.geo.confirmReload()
 		}
 		n.confirmRestart()
 		n.logger.Info("xray_config_applied", "inbounds", len(desired.Inbounds), "routing", desired.Routing != nil, "config", sum[:12], "restart_ms", time.Since(started).Milliseconds())

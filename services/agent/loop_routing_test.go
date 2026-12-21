@@ -112,6 +112,72 @@ func TestGeoReuse(t *testing.T) {
 	}
 }
 
+func TestGeoRepairWhileXrayStarts(t *testing.T) {
+	good, corrupt := siteDat(t, "good.example"), siteDat(t, "evil.example")
+	loop, _ := managedLoop(t, good, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(good)
+	})
+	syncGeoUntil(t, loop, func(s GeoStatus) bool { return s.AppliedSHA256 == sumOf(good) })
+	loop.node.rejectXray(configHash([]byte("other-config")), "previously rejected candidate")
+	proc := loop.node.proc.(*fakeProc)
+	g := loop.node.geo
+	path := g.path(sumOf(good))
+	if err := os.WriteFile(path, corrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origSync := fsync
+	t.Cleanup(func() { fsync = origSync })
+	var started time.Time
+	fsync = func(f *os.File) error {
+		if err := origSync(f); err != nil {
+			return err
+		}
+		if strings.HasPrefix(filepath.Base(f.Name()), ".geo-") {
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != string(corrupt) {
+				t.Fatalf("expected the old database before publication: %v", err)
+			}
+			started = time.Now()
+			return proc.Terminate(42)
+		}
+		return nil
+	}
+	d := loop.node.state.desired()
+	staged := newGeoSet(d.Geo, d.Routing)
+	g.prepare(t.Context(), loop.core, staged)
+	fsync = origSync
+	if staged.err != nil || !geoMatches(path, d.Geo.Sources[0]) {
+		t.Fatalf("repair failed: %v", staged.err)
+	}
+	if started.IsZero() || staged.newest.After(started) {
+		t.Fatal("Xray did not start between timestamping the replacement and publishing it")
+	}
+	kills := proc.killCount()
+	g.setManaged(staged)
+	proc.findErr = errXrayNotFound
+	loop.node.ApplyDesired(t.Context(), d)
+	proc.findErr = nil
+	if loop.node.Settled() || proc.killCount() != kills || !strings.Contains(loop.node.xrayErr, "xray_process_not_found") {
+		t.Errorf("expected a deferred reload before the agent restarted, got %q", loop.node.xrayErr)
+	}
+	for _, step := range []string{"retry", "unchanged"} {
+		node := NewNodeConfig(loop.cfg, proc.fx, loop.node.caddy, discardLogger())
+		node.proc, node.settle = proc, 0
+		if err := node.Load(); err != nil {
+			t.Fatal(err)
+		}
+		engine := deadEngine(t, proc.fx, loop.cfg.CachePath)
+		if err := engine.LoadState(loop.cfg.CachePath); err != nil {
+			t.Fatal(err)
+		}
+		offline := NewLoop(engine, loop.stats, engine.core, proc.fx, node, loop.cfg, discardLogger())
+		offline.ApplyCached(t.Context())
+		if !node.Settled() || proc.killCount() != kills+1 {
+			t.Fatalf("%s: expected one confirmed reload across agent restarts, got %d", step, proc.killCount()-kills)
+		}
+	}
+}
+
 func TestGeoTransferSurvivesUserChanges(t *testing.T) {
 	for _, mode := range []string{"users", "new-selector"} {
 		t.Run(mode, func(t *testing.T) {

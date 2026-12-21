@@ -25,6 +25,7 @@ type geoSet struct {
 	refs     map[string][]string
 	files    map[string]os.FileInfo
 	newest   time.Time
+	pending  []string
 	failed   string
 	err      error
 }
@@ -100,6 +101,14 @@ func (g *GeoManager) prepare(ctx context.Context, core *CoreClient, s *geoSet) {
 			return
 		}
 		info, err := g.ensureFile(ctx, core, src, s.refs[src.Name])
+		if err == nil {
+			marker := g.path(src.SHA256) + ".reload"
+			if _, statErr := os.Lstat(marker); statErr == nil {
+				s.pending = append(s.pending, marker)
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				err = statErr
+			}
+		}
 		if err != nil {
 			s.failed = src.Name
 			s.err = fmt.Errorf("%s: %w", src.Name, err)
@@ -167,11 +176,7 @@ func (g *GeoManager) ensureFile(ctx context.Context, core *CoreClient, src GeoSo
 		err = tmp.Chmod(0o644)
 	}
 	if err == nil {
-		now := time.Now()
-		err = os.Chtimes(tmp.Name(), now, now)
-	}
-	if err == nil {
-		err = tmp.Sync()
+		err = fsync(tmp)
 	}
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
@@ -182,10 +187,28 @@ func (g *GeoManager) ensureFile(ctx context.Context, core *CoreClient, src GeoSo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := writeFileAtomic(path+".reload", nil, stateFileMode); err != nil {
+		return nil, err
+	}
 	if err := publishSynced(tmp.Name(), path); err != nil {
 		return nil, err
 	}
 	return os.Lstat(path)
+}
+
+func (g *GeoManager) confirmReload() {
+	if len(g.managed.pending) == 0 {
+		return
+	}
+	for _, path := range g.managed.pending {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			g.logger.Error("geo_reload_marker_remove_failed", "error", err.Error())
+		}
+	}
+	g.managed.pending = nil
+	if err := syncDir(g.dir); err != nil {
+		g.logger.Error("geo_reload_sync_failed", "error", err.Error())
+	}
 }
 
 func (g *GeoManager) setManaged(s *geoSet) {
