@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/ITG-Labs/sylph/pkg/clientroute"
-	"github.com/ITG-Labs/sylph/pkg/noderoute"
 	"github.com/ITG-Labs/sylph/services/core/internal/store"
 )
 
@@ -22,6 +21,7 @@ type GeoTagsStatus struct {
 	Loaded    bool       `json:"loaded"`
 	Release   string     `json:"release"`
 	FetchedAt *time.Time `json:"fetched_at"`
+	SRSStatus string     `json:"srs_status,omitempty"`
 }
 
 type ClientRoutingView struct {
@@ -35,8 +35,9 @@ type ClientRoutingView struct {
 }
 
 type ClientRoutingFeed struct {
-	UpdatedAt time.Time          `json:"updated_at"`
-	Rules     []clientroute.Rule `json:"rules"`
+	UpdatedAt time.Time             `json:"updated_at"`
+	Rules     []clientroute.Rule    `json:"rules"`
+	Geo       clientroute.GeoConfig `json:"geo,omitzero"`
 }
 
 func (s *Service) ClientGeoTags(ctx context.Context) (*clientroute.Tags, error) {
@@ -54,25 +55,33 @@ func (s *Service) ClientGeoTags(ctx context.Context) (*clientroute.Tags, error) 
 func cleanTags(in []string) []string {
 	out := []string{}
 	for _, v := range in {
-		if geoTagPattern.MatchString(v) && !slices.Contains(out, v) {
+		if geoTagPattern.MatchString(v) {
 			out = append(out, v)
 		}
 	}
 	slices.Sort(out)
-	return out
+	return slices.Compact(out)
 }
 
 func (s *Service) PutClientGeoTags(ctx context.Context, t clientroute.Tags) (bool, error) {
+	raw, changed, err := s.prepareClientTags(ctx, t)
+	if err != nil {
+		return false, err
+	}
+	return changed, s.store.PutClientGeoTags(ctx, raw)
+}
+
+func (s *Service) prepareClientTags(ctx context.Context, t clientroute.Tags) (json.RawMessage, bool, error) {
 	if len(t.Geosite) > maxGeoTags || len(t.Geoip) > maxGeoTags {
-		return false, fieldErr("tags", fmt.Sprintf("at most %d tags per list", maxGeoTags))
+		return nil, false, fieldErr("tags", fmt.Sprintf("at most %d tags per list", maxGeoTags))
 	}
 	next := clientroute.Tags{Release: t.Release, Geosite: cleanTags(t.Geosite), Geoip: cleanTags(t.Geoip), FetchedAt: time.Now().UTC()}
 	if len(next.Geosite) == 0 || len(next.Geoip) == 0 {
-		return false, fieldErr("tags", "geosite and geoip lists must not be empty")
+		return nil, false, fieldErr("tags", "geosite and geoip lists must not be empty")
 	}
 	prev, err := s.ClientGeoTags(ctx)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	listsChanged := prev == nil || !slices.Equal(prev.Geosite, next.Geosite) || !slices.Equal(prev.Geoip, next.Geoip)
 	changed := listsChanged || prev.Release != next.Release
@@ -81,14 +90,10 @@ func (s *Service) PutClientGeoTags(ctx context.Context, t clientroute.Tags) (boo
 		next.ChangedAt = prev.ChangedAt
 	}
 	raw, err := json.Marshal(next)
-	if err != nil {
-		return false, err
-	}
-	return changed, s.store.PutClientGeoTags(ctx, raw)
+	return raw, changed, err
 }
 
-func (s *Service) loadClientRouting(ctx context.Context) (store.ClientRouting, []clientroute.Rule, error) {
-	cr, err := s.store.GetClientRouting(ctx)
+func clientRules(cr store.ClientRouting, err error) (store.ClientRouting, []clientroute.Rule, error) {
 	if err != nil {
 		return cr, nil, err
 	}
@@ -99,34 +104,94 @@ func (s *Service) loadClientRouting(ctx context.Context) (store.ClientRouting, [
 	return cr, rules, nil
 }
 
+func clientGeoConfig(cr store.ClientRouting, rules []clientroute.Rule) clientroute.GeoConfig {
+	if cr.Geo == nil {
+		return clientroute.GeoConfig{}
+	}
+	geo := clientroute.GeoConfig{
+		GeoipURL: cr.Geo["geoip"].URL, GeositeURL: cr.Geo["geosite"].URL,
+		SRSStatus: clientroute.SRSLoaded,
+	}
+	if !cr.SRS.Loaded() {
+		geo.SRSStatus = clientroute.SRSUnavailable
+		return geo
+	}
+	if cr.SRSFailed {
+		geo.SRSStatus = clientroute.SRSStale
+	}
+	for _, r := range rules {
+		if r.Disabled {
+			continue
+		}
+		for _, code := range cr.SRS.Missing(r) {
+			if !slices.Contains(geo.MissingSRS, code) {
+				geo.MissingSRS = append(geo.MissingSRS, code)
+			}
+		}
+	}
+	return geo
+}
+
+func clientValidationTags(cr store.ClientRouting) *clientroute.Tags {
+	if cr.Geo == nil {
+		return cr.SRS
+	}
+	return cr.Geo.ClientTags()
+}
+
+func (s *Service) ClientRoutingIssues(ctx context.Context, rule clientroute.Rule) ([]clientroute.Issue, error) {
+	issues, err := s.ClientDraftIssues(ctx, []clientroute.Rule{rule})
+	if err != nil {
+		return nil, err
+	}
+	return issues[0], nil
+}
+
+func (s *Service) ClientDraftIssues(ctx context.Context, draft []clientroute.Rule) ([][]clientroute.Issue, error) {
+	cr, err := s.store.ClientRoutingAdmin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tags := clientValidationTags(cr)
+	rules, err := clientroute.Validate(draft, tags)
+	if err != nil {
+		return nil, geoWriteError(err)
+	}
+	return clientIssues(rules, clientGeoConfig(cr, rules)), nil
+}
+
+func clientIssues(rules []clientroute.Rule, geo clientroute.GeoConfig) [][]clientroute.Issue {
+	issues := make([][]clientroute.Issue, len(rules))
+	for i, r := range rules {
+		issues[i] = append([]clientroute.Issue{}, clientroute.IssuesFor(r, geo)...)
+	}
+	for _, i := range clientroute.SimpleXrayTruncated(rules) {
+		issues[i] = append(issues[i], clientroute.Issue{Client: clientroute.SimpleXray, Skip: true, Reason: "limits"})
+	}
+	return issues
+}
+
 func (s *Service) GetClientRouting(ctx context.Context) (*ClientRoutingView, error) {
-	cr, rules, err := s.loadClientRouting(ctx)
+	cr, rules, err := clientRules(s.store.ClientRoutingAdmin(ctx))
 	if err != nil {
 		return nil, err
 	}
-	tags, err := s.ClientGeoTags(ctx)
-	if err != nil {
-		return nil, err
-	}
+	tags := clientValidationTags(cr)
+	geo := clientGeoConfig(cr, rules)
 	v := &ClientRoutingView{
 		Rules: rules, Revision: cr.Revision, UpdatedAt: cr.UpdatedAt,
-		Issues: make([][]clientroute.Issue, len(rules)), Missing: make([][]string, len(rules)),
+		Issues: clientIssues(rules, geo), Missing: make([][]string, len(rules)),
 		Overlaps: clientroute.Overlaps(rules),
 	}
 	if v.Overlaps == nil {
 		v.Overlaps = []clientroute.Overlap{}
 	}
-	if tags.Loaded() {
-		v.Geo = GeoTagsStatus{Loaded: true, Release: tags.Release, FetchedAt: &tags.FetchedAt}
-	}
-	for _, i := range clientroute.SimpleXrayTruncated(rules) {
-		v.Issues[i] = append(v.Issues[i], clientroute.Issue{Client: clientroute.SimpleXray, Skip: true, Reason: "limits"})
+	v.Geo.Loaded = tags.Loaded()
+	v.Geo.SRSStatus = geo.SRSStatus
+	if cr.SRS.Loaded() {
+		v.Geo.Release, v.Geo.FetchedAt = cr.SRS.Release, &cr.SRS.FetchedAt
 	}
 	for i, r := range rules {
-		v.Issues[i] = append(clientroute.Issues(r), v.Issues[i]...)
-		if v.Issues[i] == nil {
-			v.Issues[i] = []clientroute.Issue{}
-		}
 		v.Missing[i] = tags.Missing(r)
 		if v.Missing[i] == nil {
 			v.Missing[i] = []string{}
@@ -136,17 +201,19 @@ func (s *Service) GetClientRouting(ctx context.Context) (*ClientRoutingView, err
 }
 
 func (s *Service) PutClientRouting(ctx context.Context, rules []clientroute.Rule, revision int64) (*ClientRoutingView, error) {
-	tags, err := s.ClientGeoTags(ctx)
+	cr, err := s.store.GetClientRouting(ctx)
 	if err != nil {
 		return nil, err
 	}
-	norm, err := clientroute.Validate(rules, tags)
-	var fe *noderoute.FieldError
-	if errors.As(err, &fe) {
-		return nil, fieldErr(fe.Field, fe.Message)
-	}
-	if err != nil {
-		return nil, err
+	norm := rules
+	if cr.Geo == nil {
+		if s.store.ManagedGeo() {
+			return nil, geoWriteError(store.ErrGeoPending)
+		}
+		norm, err = clientroute.Validate(rules, cr.SRS)
+		if err != nil {
+			return nil, geoWriteError(err)
+		}
 	}
 	for i, r := range norm {
 		if r.Action != clientroute.ActionNode {
@@ -165,23 +232,20 @@ func (s *Service) PutClientRouting(ctx context.Context, rules []clientroute.Rule
 	if _, err := s.store.PutClientRouting(ctx, raw, revision); errors.Is(err, store.ErrStaleRevision) {
 		return nil, &ConflictError{Field: "revision", Message: "client routing was changed by someone else: reload it"}
 	} else if err != nil {
-		return nil, err
+		return nil, geoWriteError(err)
 	}
 	return s.GetClientRouting(ctx)
 }
 
 func (s *Service) clientRoutingFeed(ctx context.Context) (*ClientRoutingFeed, error) {
-	cr, rules, err := s.loadClientRouting(ctx)
+	cr, rules, err := clientRules(s.store.GetClientRouting(ctx))
 	if err != nil || len(rules) == 0 || cr.UpdatedAt == nil {
 		return nil, err
 	}
-	tags, err := s.ClientGeoTags(ctx)
-	if err != nil {
-		return nil, err
-	}
+	tags := cr.SRS
 	feed := &ClientRoutingFeed{UpdatedAt: *cr.UpdatedAt, Rules: []clientroute.Rule{}}
-	for _, r := range rules {
-		if len(tags.Missing(r)) == 0 {
+	for _, r := range clientroute.Active(rules) {
+		if cr.Geo != nil || len(tags.Missing(r)) == 0 {
 			feed.Rules = append(feed.Rules, r)
 		} else if tags.ChangedAt.After(feed.UpdatedAt) {
 			feed.UpdatedAt = tags.ChangedAt
@@ -190,5 +254,6 @@ func (s *Service) clientRoutingFeed(ctx context.Context) (*ClientRoutingFeed, er
 	if len(feed.Rules) == 0 {
 		return nil, nil
 	}
+	feed.Geo = clientGeoConfig(cr, feed.Rules)
 	return feed, nil
 }

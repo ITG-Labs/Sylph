@@ -2,10 +2,14 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
 
 	"github.com/ITG-Labs/sylph/pkg/apiclient"
 	"github.com/ITG-Labs/sylph/pkg/mtls"
@@ -22,13 +26,26 @@ type SyncUser struct {
 type GeoSource struct {
 	Name      string `json:"name"`
 	Kind      string `json:"kind"`
-	URL       string `json:"url"`
-	SHA256URL string `json:"sha256_url"`
+	URL       string `json:"url,omitempty"`
+	SHA256URL string `json:"sha256_url,omitempty"`
+	SHA256    string `json:"sha256,omitempty"`
+	Size      int64  `json:"size,omitempty"`
 }
 
 type SyncGeo struct {
-	Generation int64       `json:"generation"`
+	Version    int         `json:"version,omitempty"`
+	Generation int64       `json:"generation,omitempty"`
 	Sources    []GeoSource `json:"sources"`
+}
+
+func (g *SyncGeo) managed() bool {
+	return g != nil && g.Version == 2
+}
+
+var geoSHA = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func validGeoFile(sha string, size int64) bool {
+	return geoSHA.MatchString(sha) && size > 0 && size <= 200<<20
 }
 
 type Reality struct {
@@ -135,11 +152,26 @@ func newCoreClientForTest(cfg *Config, logger *slog.Logger) *CoreClient {
 
 func (c *CoreClient) SyncUsers(ctx context.Context, knownVersion int64) (*SyncResp, error) {
 	var resp SyncResp
-	body := map[string]any{"known_version": knownVersion, "per_inbound": true, "xhttp": true}
+	body := map[string]any{"known_version": knownVersion, "per_inbound": true, "xhttp": true, "geo_v2": true}
 	if err := c.api.Do(ctx, http.MethodPost, "/v1/sync/users", body, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
+}
+
+func (c *CoreClient) DownloadGeo(ctx context.Context, sha string, dst io.Writer, size int64) error {
+	if !validGeoFile(sha, size) {
+		return fmt.Errorf("invalid geo sha256 or size")
+	}
+	hash := sha256.New()
+	n, err := c.api.Download(ctx, "/v1/sync/geo/"+sha, io.MultiWriter(dst, hash), size)
+	if err != nil {
+		return err
+	}
+	if n != size || hex.EncodeToString(hash.Sum(nil)) != sha {
+		return fmt.Errorf("geo size or sha256 mismatch")
+	}
+	return nil
 }
 
 func (c *CoreClient) ReportDeltas(ctx context.Context, batch *Batch) (bool, error) {
@@ -157,8 +189,9 @@ func (c *CoreClient) Heartbeat(ctx context.Context, hb Heartbeat) error {
 }
 
 type GeoStatus struct {
-	SHA256       string `json:"sha256,omitempty"`
-	Size         int64  `json:"size,omitempty"`
-	DownloadedAt string `json:"downloaded_at,omitempty"`
-	Error        string `json:"error,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
+	AppliedSHA256 string `json:"applied_sha256,omitempty"`
+	Size          int64  `json:"size,omitempty"`
+	DownloadedAt  string `json:"downloaded_at,omitempty"`
+	Error         string `json:"error,omitempty"`
 }

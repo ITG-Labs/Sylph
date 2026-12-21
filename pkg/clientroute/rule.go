@@ -19,13 +19,27 @@ const (
 )
 
 type Rule struct {
-	Name    string   `json:"name"`
-	Action  string   `json:"action"`
-	NodeID  int64    `json:"node_id,omitempty"`
-	Domain  []string `json:"domain,omitempty"`
-	IP      []string `json:"ip,omitempty"`
-	Port    string   `json:"port,omitempty"`
-	Network string   `json:"network,omitempty"`
+	Name           string   `json:"name"`
+	Action         string   `json:"action"`
+	NodeID         int64    `json:"node_id,omitempty"`
+	Domain         []string `json:"domain,omitempty"`
+	IP             []string `json:"ip,omitempty"`
+	Port           string   `json:"port,omitempty"`
+	Network        string   `json:"network,omitempty"`
+	Disabled       bool     `json:"disabled,omitempty"`
+	DisabledReason string   `json:"disabled_reason,omitempty"`
+}
+
+func Active(rules []Rule) []Rule {
+	var out []Rule
+	for _, r := range rules {
+		if !r.Disabled {
+			r.Domain = slices.Clone(r.Domain)
+			r.IP = slices.Clone(r.IP)
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 type Tags struct {

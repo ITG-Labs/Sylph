@@ -1,7 +1,10 @@
 package clientroute
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,6 +52,122 @@ func TestDetectClient(t *testing.T) {
 			t.Fatalf("%q: detected %q", ua, got)
 		}
 	}
+}
+
+func decodeIncy(t *testing.T, link string) map[string]any {
+	t.Helper()
+	payload, ok := strings.CutPrefix(link, "incy://routing/onadd/")
+	if !ok {
+		t.Fatalf("bad Incy prefix: %.40s", link)
+	}
+	raw, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profile map[string]any
+	if err := json.Unmarshal(raw, &profile); err != nil {
+		t.Fatal(err)
+	}
+	return profile
+}
+
+func TestIncyRouting(t *testing.T) {
+	rules, err := Validate([]Rule{
+		{Name: "node", Action: ActionNode, NodeID: 1, Domain: []string{"suffix:example.com", "geosite:google"}},
+		{Name: "proxy", Action: ActionProxy, Domain: []string{"example.com", "domain:example.com"}},
+		{Name: "net", Action: ActionProxy, IP: []string{"2001:db8::/32", "2001:db8::/32"}},
+		{Name: "direct", Action: ActionDirect, Domain: []string{"local.example"}},
+		{Name: "local", Action: ActionDirect, IP: []string{"geoip:ru", "10.0.0.0/8"}},
+		{Name: "ads", Action: ActionBlock, Domain: []string{"ads.example", "ads.example"}},
+		{Name: "ban", Action: ActionBlock, IP: []string{"192.0.2.1"}},
+	}, &Tags{Geoip: []string{"ru"}, Geosite: []string{"google"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := Input{Title: `Шлюз "🔥"`, UpdatedAt: time.Unix(1790000000, 0)}
+	for _, r := range rules {
+		in.Rules = append(in.Rules, Resolved{Rule: r})
+	}
+	in.Rules[0].ServerName = "Berlin"
+	got := decodeIncy(t, mustRender(t, Incy, in))
+	want := map[string]any{
+		"Name": `Шлюз "🔥"`, "GlobalProxy": "true", "LastUpdated": "1790000000",
+		"Geoipurl": GeoipURL, "Geositeurl": GeositeURL,
+		"RemoteDNSType": "DoH", "RemoteDNSDomain": "https://cloudflare-dns.com/dns-query", "RemoteDNSIP": "1.1.1.1",
+		"DomesticDNSType": "DoU", "DomesticDNSDomain": "", "DomesticDNSIP": "77.88.8.8",
+		"DnsHosts": map[string]any{"cloudflare-dns.com": "1.1.1.1"}, "DomainStrategy": "IPIfNonMatch", "FakeDNS": "false",
+		"ProxySites": []any{"example.com", "geosite:google"}, "ProxyIp": []any{"2001:db8::/32"},
+		"DirectSites": []any{"local.example"}, "DirectIp": []any{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255", "geoip:ru"},
+		"BlockSites": []any{"ads.example"}, "BlockIp": []any{"192.0.2.1"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Incy = %#v", got)
+	}
+	if in.Rules[0].Domain[0] != "domain:example.com" {
+		t.Fatal("render modified the shared domain list")
+	}
+}
+
+func TestClientGeoMatrix(t *testing.T) {
+	in := Input{Title: "VPN", UpdatedAt: time.Unix(1790000000, 0), Rules: []Resolved{
+		{Rule: Rule{Name: "mixed", Action: ActionDirect, Domain: []string{"domain:also.example", "geosite:missing"}}},
+		{Rule: Rule{Name: "ip", Action: ActionBlock, IP: []string{"geoip:ru"}}},
+		{Rule: Rule{Name: "exact", Action: ActionProxy, Domain: []string{"domain:other.example", "full:exact.example"}}},
+	}}
+	const ip, site = "https://db.example/ip.dat", "https://db.example/site.dat?foo=1&bar=2"
+	if err := json.Unmarshal([]byte(`{"geo":{"geoip_url":"https://db.example/ip.dat","geosite_url":"https://db.example/site.dat?foo=1&bar=2","srs_status":"stale","missing_srs":["geosite:missing"]}}`), &in); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("Happ", func(t *testing.T) {
+		p := checkHapp(t, mustRender(t, Happ, in))
+		if p.Strings["Geoipurl"] != ip || p.Strings["Geositeurl"] != site || p.Strings["UseChunkFiles"] != "false" ||
+			!slices.Equal(p.Lists["DirectSites"], []string{"domain:also.example", "geosite:missing"}) {
+			t.Fatalf("Happ = %+v", p)
+		}
+	})
+	t.Run("Incy", func(t *testing.T) {
+		p := decodeIncy(t, mustRender(t, Incy, in))
+		if p["Geoipurl"] != ip || p["Geositeurl"] != site || !reflect.DeepEqual(p["DirectSites"], []any{"also.example", "geosite:missing"}) ||
+			!reflect.DeepEqual(p["ProxySites"], []any{}) || !reflect.DeepEqual(p["BlockIp"], []any{"geoip:ru"}) {
+			t.Fatalf("Incy = %+v", p)
+		}
+	})
+	t.Run("SimpleXray", func(t *testing.T) {
+		p := checkSimpleXray(t, mustRender(t, SimpleXray, in))
+		if p.GeoipURL == nil || *p.GeoipURL != ip || p.GeositeURL == nil || *p.GeositeURL != site ||
+			len(p.Routing.Blocks) != 3 || p.Routing.Blocks[0].Text != "# mixed\nsuffix:also.example\ngeosite:missing" {
+			t.Fatalf("SimpleXray = %+v", p)
+		}
+	})
+	t.Run("ITGRay", func(t *testing.T) {
+		want := []Issue{{Client: ITGRay, Reason: "srs_source"}, {Client: ITGRay, Skip: true, Reason: "srs_missing"}}
+		if got := IssuesFor(in.Rules[0].Rule, in.Geo); !slices.Equal(got, want) {
+			t.Errorf("mixed rule: %+v", got)
+		}
+		rules := checkITGRay(t, mustRender(t, ITGRay, in)).Groups[0].Rules
+		if len(rules) != 2 || rules[0].Name != "ip" || rules[1].Name != "exact" {
+			t.Fatalf("ITG Ray = %+v", rules)
+		}
+		unverified := in
+		unverified.Geo.SRSStatus, unverified.Geo.MissingSRS = "unavailable", nil
+		rules = checkITGRay(t, mustRender(t, ITGRay, unverified)).Groups[0].Rules
+		if len(rules) != 3 || rules[0].Name != "mixed" {
+			t.Fatalf("ITG Ray without SRS = %+v", rules)
+		}
+	})
+	t.Run("SimpleXray limits", func(t *testing.T) {
+		scoped := Input{Geo: in.Geo}
+		for i := range 33 {
+			scoped.Rules = append(scoped.Rules, Resolved{Rule: Rule{Name: "node", Action: ActionNode, NodeID: int64(i + 1), Domain: []string{"domain:a.ru", "full:b.ru"}}, ServerName: fmt.Sprintf("server %d", i)})
+		}
+		if p := checkSimpleXray(t, mustRender(t, SimpleXray, scoped)); len(p.Routing.Blocks) != 32 {
+			t.Fatalf("expected 32 blocks and 64 compiled rules, got %d blocks", len(p.Routing.Blocks))
+		}
+		scoped.Rules[0].Domain = append(scoped.Rules[0].Domain, "geosite:google")
+		if p := checkSimpleXray(t, mustRender(t, SimpleXray, scoped)); len(p.Routing.Blocks) != 31 {
+			t.Fatalf("expected 31 blocks after exceeding 64 compiled rules, got %d", len(p.Routing.Blocks))
+		}
+	})
 }
 
 func TestRenderHapp(t *testing.T) {

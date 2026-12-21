@@ -5,7 +5,6 @@ import { PageHeader } from "@/components/layout/PageHeader"
 import { ActionDialog } from "@/components/common/ActionDialog"
 import { LoadError, LoadingBlock } from "@/components/common/QueryState"
 import { Section } from "@/components/common/Section"
-import { GeoSourcesSection } from "@/components/routing/GeoSourcesSection"
 import { BotSection } from "@/components/settings/BotSection"
 import { NotificationsSection } from "@/components/settings/NotificationsSection"
 import { Button } from "@/components/ui/button"
@@ -115,10 +114,6 @@ export function SettingsPage() {
 
       <div className="mt-4">
         <NotificationsSection settings={s} />
-      </div>
-
-      <div className="mt-4">
-        <GeoSourcesSection />
       </div>
 
       <ActionDialog

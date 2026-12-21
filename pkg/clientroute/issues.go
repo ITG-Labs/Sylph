@@ -12,9 +12,10 @@ const (
 	Happ       Client = "happ"
 	ITGRay     Client = "itgray"
 	SimpleXray Client = "simplexray"
+	Incy       Client = "incy"
 )
 
-var Clients = []Client{Happ, ITGRay, SimpleXray}
+var Clients = []Client{Happ, ITGRay, SimpleXray, Incy}
 
 type Issue struct {
 	Client Client `json:"client"`
@@ -71,33 +72,53 @@ func numericDomain(r Rule) bool {
 }
 
 func Issues(r Rule) []Issue {
+	return IssuesFor(r, GeoConfig{})
+}
+
+func usesCustomGeo(r Rule, geo GeoConfig) bool {
+	return geo.GeositeURL != GeositeURL && hasPrefix(r.Domain, "geosite:") ||
+		geo.GeoipURL != GeoipURL && hasPrefix(r.IP, "geoip:")
+}
+
+func IssuesFor(r Rule, geo GeoConfig) []Issue {
+	if r.Disabled {
+		return nil
+	}
+	geo = geo.withDefaults()
 	var out []Issue
 	for _, c := range Clients {
-		if issue, ok := issueOf(r, c); ok {
+		if c == ITGRay && usesCustomGeo(r, geo) {
+			out = append(out, Issue{Client: c, Reason: "srs_source"})
+		}
+		if issue, ok := issueOf(r, c, geo); ok {
 			out = append(out, issue)
 		}
 	}
 	return out
 }
 
-func issueOf(r Rule, c Client) (Issue, bool) {
+func issueOf(r Rule, c Client, geo GeoConfig) (Issue, bool) {
 	skip := func(reason string) (Issue, bool) { return Issue{Client: c, Skip: true, Reason: reason}, true }
-	switch c {
-	case Happ:
-		switch {
-		case r.Port != "":
+	if c == Happ || c == Incy || c == SimpleXray {
+		if r.Port != "" {
 			return skip("port")
-		case r.Network != "":
+		}
+		if r.Network != "" {
 			return skip("network")
-		case r.Action == ActionNode:
+		}
+	}
+	switch c {
+	case Happ, Incy:
+		if c == Incy {
+			if reason := unsupportedIncyCondition(r); reason != "" {
+				return skip(reason)
+			}
+		}
+		if r.Action == ActionNode {
 			return Issue{Client: c, Reason: "node_via_active"}, true
 		}
 	case SimpleXray:
 		switch {
-		case r.Port != "":
-			return skip("port")
-		case r.Network != "":
-			return skip("network")
 		case hasPrefix(r.Domain, "keyword:"):
 			return skip("keyword")
 		case hasPrefix(r.Domain, "regexp:"):
@@ -107,12 +128,30 @@ func issueOf(r Rule, c Client) (Issue, bool) {
 		case numericDomain(r):
 			return skip("domain_format")
 		}
+	case ITGRay:
+		if !hasPrefix(r.Domain, "geosite:") && !hasPrefix(r.IP, "geoip:") {
+			return Issue{}, false
+		}
+		if geo.SRSStatus == SRSUnavailable {
+			return Issue{Client: c, Reason: "srs_unavailable"}, true
+		}
+		for _, code := range geo.MissingSRS {
+			if contains(r.Domain, code) || contains(r.IP, code) {
+				return skip("srs_missing")
+			}
+		}
+		if geo.SRSStatus == SRSStale {
+			return Issue{Client: c, Reason: "srs_stale"}, true
+		}
 	}
 	return Issue{}, false
 }
 
-func skipped(r Rule, c Client) bool {
-	issue, ok := issueOf(r, c)
+func skipped(r Rule, c Client, geo GeoConfig) bool {
+	if r.Disabled {
+		return true
+	}
+	issue, ok := issueOf(r, c, geo)
 	return ok && issue.Skip
 }
 
@@ -137,10 +176,13 @@ func matchValues(r Rule) []string {
 func Overlaps(rules []Rule) []Overlap {
 	var out []Overlap
 	for i, r := range rules {
+		if r.Disabled {
+			continue
+		}
 		seen := map[int]bool{}
 		for _, v := range matchValues(r) {
 			for j := i - 1; j >= 0; j-- {
-				if sameAction(rules[j].Action, r.Action) || !containsValue(rules[j], v) {
+				if rules[j].Disabled || sameAction(rules[j].Action, r.Action) || !containsValue(rules[j], v) {
 					continue
 				}
 				if !seen[j] {

@@ -1,212 +1,177 @@
-import { useEffect, useState } from "react"
+import { useMemo, useRef, type ReactNode } from "react"
 import { Link } from "react-router"
-import { Pencil, Plus, RefreshCw, Trash2 } from "lucide-react"
-import { ActionDialog } from "@/components/common/ActionDialog"
-import { LoadError, LoadingBlock } from "@/components/common/QueryState"
-import { Empty, Section } from "@/components/common/Section"
-import { GeoStatusList } from "@/components/node/NodeRoutingSection"
+import { Check, Ellipsis, Globe2, Info, LoaderCircle, Network, Pencil, RefreshCw, Trash2, TriangleAlert } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { core } from "@/lib/api"
-import { ApiError, describeError } from "@/lib/errors"
-import { useGeoSources, useInvalidate, useNodes } from "@/lib/queries"
-import { sourcePattern, translateRouting, type GeoSource } from "@/lib/routing"
-import { Field } from "./parts"
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { fmtBytes, fmtDateTime, plural } from "@/lib/format"
+import {
+  defaultGeoURL, geoAvailable, geoBusy, geoKinds, geoSourceCaptions, rulePath, ruleTitle, type GeoCatalog, type GeoSource,
+} from "@/lib/geo"
+import { useGeoCategories, useGeoJobs } from "@/lib/queries"
+import { cn } from "@/lib/utils"
+import type { SourceAction } from "./GeoSourceDialog"
 
-const reserved = ["full", "domain", "keyword", "regexp", "geosite", "geoip", "ext", "ext-ip", "ext-domain", "ext-site", "dotless"]
-const labels: Record<string, string> = { name: "Имя", kind: "Тип", url: "Ссылка", sha256_url: "SHA-256" }
-
-function geoError(err: unknown): string {
-  if (err instanceof ApiError && labels[err.field]) {
-    if (err.status === 409 && /already exists/.test(err.message)) return "Источник с таким именем уже существует"
-    if (/must be a public https URL/.test(err.message)) return `${labels[err.field]}: укажите публичную ссылку https`
-    if (/not a built-in prefix/.test(err.message)) return "Имя: a-z, 0-9 и дефис, до 32 символов; встроенные префиксы недопустимы"
-    return `${labels[err.field]}: ${translateRouting(err.message)}`
-  }
-  return describeError(err)
-}
-
-const httpsOk = (u: string) => /^https:\/\/[^\s/?#]+\.[^\s/?#]+([/?#]\S*)?$/.test(u)
-
-function SourceDialog({ open, onOpenChange, source, onDone }: { open: boolean; onOpenChange: (v: boolean) => void; source?: GeoSource; onDone: () => Promise<unknown> }) {
-  const [name, setName] = useState("")
-  const [kind, setKind] = useState<"domain" | "ip">("domain")
-  const [url, setUrl] = useState("")
-  const [sum, setSum] = useState("")
-
-  useEffect(() => {
-    if (!open) return
-    setName(source?.name ?? "")
-    setKind(source?.kind ?? "domain")
-    setUrl(source?.url ?? "")
-    setSum(source?.sha256_url ?? "")
-  }, [open, source])
-
-  const n = name.trim()
-  const nameErr = n && (!sourcePattern.test(n) || reserved.includes(n)) ? "a-z, 0-9 и дефис, до 32 символов; имена geosite, geoip, ext и т. п. недопустимы" : null
-  const urlErr = url.trim() && !httpsOk(url.trim()) ? "укажите ссылку вида https://…" : null
-  const sumErr = sum.trim() && !httpsOk(sum.trim()) ? "укажите ссылку вида https://…" : null
-  const ok = n !== "" && !nameErr && url.trim() !== "" && !urlErr && !sumErr
-
+function Warning({ children }: { children: ReactNode }) {
   return (
-    <ActionDialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title={source ? `Источник ${source.name}` : "Новый источник geo-базы"}
-      description="файл .dat в формате xray; нода загружает его автоматически, если источник используется в её профиле"
-      consequences={source ? <p>Ноды, в профилях которых используется источник, загрузят базу по новой ссылке; при изменении файла xray перезапустится.</p> : undefined}
-      confirmLabel={source ? "Сохранить" : "Добавить"}
-      canConfirm={ok}
-      success={source ? "Источник сохранён" : "Источник добавлен"}
-      onConfirm={async () => {
-        const body = { name: n, kind, url: url.trim(), sha256_url: sum.trim() }
-        try {
-          if (source) await core.patch(`/v1/admin/geo-sources/${source.id}`, body)
-          else await core.post("/v1/admin/geo-sources", body)
-        } catch (err) {
-          throw new Error(geoError(err))
-        }
-        await onDone()
-      }}
-    >
-      <div className="grid gap-4 sm:grid-cols-[1fr_10rem]">
-        <Field id="geo-name" label="Имя" error={nameErr} hint={n ? `в правилах: ${n}:тег` : "используется в правилах в формате имя:тег"}>
-          <Input id="geo-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="ru-blocked" className="font-mono" />
-        </Field>
-        <Field label="Содержимое">
-          <Select value={kind} onValueChange={(v) => setKind(v as "domain" | "ip")}>
-            <SelectTrigger>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="domain">домены</SelectItem>
-              <SelectItem value="ip">IP</SelectItem>
-            </SelectContent>
-          </Select>
-        </Field>
-      </div>
-      <Field id="geo-url" label="Ссылка на файл" error={urlErr} hint="только https, размер до 200 МБ">
-        <Input id="geo-url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://github.com/…/releases/latest/download/geosite.dat" inputMode="url" className="font-mono text-xs" />
-      </Field>
-      <Field id="geo-sum" label="Ссылка на SHA-256" error={sumErr} hint="необязательно; файл формата sha256sum для проверки загруженной базы">
-        <Input id="geo-sum" value={sum} onChange={(e) => setSum(e.target.value)} placeholder="https://…/geosite.dat.sha256sum" inputMode="url" className="font-mono text-xs" />
-      </Field>
-    </ActionDialog>
+    <div role="alert" className="tint-rim flex gap-2.5 rounded-xl border border-warning/25 bg-warning/[0.07] p-3 text-sm">
+      <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warning" />
+      <div className="min-w-0 break-words">{children}</div>
+    </div>
   )
 }
 
-export function GeoSourcesSection() {
-  const sources = useGeoSources()
-  const nodes = useNodes()
-  const invalidate = useInvalidate()
-  const [edit, setEdit] = useState<GeoSource | "new" | null>(null)
-  const [del, setDel] = useState<GeoSource | null>(null)
-  const [refresh, setRefresh] = useState(false)
-  const reporting = (nodes.data ?? []).filter((n) => n.geo_status && Object.keys(n.geo_status).length > 0)
-  const done = () => invalidate(["geo-sources"], ["profiles"], ["audit"])
-
+function CatalogNotices({ catalog }: { catalog: GeoCatalog }) {
+  const { ready, incompatible_nodes, problems, srs, sources } = catalog
+  const external = sources.some((s) => s.scope === "client" && (s.verified_url || s.url) !== defaultGeoURL(s.name))
   return (
-    <Section
-      title="Geo-базы"
-      description="собственные списки доменов и IP-адресов для правил маршрутизации в дополнение к встроенным geosite: и geoip: из образа xray"
-      className="max-w-3xl"
-      action={
-        <Button size="sm" onClick={() => setEdit("new")}>
-          <Plus />
-          Источник
-        </Button>
-      }
-    >
-      <div className="flex flex-col gap-5">
-        {sources.isPending ? (
-          <LoadingBlock rows={2} />
-        ) : sources.isError ? (
-          <LoadError error={sources.error} onRetry={() => void sources.refetch()} />
-        ) : !sources.data.length ? (
-          <Empty>Собственных источников нет; в правилах доступны только встроенные geosite: и geoip:</Empty>
-        ) : (
-          <div className="flex flex-col gap-2">
-            {sources.data.map((s) => (
-              <div key={s.id} className="well flex items-start gap-2 rounded-xl p-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-sm font-medium">{s.name}</span>
-                    <Badge variant="secondary">{s.kind === "domain" ? "домены" : "IP"}</Badge>
-                    {s.sha256_url && <Badge variant="outline">SHA-256</Badge>}
-                  </div>
-                  <div className="mt-1 truncate font-mono text-xs text-muted-foreground" title={s.url}>
-                    {s.url}
-                  </div>
-                </div>
-                <Button variant="ghost" size="icon-sm" aria-label="Изменить источник" onClick={() => setEdit(s)}>
-                  <Pencil />
-                </Button>
-                <Button variant="ghost" size="icon-sm" aria-label="Удалить источник" onClick={() => setDel(s)}>
-                  <Trash2 />
-                </Button>
-              </div>
+    <>
+      {!ready && (
+        <Warning>
+          Каталог ещё не активирован. Можно обновлять базы и исправлять ссылки.
+          {incompatible_nodes.length > 0 && (
+            <p>Обновите агенты на нодах: {incompatible_nodes.map((node) => (
+              <Link key={node.node_id} className="mr-2 underline" to={`/nodes/${node.node_id}`}>{node.name}</Link>
+            ))}</p>
+          )}
+        </Warning>
+      )}
+      {problems.length > 0 && (
+        <Warning>
+          Из-за отсутствующих категорий отключено правил: {problems.length}. Отключение блокировки может разрешить ранее запрещённый трафик.
+          <ul className="mt-1 grid gap-1">
+            {problems.map((rule) => (
+              <li key={rulePath(rule)}>
+                <Link to={rulePath(rule)} className="underline">{ruleTitle(rule)}</Link>
+                {" — "}{rule.missing.length ? rule.missing.join(", ") : "категории доступны, включите правило вручную"}
+              </li>
             ))}
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <span className="text-xs text-muted-foreground">ноды загружают базы по кнопке обновления и при смене ссылки</span>
-              <Button size="sm" variant="secondary" onClick={() => setRefresh(true)}>
-                <RefreshCw />
-                Обновить на всех нодах
-              </Button>
-            </div>
-          </div>
-        )}
-        {reporting.length > 0 && (
-          <div className="flex flex-col gap-3">
-            <div className="text-sm font-medium">На нодах</div>
-            {reporting.map((n) => (
-              <div key={n.id} className="flex flex-col gap-1.5">
-                <Link to={`/nodes/${n.id}`} className="w-fit text-sm text-primary hover:underline">
-                  {n.name}
-                </Link>
-                <GeoStatusList status={n.geo_status} />
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+          </ul>
+        </Warning>
+      )}
+      {external && <Warning>ITG Ray использует runetfreedom. Категории могут отличаться.</Warning>}
+      {srs && (srs.status === "unavailable" ? (
+        <Warning>Список .srs недоступен. ITG Ray получит правила без проверки категорий.</Warning>
+      ) : (
+        <div className={cn("text-xs text-muted-foreground", srs.status === "stale" && "text-warning")}>
+          ITG Ray · {srs.status === "stale" ? "Не удалось обновить .srs, используется список от " : "Список .srs от "}
+          <time dateTime={srs.fetched_at ?? undefined}>{fmtDateTime(srs.fetched_at)}</time>
+        </div>
+      ))}
+    </>
+  )
+}
 
-      <SourceDialog open={edit !== null} onOpenChange={(v) => !v && setEdit(null)} source={edit === "new" || edit === null ? undefined : edit} onDone={done} />
-      <ActionDialog
-        open={del !== null}
-        onOpenChange={(v) => !v && setDel(null)}
-        title={`Удалить источник ${del?.name ?? ""}`}
-        consequences={<p>Удалить можно только источник, который не используется ни в одном профиле. Файл на нодах сохранится, но обновляться больше не будет.</p>}
-        destructive
-        confirmLabel="Удалить"
-        success="Источник удалён"
-        onConfirm={async () => {
-          try {
-            await core.del(`/v1/admin/geo-sources/${del!.id}`)
-          } catch (err) {
-            throw new Error(geoError(err))
-          }
-          await done()
-        }}
-      />
-      <ActionDialog
-        open={refresh}
-        onOpenChange={setRefresh}
-        title="Обновить geo-базы на всех нодах"
-        consequences={
-          <>
-            <p>Каждая нода повторно загрузит базы, используемые в её профиле.</p>
-            <p>Если файл изменился, xray перезапустится и открытые соединения на ноде прервутся. Если файл не изменился, ничего не произойдёт.</p>
-          </>
-        }
-        confirmLabel="Обновить"
-        success="Ноды загрузят базы при следующей синхронизации"
-        onConfirm={async () => {
-          await core.post("/v1/admin/geo-sources/refresh")
-          await invalidate(["nodes"], ["audit"])
-        }}
-      />
-    </Section>
+function SourceStatus({ source: s, busy }: { source: GeoSource; busy: boolean }) {
+  if (busy) return <LoaderCircle role="status" aria-label="Идёт проверка" className="size-4 animate-spin text-primary" />
+  if (s.last_error || s.job?.state === "failed") return <Badge variant="warning">Ошибка</Badge>
+  if (!geoAvailable(s)) return <Badge variant="outline">Ожидание</Badge>
+  if (s.scope === "client") return <Badge variant="success">Активна</Badge>
+  if (!s.nodes.length) return <Badge variant="outline">Без нод</Badge>
+  const applied = s.nodes.filter((n) => n.state === "applied").length
+  const done = applied === s.nodes.length
+  return (
+    <Badge variant={done ? "success" : "warning"}>
+      {done && <Check />}
+      {done && applied === 1 ? "1 нода" : `${applied} из ${s.nodes.length} нод`}
+    </Badge>
+  )
+}
+
+type OpenDialog = (action: SourceAction, trigger: HTMLButtonElement | null) => void
+
+function SourceCard({ source: s, caption, selected, busy, frozen, choose, open }: {
+  source: GeoSource
+  caption: ReturnType<typeof geoSourceCaptions>
+  selected: boolean
+  busy: boolean
+  frozen: boolean
+  choose: () => void
+  open: OpenDialog
+}) {
+  const trigger = useRef<HTMLButtonElement>(null)
+  const openingDialog = useRef(false)
+  const categories = useGeoCategories(s.id, s.revision)
+  const count = categories.data?.revision === s.revision ? categories.data.categories.length : undefined
+  const Icon = s.kind === "ip" ? Network : Globe2
+  const { label, title, showKey } = caption(s)
+  const show = (kind: Exclude<SourceAction["kind"], "add">) => {
+    openingDialog.current = true
+    open({ kind, source: s }, trigger.current)
+  }
+  return (
+    <div className={cn("glass-thin relative min-w-0 rounded-2xl transition-colors", selected ? "bg-primary/10 ring-1 ring-primary/60" : "hover:bg-white/8")}>
+      <button type="button" aria-pressed={selected} aria-label={title} onClick={choose}
+        className="flex w-full min-w-0 flex-col gap-3 rounded-2xl p-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring sm:p-4">
+        <span className="flex w-full min-w-0 items-center gap-3 pr-7">
+          <span className={cn("tint-rim hidden size-10 shrink-0 place-items-center rounded-xl sm:grid",
+            s.kind === "ip" ? "bg-info/12 text-info" : "bg-primary/15 text-primary")}>
+            <Icon className="size-5" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block font-semibold tracking-tight">{geoKinds[s.kind]}</span>
+            <span className={cn("block text-xs text-muted-foreground sm:text-sm", showKey ? "[overflow-wrap:anywhere]" : "truncate")} title={label}>{label}</span>
+          </span>
+          <span className="hidden sm:flex"><SourceStatus source={s} busy={busy} /></span>
+        </span>
+        <span className="flex w-full flex-wrap gap-x-1.5 gap-y-1 text-xs text-muted-foreground max-sm:flex-col sm:items-center">
+          <span>{count === undefined ? categories.isError ? "Ошибка загрузки" : "Загрузка…" : `${count.toLocaleString("ru-RU")} ${plural(count, "категория", "категории", "категорий")}`}</span>
+          <span className="hidden sm:inline">·</span>
+          <span>{s.active_id === null ? "Нет версии" : fmtBytes(s.size)}</span>
+          <span className="ml-auto hidden xl:inline">{fmtDateTime(s.checked_at)}</span>
+          {(busy || s.last_error || !geoAvailable(s) || s.nodes.some((n) => n.state !== "applied")) && (
+            <span className="sm:hidden"><SourceStatus source={s} busy={busy} /></span>
+          )}
+        </span>
+      </button>
+      <div className="absolute top-2 right-1 sm:top-5 sm:right-2">
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button ref={trigger} type="button" variant="ghost" size="icon-sm" aria-label={`Действия ${title}`}>
+              <Ellipsis className="size-5" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" collisionPadding={10} onCloseAutoFocus={(e) => {
+            if (openingDialog.current) e.preventDefault()
+            openingDialog.current = false
+          }}>
+            <DropdownMenuItem disabled={busy} onSelect={() => show("refresh")}><RefreshCw />Обновить</DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => show("info")}><Info />Сведения</DropdownMenuItem>
+            <DropdownMenuItem disabled={busy} onSelect={() => show("edit")}><Pencil />Изменить</DropdownMenuItem>
+            {s.scope === "server" && !s.protected && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem variant="destructive" disabled={busy || frozen} onSelect={() => show("delete")}>
+                  <Trash2 className="text-destructive" />Удалить
+                </DropdownMenuItem>
+              </>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+    </div>
+  )
+}
+
+export function GeoSourcesSection({ catalog, selected, choose, open }: {
+  catalog: GeoCatalog
+  selected?: number
+  choose: (id: number) => void
+  open: OpenDialog
+}) {
+  const jobs = useGeoJobs()
+  const caption = useMemo(() => geoSourceCaptions(catalog.sources), [catalog.sources])
+  return (
+    <>
+      <CatalogNotices catalog={catalog} />
+      <div className="grid grid-cols-2 gap-2 sm:gap-4">
+        {catalog.sources.map((s) => (
+          <SourceCard key={s.id} source={s} caption={caption} selected={selected === s.id} choose={() => choose(s.id)} open={open}
+            frozen={!catalog.ready || !s.ready} busy={geoBusy(s) || jobs.some((j) => j.id === s.id)} />
+        ))}
+      </div>
+    </>
   )
 }

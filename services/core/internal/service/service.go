@@ -22,6 +22,7 @@ type Service struct {
 	nodeOffline time.Duration
 	nodeStale   time.Duration
 	botUsername string
+	geoDir      string
 
 	coreCertNotAfter *time.Time
 	caNotAfter       *time.Time
@@ -29,6 +30,10 @@ type Service struct {
 
 func (s *Service) SetBotUsername(name string) {
 	s.botUsername = name
+}
+
+func (s *Service) SetGeoDir(dir string) {
+	s.geoDir = dir
 }
 
 func (s *Service) withLinks(invites ...*model.Invite) {

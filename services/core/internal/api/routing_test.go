@@ -89,41 +89,6 @@ func TestAdminProfileLifecycle(t *testing.T) {
 	}
 }
 
-func TestAdminGeoSources(t *testing.T) {
-	e := newAdminEnv(t)
-	r := e.call(t, http.MethodPost, "/v1/admin/geo-sources", map[string]any{"name": "ru-blocked", "kind": "domain", "url": "https://example.com/geosite.dat"})
-	mustStatus(t, r, http.StatusOK)
-	var g struct {
-		ID   int64  `json:"id"`
-		URL  string `json:"url"`
-		Kind string `json:"kind"`
-	}
-	r.decode(t, &g)
-	mustField(t, e.call(t, http.MethodPost, "/v1/admin/geo-sources", map[string]any{"name": "x", "kind": "ip", "url": "http://example.com/a.dat"}), http.StatusBadRequest, "bad_request", "url")
-	path := fmt.Sprintf("/v1/admin/geo-sources/%d", g.ID)
-	r = e.call(t, http.MethodPatch, path, map[string]any{"url": "https://mirror.example.com/geosite.dat"})
-	mustStatus(t, r, http.StatusOK)
-	r.decode(t, &g)
-	if g.URL != "https://mirror.example.com/geosite.dat" || g.Kind != "domain" {
-		t.Fatalf("patched = %s", r.body)
-	}
-	r = e.call(t, http.MethodGet, "/v1/admin/geo-sources", nil)
-	mustStatus(t, r, http.StatusOK)
-	if !strings.Contains(string(r.body), "ru-blocked") {
-		t.Fatalf("list = %s", r.body)
-	}
-	r = e.call(t, http.MethodPost, "/v1/admin/geo-sources/refresh", nil)
-	mustStatus(t, r, http.StatusOK)
-	if !strings.Contains(string(r.body), `"generation":1`) {
-		t.Fatalf("refresh = %s", r.body)
-	}
-	mustStatus(t, e.call(t, http.MethodDelete, path, nil), http.StatusOK)
-	mustStatus(t, e.call(t, http.MethodDelete, path, nil), http.StatusNotFound)
-	if got := auditList(t, e, "?entity=geo_source"); len(got) != 4 {
-		t.Fatalf("audit = %+v", got)
-	}
-}
-
 func TestHeartbeatKeepsGeoStatus(t *testing.T) {
 	e := newAdminEnv(t)
 	nodeID := e.createNode(t, "node-hb", nil)

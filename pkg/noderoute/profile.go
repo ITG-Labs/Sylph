@@ -75,19 +75,62 @@ type Balancer struct {
 }
 
 type Rule struct {
-	Name     string   `json:"name,omitempty"`
-	Domain   []string `json:"domain,omitempty"`
-	IP       []string `json:"ip,omitempty"`
-	Port     string   `json:"port,omitempty"`
-	Network  string   `json:"network,omitempty"`
-	Protocol []string `json:"protocol,omitempty"`
-	Inbound  []string `json:"inbound,omitempty"`
-	Plans    []int64  `json:"plans,omitempty"`
-	To       string   `json:"to"`
+	Name           string   `json:"name,omitempty"`
+	Domain         []string `json:"domain,omitempty"`
+	IP             []string `json:"ip,omitempty"`
+	Port           string   `json:"port,omitempty"`
+	Network        string   `json:"network,omitempty"`
+	Protocol       []string `json:"protocol,omitempty"`
+	Inbound        []string `json:"inbound,omitempty"`
+	Plans          []int64  `json:"plans,omitempty"`
+	To             string   `json:"to"`
+	Disabled       bool     `json:"disabled,omitempty"`
+	DisabledReason string   `json:"disabled_reason,omitempty"`
 }
 
 func (r Rule) IsPlanRule() bool {
 	return len(r.Plans) > 0
+}
+
+func (p *Profile) clone() *Profile {
+	out := *p
+	out.Outbounds = slices.Clone(p.Outbounds)
+	for i := range out.Outbounds {
+		o := &out.Outbounds[i]
+		if o.Direct != nil {
+			o.Direct = new(*o.Direct)
+		}
+		if o.Proxy != nil {
+			o.Proxy = new(*o.Proxy)
+		}
+		if o.Cascade != nil {
+			o.Cascade = new(*o.Cascade)
+		}
+		o.Raw = slices.Clone(o.Raw)
+	}
+	out.Balancers = slices.Clone(p.Balancers)
+	for i := range out.Balancers {
+		out.Balancers[i].Outbounds = slices.Clone(p.Balancers[i].Outbounds)
+	}
+	out.Rules = slices.Clone(p.Rules)
+	for i := range out.Rules {
+		r := &out.Rules[i]
+		r.Domain = slices.Clone(r.Domain)
+		r.IP = slices.Clone(r.IP)
+		r.Protocol = slices.Clone(r.Protocol)
+		r.Inbound = slices.Clone(r.Inbound)
+		r.Plans = slices.Clone(r.Plans)
+	}
+	return &out
+}
+
+func (p *Profile) Active() *Profile {
+	if p == nil {
+		return nil
+	}
+	out := p.clone()
+	out.Rules = slices.DeleteFunc(out.Rules, func(r Rule) bool { return r.Disabled })
+	return out
 }
 
 func (p *Profile) DirectTags() []string {
@@ -114,7 +157,7 @@ func (p *Profile) BalancesDirect() bool {
 		return true
 	}
 	for _, r := range p.Rules {
-		if risky[r.To] {
+		if !r.Disabled && risky[r.To] {
 			return true
 		}
 	}
@@ -124,12 +167,12 @@ func (p *Profile) BalancesDirect() bool {
 func (p *Profile) ReachesDirect(plan int64) bool {
 	direct := p.DirectTags()
 	for _, r := range p.Rules {
-		if !r.IsPlanRule() && slices.Contains(direct, r.To) {
+		if !r.Disabled && !r.IsPlanRule() && slices.Contains(direct, r.To) {
 			return true
 		}
 	}
 	for _, r := range p.Rules {
-		if r.IsPlanRule() && slices.Contains(r.Plans, plan) {
+		if !r.Disabled && r.IsPlanRule() && slices.Contains(r.Plans, plan) {
 			return slices.Contains(direct, r.To)
 		}
 	}
@@ -138,5 +181,5 @@ func (p *Profile) ReachesDirect(plan int64) bool {
 
 func (p *Profile) ReachesDirectAny() bool {
 	direct := p.DirectTags()
-	return slices.Contains(direct, p.Default) || slices.ContainsFunc(p.Rules, func(r Rule) bool { return slices.Contains(direct, r.To) })
+	return slices.Contains(direct, p.Default) || slices.ContainsFunc(p.Rules, func(r Rule) bool { return !r.Disabled && slices.Contains(direct, r.To) })
 }

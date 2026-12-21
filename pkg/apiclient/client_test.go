@@ -8,9 +8,51 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ITG-Labs/sylph/pkg/logging"
 )
+
+func TestGeoDownload(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("method = %s", r.Method)
+		}
+		switch r.URL.Path {
+		case "/file":
+			w.(http.Flusher).Flush()
+			_, _ = w.Write([]byte("binary"))
+		case "/redirect":
+			http.Redirect(w, r, "/file", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer srv.Close()
+	c, err := New("test", srv.URL, srv.Client().Transport.(*http.Transport).TLSClientConfig, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dst bytes.Buffer
+	if n, err := c.Download(t.Context(), "/file", &dst, 6); err != nil || n != 6 || dst.String() != "binary" {
+		t.Fatalf("download: %q, %d, %v", dst.String(), n, err)
+	}
+	dst.Reset()
+	if _, err := c.Download(t.Context(), "/file", &dst, 5); err == nil || dst.Len() > 5 {
+		t.Fatalf("oversize: %q, %v", dst.String(), err)
+	}
+	for path, status := range map[string]int{"/redirect": 302, "/denied": 403} {
+		dst.Reset()
+		_, err := c.Download(t.Context(), path, &dst, 6)
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != status || dst.Len() != 0 {
+			t.Fatalf("%s: %q, %v", path, dst.String(), err)
+		}
+	}
+	if c.http.Timeout != 30*time.Second {
+		t.Fatal("download changed the JSON timeout")
+	}
+}
 
 func newTestClient(t *testing.T, baseURL string, buf *bytes.Buffer) *Client {
 	t.Helper()

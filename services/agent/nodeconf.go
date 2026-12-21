@@ -38,6 +38,8 @@ type rejection struct {
 type nodeState struct {
 	Applied            []Inbound          `json:"applied"`
 	AppliedRouting     *noderoute.Profile `json:"applied_routing,omitempty"`
+	AppliedGeo         *SyncGeo           `json:"applied_geo,omitempty"`
+	PreviousGeo        *SyncGeo           `json:"previous_geo,omitempty"`
 	AppliedServiceKeys []string           `json:"applied_service_keys,omitempty"`
 	AppliedEgress      []noderoute.Egress `json:"applied_egress,omitempty"`
 	XrayRejected       *rejection         `json:"xray_rejected,omitempty"`
@@ -58,6 +60,7 @@ type NodeConfig struct {
 	now         func() time.Time
 	state       nodeState
 	geoNames    []string
+	interrupted bool
 	settled     bool
 	egressAt    time.Time
 	xrayErr     string
@@ -84,11 +87,11 @@ func NewNodeConfig(cfg *Config, xray XrayClient, caddy CaddyAPI, logger *slog.Lo
 }
 
 func (n *NodeConfig) input(d NodeDesired) XrayInput {
-	return XrayInput{Inbounds: d.Inbounds, APIListen: n.cfg.XrayAPI, Routing: d.Routing, ServiceKeys: d.ServiceKeys, GeoPrefix: n.cfg.XrayGeoPrefix, Egress: d.Egress}
+	return XrayInput{Inbounds: d.Inbounds, APIListen: n.cfg.XrayAPI, Routing: d.Routing, ServiceKeys: d.ServiceKeys, GeoPrefix: n.cfg.XrayGeoPrefix, Geo: d.Geo, Egress: d.Egress}
 }
 
-func (n *NodeConfig) applied() NodeDesired {
-	return NodeDesired{Inbounds: n.state.Applied, Routing: n.state.AppliedRouting, ServiceKeys: n.state.AppliedServiceKeys, Egress: n.state.AppliedEgress}
+func (st nodeState) desired() NodeDesired {
+	return NodeDesired{Inbounds: st.Applied, Routing: st.AppliedRouting, ServiceKeys: st.AppliedServiceKeys, Geo: st.AppliedGeo, Egress: st.AppliedEgress}
 }
 
 func (n *NodeConfig) Load() error {
@@ -99,7 +102,7 @@ func (n *NodeConfig) Load() error {
 	}
 	data, err := os.ReadFile(n.cfg.NodeStatePath)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return n.undoInterrupted()
 	}
 	if err != nil {
 		return fmt.Errorf("read node state: %w", err)
@@ -108,8 +111,12 @@ func (n *NodeConfig) Load() error {
 	if err := json.Unmarshal(data, &st); err != nil {
 		return fmt.Errorf("parse node state: %w", err)
 	}
-	if st.Applied != nil && !n.onDisk(NodeDesired{Inbounds: st.Applied, Routing: st.AppliedRouting, ServiceKeys: st.AppliedServiceKeys, Egress: st.AppliedEgress}) {
-		st.Applied, st.AppliedRouting, st.AppliedServiceKeys, st.AppliedEgress = nil, nil, nil, nil
+	valid, err := n.recoverXray(st.desired())
+	if err != nil {
+		return err
+	}
+	if !valid {
+		st.Applied, st.AppliedRouting, st.AppliedServiceKeys, st.AppliedEgress, st.AppliedGeo = nil, nil, nil, nil, nil
 	}
 	stamped := false
 	for _, r := range []*rejection{st.XrayRejected, st.CaddyRejected} {
@@ -156,17 +163,44 @@ func (n *NodeConfig) rejectXray(sum, msg string) {
 	n.xrayErr = msg
 }
 
-func (n *NodeConfig) onDisk(d NodeDesired) bool {
+func (n *NodeConfig) recoverXray(d NodeDesired) (bool, error) {
+	path := n.cfg.XrayConfig
 	want, err := n.buildXray(n.input(d))
-	if err != nil {
-		return false
+	matches := func(file string) bool {
+		if d.Inbounds == nil || err != nil {
+			return false
+		}
+		disk, readErr := os.ReadFile(file)
+		return readErr == nil && bytes.Equal(disk, want)
 	}
-	path := previousPath(n.cfg.XrayConfig)
-	if _, err := os.Stat(path); err != nil {
-		path = n.cfg.XrayConfig
+	if matches(path) && !matches(previousPath(path)) {
+		if err := os.Remove(previousPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
 	}
-	disk, err := os.ReadFile(path)
-	return err == nil && bytes.Equal(disk, want)
+	if err := n.undoInterrupted(); err != nil {
+		return false, err
+	}
+	if !matches(path) {
+		return false, nil
+	}
+	if !d.Geo.managed() {
+		return true, nil
+	}
+	if n.geo == nil {
+		return false, nil
+	}
+	s := newGeoSet(d.Geo, d.Routing)
+	n.geo.prepare(context.Background(), nil, s)
+	n.geo.setManaged(s)
+	if !s.ready(n.geo, d.Geo, d.Routing) {
+		return false, nil
+	}
+	if len(s.pending) > 0 {
+		n.interrupted = true
+	}
+	n.geo.applied = d.Geo
+	return true, nil
 }
 
 func (n *NodeConfig) RunningTags() []string {
@@ -257,6 +291,18 @@ func (n *NodeConfig) AppliedRouting() *noderoute.Profile {
 }
 
 func (n *NodeConfig) ensureRouted(ctx context.Context, d NodeDesired, want []byte) {
+	if d.Geo.managed() {
+		n.geoNames = nil
+		if n.geo == nil || !n.geo.managed.ready(n.geo, d.Geo, d.Routing) {
+			n.failXray("geo_missing", errors.New("waiting for verified geo files"))
+			return
+		}
+		n.ensureXray(ctx, d, want, configHash(want), n.geo.managed.newest)
+		n.geo.mu.Lock()
+		n.geo.applyError = truncate(n.xrayErr, 300)
+		n.geo.mu.Unlock()
+		return
+	}
 	var names []string
 	if d.Routing != nil {
 		domain, ip := d.Routing.Sources()
@@ -376,7 +422,8 @@ func (n *NodeConfig) ensureXray(ctx context.Context, desired NodeDesired, want [
 		return
 	}
 	started := time.Now().Add(-uptime)
-	if bytes.Equal(disk, want) && mtime.Before(started) && geoChanged.Before(started) {
+	reload := desired.Geo.managed() && len(n.geo.managed.pending) > 0
+	if !reload && !n.interrupted && bytes.Equal(disk, want) && mtime.Before(started) && geoChanged.Before(started) {
 		n.acceptXray(desired)
 		return
 	}
@@ -414,20 +461,23 @@ func (n *NodeConfig) restartXray(ctx context.Context, desired NodeDesired, want 
 		return
 	}
 	if err := writeFileAtomic(path, want, xrayFileMode); err != nil {
-		_ = os.Remove(previousPath(path))
-		n.failXray("xray_config_unwritable", err)
+		n.failXray("xray_config_unwritable", errors.Join(err, n.restorePrevious()))
 		return
 	}
 	started := time.Now()
 	if err := n.proc.Terminate(pid); err != nil {
-		n.restorePrevious()
-		n.failXray("xray_signal_failed", err)
+		n.failXray("xray_signal_failed", errors.Join(err, n.restorePrevious()))
 		return
 	}
 	if n.waitRestarted(ctx, started) {
-		_ = os.Remove(previousPath(path))
-		_ = syncDir(filepath.Dir(path))
-		n.acceptXray(desired)
+		if !n.acceptXray(desired) {
+			n.rollbackXray(ctx, sum)
+			return
+		}
+		if desired.Geo.managed() {
+			n.geo.confirmReload()
+		}
+		n.confirmRestart()
 		n.logger.Info("xray_config_applied", "inbounds", len(desired.Inbounds), "routing", desired.Routing != nil, "config", sum[:12], "restart_ms", time.Since(started).Milliseconds())
 		return
 	}
@@ -439,7 +489,10 @@ func (n *NodeConfig) restartXray(ctx context.Context, desired NodeDesired, want 
 
 func (n *NodeConfig) rollbackXray(ctx context.Context, sum string) {
 	msg := fmt.Sprintf("xray_config_rejected: xray did not come up with the new config within %s", n.restartWait)
-	n.restorePrevious()
+	if err := n.restorePrevious(); err != nil {
+		n.failXray("xray_config_restore_failed", err)
+		return
+	}
 	if n.geo != nil && n.geo.Restore(n.geoNames, "xray did not come up with this file, the previous one is back") {
 		msg += "; new geo bases were rolled back"
 	}
@@ -453,35 +506,42 @@ func (n *NodeConfig) rollbackXray(ctx context.Context, sum string) {
 		n.logger.Error("xray_config_unconfirmed", "config", sum[:12])
 		return
 	}
+	n.confirmRestart()
 	n.rejectXray(sum, msg)
 	n.logger.Error("xray_config_rejected", "config", sum[:12], "xray_back", back)
 }
 
-func (n *NodeConfig) restorePrevious() {
+func (n *NodeConfig) confirmRestart() {
 	path := n.cfg.XrayConfig
-	if err := os.Rename(previousPath(path), path); err != nil {
-		n.logger.Error("xray_config_restore_failed", "error", err.Error())
-		return
-	}
+	_ = os.Remove(previousPath(path))
+	_ = os.Remove(path + ".rollback")
 	_ = syncDir(filepath.Dir(path))
+	n.interrupted = false
+}
+
+func (n *NodeConfig) restorePrevious() error {
+	path := n.cfg.XrayConfig
+	if err := writeFileAtomic(path+".rollback", nil, stateFileMode); err != nil {
+		return err
+	}
+	n.interrupted = true
+	return publishSynced(previousPath(path), path)
 }
 
 func (n *NodeConfig) undoInterrupted() error {
 	path := n.cfg.XrayConfig
-	if _, err := os.Stat(previousPath(path)); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
+	if _, err := os.Stat(previousPath(path)); err == nil {
+		n.logger.Warn("xray_config_apply_interrupted")
+		return n.restorePrevious()
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.Rename(previousPath(path), path); err != nil {
+	if _, err := os.Stat(path + ".rollback"); err == nil {
+		n.interrupted = true
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	now := time.Now()
-	if err := os.Chtimes(path, now, now); err != nil {
-		return err
-	}
-	n.logger.Warn("xray_config_apply_interrupted")
-	return syncDir(filepath.Dir(path))
+	return nil
 }
 
 func (n *NodeConfig) waitRestarted(ctx context.Context, since time.Time) bool {
@@ -499,25 +559,42 @@ func (n *NodeConfig) waitRestarted(ctx context.Context, since time.Time) bool {
 	}
 }
 
-func (n *NodeConfig) acceptXray(desired NodeDesired) {
-	n.xrayErr = ""
-	n.settled = true
+func (n *NodeConfig) acceptXray(desired NodeDesired) bool {
+	if !desired.Geo.managed() {
+		desired.Geo = nil
+	}
+	if !reflect.DeepEqual(n.state.desired(), desired) || n.state.XrayRejected != nil {
+		next := n.state
+		next.Applied = slices.Clone(desired.Inbounds)
+		next.AppliedRouting = desired.Routing
+		next.AppliedServiceKeys = slices.Clone(desired.ServiceKeys)
+		next.AppliedEgress = desired.Egress
+		if !reflect.DeepEqual(next.AppliedGeo, desired.Geo) {
+			next.PreviousGeo = next.AppliedGeo
+			if n.geo != nil {
+				n.geo.collect = true
+			}
+		}
+		next.AppliedGeo = desired.Geo
+		next.XrayRejected = nil
+		if err := writeJSONAtomic(n.cfg.NodeStatePath, next); err != nil {
+			n.failXray("node_state_save_failed", err)
+			return false
+		}
+		if n.state.Applied != nil && !reflect.DeepEqual(n.state.AppliedEgress, desired.Egress) {
+			n.egressAt = time.Now()
+		}
+		n.state = next
+	}
 	if n.geo != nil {
 		n.geo.Commit(n.geoNames)
+		n.geo.mu.Lock()
+		n.geo.applied = desired.Geo
+		n.geo.mu.Unlock()
 	}
-	desired.Geo = nil
-	if reflect.DeepEqual(n.applied(), desired) && n.state.XrayRejected == nil {
-		return
-	}
-	if n.state.Applied != nil && !reflect.DeepEqual(n.state.AppliedEgress, desired.Egress) {
-		n.egressAt = time.Now()
-	}
-	n.state.Applied = slices.Clone(desired.Inbounds)
-	n.state.AppliedRouting = desired.Routing
-	n.state.AppliedServiceKeys = slices.Clone(desired.ServiceKeys)
-	n.state.AppliedEgress = desired.Egress
-	n.state.XrayRejected = nil
-	n.saveState()
+	n.xrayErr = ""
+	n.settled = true
+	return true
 }
 
 func (n *NodeConfig) failXray(code string, err error) {

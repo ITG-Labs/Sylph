@@ -107,7 +107,7 @@ func cmdUpdate(ctx context.Context, u *ui.UI, args []string) error {
 		rows = append(rows, [2]string{in.Role.Name, marks[in.Dir] + ui.Dimmed("  "+in.Dir)})
 	}
 	u.Section("Роли на сервере")
-	u.Box("Обновление", ui.KV(rows)+"\n\n"+ui.Dimmed("рекомендуемый порядок обновления серверов: ядро → ноды → панель → бот и subs → монитор"), ui.Accent)
+	u.Box("Обновление", ui.KV(rows)+"\n\n"+ui.Dimmed("при переходе на управляемые геобазы: согласованная копия → агенты всех нод → ядро → панель → бот и subs → монитор\nесли роли на одном сервере, обновляйте их по очереди через --dir"), ui.Accent)
 	if len(todo) == 0 {
 		u.OK("все роли уже на версии " + target)
 		return nil
@@ -148,13 +148,13 @@ func cmdUpdate(ctx context.Context, u *ui.UI, args []string) error {
 		}
 	}
 	u.Line("")
-	u.Box("Готово 🎉", "обновлено ролей: "+strconv.Itoa(len(plans))+" · образы "+target+"\nдля отката используйте sylph предыдущей версии: `sudo ./sylph update --no-self` (в 0.2.x флага нет, используйте `update`)\n"+rollbackCaveat, ui.Green)
+	u.Box("Готово 🎉", "обновлено ролей: "+strconv.Itoa(len(plans))+" · образы "+target+"\n"+rollbackCaveat+"\nдля смены версий образов используйте sylph предыдущей версии: `sudo ./sylph update --no-self` (в 0.2.x флага нет, используйте `update`)", ui.Green)
 	return nil
 }
 
 const (
 	downgradeWarning = "понижение версии: миграции базы данных не откатываются. Ядро запускается на более новой схеме только в релизах, которые это умеют (в логе будет schema_ahead); в более старых оно падает по кругу с ошибкой «no migration found for version N», и работу вернёт только восстановление базы из резервной копии, снятой до обновления"
-	rollbackCaveat   = "если обновление применило миграции базы, откат ядра на релиз без поддержки более новой схемы невозможен без восстановления базы из резервной копии, снятой до обновления"
+	rollbackCaveat   = "только при откате после переключения геобаз восстановите согласованные версии сервисов, БД и файлы из резервной копии, снятой до обновления\nесли обновление применило миграции базы, откат ядра на релиз без поддержки более новой схемы невозможен без восстановления базы из резервной копии, снятой до обновления"
 )
 
 func confirmCoreDowngrade(u *ui.UI, allowed bool, ask func(title string, description string, def bool) (bool, error)) error {

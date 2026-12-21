@@ -135,6 +135,7 @@ type XrayInput struct {
 	Routing     *noderoute.Profile
 	ServiceKeys []string
 	GeoPrefix   string
+	Geo         *SyncGeo
 	Egress      []noderoute.Egress
 }
 
@@ -142,8 +143,24 @@ func BuildXray(inbounds []Inbound, apiListen string) ([]byte, error) {
 	return BuildXrayRouted(XrayInput{Inbounds: inbounds, APIListen: apiListen})
 }
 
-func geoFile(prefix string) func(string) string {
-	return func(source string) string { return prefix + "/" + source + ".dat" }
+func (in XrayInput) geoFile() func(string) string {
+	files := map[string]string{}
+	if in.Geo.managed() {
+		for _, src := range in.Geo.Sources {
+			if validGeoFile(src.SHA256, src.Size) {
+				files[src.Name] = src.SHA256
+			}
+		}
+	}
+	return func(source string) string {
+		if in.Geo.managed() {
+			source = files[source]
+			if source == "" {
+				return ""
+			}
+		}
+		return in.GeoPrefix + "/" + source + ".dat"
+	}
 }
 
 func BuildXrayRouted(in XrayInput) ([]byte, error) {
@@ -161,7 +178,7 @@ func BuildXrayRouted(in XrayInput) ([]byte, error) {
 	var sniffing *xraySniffing
 	if in.Routing != nil {
 		profile := *in.Routing
-		static, err := noderoute.Render(noderoute.RenderInput{Profile: &profile, ServiceKeys: in.ServiceKeys, GeoFile: geoFile(in.GeoPrefix), Egress: in.Egress})
+		static, err := noderoute.Render(noderoute.RenderInput{Profile: &profile, ServiceKeys: in.ServiceKeys, GeoFile: in.geoFile(), ManagedGeo: in.Geo.managed(), Egress: in.Egress})
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", errRouting, err)
 		}

@@ -211,30 +211,18 @@ func TestGeoSources(t *testing.T) {
 	}
 }
 
-func TestGeoRefreshBumpsNodesWithProfiles(t *testing.T) {
+func TestExplicitNodeBump(t *testing.T) {
 	s := setupStore(t)
 	ctx := context.Background()
 	p := mkProfile(t, s, "p", cascadeDoc())
 	with, without := deltaNode(t, s), deltaNode(t, s)
 	setProfile(t, s, with, &p.ID)
 	vw, vo := nodeVersion(t, s, with.CertCN), nodeVersion(t, s, without.CertCN)
-	gen, err := s.RequestGeoRefresh(ctx)
-	if err != nil || gen != 1 {
-		t.Fatalf("generation = %d %v", gen, err)
-	}
-	if nodeVersion(t, s, with.CertCN) <= vw || nodeVersion(t, s, without.CertCN) != vo {
-		t.Fatal("geo refresh bumped the wrong nodes")
-	}
-	st, err := s.GetSettings(ctx)
-	if err != nil || st.GeoGeneration != 1 {
-		t.Fatalf("settings = %+v %v", st, err)
-	}
-	vw = nodeVersion(t, s, with.CertCN)
 	if err := s.BumpNodes(ctx, []int64{with.ID}); err != nil {
 		t.Fatal(err)
 	}
-	if nodeVersion(t, s, with.CertCN) <= vw {
-		t.Fatal("explicit bump did nothing")
+	if nodeVersion(t, s, with.CertCN) <= vw || nodeVersion(t, s, without.CertCN) != vo {
+		t.Fatal("explicit bump changed the wrong nodes")
 	}
 }
 

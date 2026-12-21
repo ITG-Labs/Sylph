@@ -71,6 +71,7 @@ test-subs: xray-image
 	docker build -q -f deploy/agent/Dockerfile -t sylph-agent:test .
 	CGO_ENABLED=0 go build -o $(SUBS_BIN)/sylph-core ./services/core/cmd/core
 	CGO_ENABLED=0 go build -o $(SUBS_BIN)/sylph-subs ./services/subs/cmd/subs
+	CGO_ENABLED=0 go build -o $(SUBS_BIN)/geo-fixture ./deploy/test/subs/fixtures
 	CGO_ENABLED=0 go test -c -o $(SUBS_BIN)/subs.test ./services/subs
 	rm -rf $(SUBS_BIN)/ca
 	go run ./tools/sylphca init --dir $(SUBS_BIN)/ca

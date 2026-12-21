@@ -34,26 +34,51 @@ func TestIssuesNetwork(t *testing.T) {
 	}
 }
 
-func TestIssuesKeywordOnlySimpleXray(t *testing.T) {
+func TestIssuesKeywordSimpleXrayAndIncy(t *testing.T) {
 	for _, v := range []string{"keyword:ads", "regexp:^ads\\."} {
 		issues := Issues(Rule{Action: ActionBlock, Domain: []string{v}})
-		if len(issues) != 1 {
+		if len(issues) != 2 {
 			t.Fatalf("%s: issues = %+v", v, issues)
 		}
 		want := "keyword"
 		if v[0] == 'r' {
 			want = "regexp"
 		}
-		if issues[0] != (Issue{Client: SimpleXray, Skip: true, Reason: want}) {
-			t.Fatalf("%s: issue = %+v", v, issues[0])
+		for _, c := range []Client{SimpleXray, Incy} {
+			if got, _ := issueFor(issues, c); got != (Issue{Client: c, Skip: true, Reason: want}) {
+				t.Fatalf("%s: issue = %+v", v, got)
+			}
 		}
 	}
 }
 
-func TestIssuesNodeHapp(t *testing.T) {
+func TestIssuesNodeHappAndIncy(t *testing.T) {
 	issues := Issues(Rule{Action: ActionNode, NodeID: 1, Domain: []string{"openai.com"}})
-	if len(issues) != 1 || issues[0] != (Issue{Client: Happ, Skip: false, Reason: "node_via_active"}) {
+	if !slices.Equal(issues, []Issue{{Client: Happ, Reason: "node_via_active"}, {Client: Incy, Reason: "node_via_active"}}) {
 		t.Fatalf("issues = %+v", issues)
+	}
+}
+
+func TestIncySkipsWholeRule(t *testing.T) {
+	for reason, r := range map[string]Rule{
+		"full":    {Domain: []string{"domain:ok.ru", "full:smtp.example"}},
+		"keyword": {Domain: []string{"domain:ok.ru", "keyword:ads"}},
+		"regexp":  {Domain: []string{"domain:ok.ru", "regexp:^ads"}},
+		"prefix":  {Domain: []string{"domain:ok.ru", "ext:custom.dat:ads"}},
+		"port":    {IP: []string{"192.0.2.1"}, Port: "443"},
+		"network": {Domain: []string{"domain:ok.ru"}, Network: "udp"},
+	} {
+		r.Action, r.NodeID = ActionNode, 1
+		if issue, _ := issueFor(Issues(r), Incy); issue.Reason != reason || !issue.Skip {
+			t.Errorf("%s: %+v", reason, issue)
+		}
+		if link, ok, err := Render(Incy, Input{Rules: []Resolved{{Rule: r}}}); err != nil || ok || link != "" {
+			t.Errorf("%s: %.40s %v %v", reason, link, ok, err)
+		}
+	}
+	r := Rule{Action: ActionBlock, IP: []string{"192.0.2.1", "custom:ru"}}
+	if issue, _ := issueFor(Issues(r), Incy); !issue.Skip || issue.Reason != "prefix" {
+		t.Errorf("unsupported IP prefix: %+v", issue)
 	}
 }
 
@@ -61,6 +86,76 @@ func TestIssuesPortWinsOverNode(t *testing.T) {
 	issues := Issues(Rule{Action: ActionNode, NodeID: 1, Port: "443"})
 	if got, _ := issueFor(issues, Happ); got.Reason != "port" || !got.Skip {
 		t.Fatalf("happ = %+v", got)
+	}
+}
+
+func TestClientGeoIssuesAndDelivery(t *testing.T) {
+	site := Rule{Name: "site", Action: ActionBlock, Domain: []string{"domain:also.ru", "geosite:google"}}
+	ip := Rule{Name: "ip", Action: ActionDirect, IP: []string{"192.0.2.1", "geoip:ru"}}
+	for _, tc := range []struct {
+		name   string
+		rule   Rule
+		geo    GeoConfig
+		reason string
+		skip   bool
+	}{
+		{"unverified", site, GeoConfig{SRSStatus: "unavailable"}, "srs_unavailable", false},
+		{"stale present", site, GeoConfig{SRSStatus: "stale", MissingSRS: []string{"geoip:ru"}}, "srs_stale", false},
+		{"stale missing", ip, GeoConfig{SRSStatus: "stale", MissingSRS: []string{"geoip:ru"}}, "srs_missing", true},
+		{"missing", site, GeoConfig{SRSStatus: "loaded", MissingSRS: []string{"geosite:google"}}, "srs_missing", true},
+		{"custom site", site, GeoConfig{SRSStatus: "loaded", GeositeURL: "https://example.org/geo"}, "srs_source", false},
+		{"custom ip", ip, GeoConfig{SRSStatus: "loaded", GeoipURL: "https://example.org/geo"}, "srs_source", false},
+		{"other source", ip, GeoConfig{SRSStatus: "loaded", GeositeURL: "https://example.org/geo"}, "", false},
+		{"literal", Rule{Name: "plain", Action: ActionDirect, Domain: []string{"domain:a.ru"}}, GeoConfig{SRSStatus: "unavailable"}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var want []Issue
+			if tc.reason != "" {
+				want = []Issue{{Client: ITGRay, Skip: tc.skip, Reason: tc.reason}}
+			}
+			if issues := IssuesFor(tc.rule, tc.geo); !slices.Equal(issues, want) {
+				t.Fatalf("issues: %+v", issues)
+			}
+			in := Input{Geo: tc.geo, Rules: []Resolved{{Rule: tc.rule}}}
+			for _, c := range Clients {
+				link, ok, err := Render(c, in)
+				wantLink := c != ITGRay || !tc.skip
+				if err != nil || ok != wantLink || (link != "") != wantLink {
+					t.Errorf("%s: %.40s %v %v", c, link, ok, err)
+				}
+			}
+		})
+	}
+}
+
+func TestClientGeoSourceAndSRS(t *testing.T) {
+	const custom = "https://db.example/custom.dat"
+	site := Rule{Domain: []string{"domain:also.ru", "geosite:google", "geosite:google"}}
+	ip := Rule{IP: []string{"geoip:ru", "geoip:de"}}
+	source := Issue{Client: ITGRay, Reason: "srs_source"}
+	stale := Issue{Client: ITGRay, Reason: "srs_stale"}
+	unavailable := Issue{Client: ITGRay, Reason: "srs_unavailable"}
+	missing := Issue{Client: ITGRay, Skip: true, Reason: "srs_missing"}
+	for _, tc := range []struct {
+		name string
+		rule Rule
+		geo  GeoConfig
+		want []Issue
+	}{
+		{"custom stale", site, GeoConfig{GeositeURL: custom, SRSStatus: "stale"}, []Issue{source, stale}},
+		{"custom unavailable", ip, GeoConfig{GeoipURL: custom, SRSStatus: "unavailable"}, []Issue{source, unavailable}},
+		{"custom missing", ip, GeoConfig{GeoipURL: custom, SRSStatus: "loaded", MissingSRS: []string{"geoip:ru", "geoip:de"}}, []Issue{source, missing}},
+		{"other site", ip, GeoConfig{GeositeURL: custom, SRSStatus: "stale"}, []Issue{stale}},
+		{"other ip", site, GeoConfig{GeoipURL: custom, SRSStatus: "unavailable"}, []Issue{unavailable}},
+		{"literal", Rule{Domain: []string{"domain:also.ru"}}, GeoConfig{GeositeURL: custom, SRSStatus: "stale"}, nil},
+		{"disabled", Rule{Disabled: true, Domain: site.Domain}, GeoConfig{GeositeURL: custom, SRSStatus: "unavailable"}, nil},
+		{"legacy", site, GeoConfig{}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IssuesFor(tc.rule, tc.geo); !slices.Equal(got, tc.want) {
+				t.Fatalf("issues = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 

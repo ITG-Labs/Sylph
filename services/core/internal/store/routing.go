@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -24,6 +25,7 @@ type ProfileRow struct {
 	Doc       json.RawMessage `json:"doc"`
 	Revision  int64           `json:"revision"`
 	Nodes     int             `json:"nodes"`
+	NodeIDs   []int64         `json:"-"`
 	CreatedAt time.Time       `json:"created_at"`
 	UpdatedAt time.Time       `json:"updated_at"`
 }
@@ -36,20 +38,28 @@ type NodeKey struct {
 }
 
 type GeoSource struct {
-	ID        int64     `json:"id"`
-	Name      string    `json:"name"`
-	Kind      string    `json:"kind"`
-	URL       string    `json:"url"`
-	SHA256URL string    `json:"sha256_url"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID           int64      `json:"id"`
+	Scope        string     `json:"scope"`
+	Name         string     `json:"name"`
+	Label        string     `json:"label"`
+	Kind         string     `json:"kind"`
+	URL          string     `json:"url"`
+	SHA256URL    string     `json:"sha256_url"`
+	Revision     int64      `json:"revision"`
+	ActiveID     *int64     `json:"active_id"`
+	CheckedAt    *time.Time `json:"checked_at"`
+	LastError    string     `json:"last_error"`
+	InitialJobID int64      `json:"-"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
-const profileColumns = `p.id, p.name, p.doc, p.revision, (SELECT count(*) FROM nodes n WHERE n.profile_id = p.id), p.created_at, p.updated_at`
+const profileColumns = `p.id, p.name, p.doc, p.revision, ARRAY(SELECT n.id FROM nodes n WHERE n.profile_id = p.id ORDER BY n.id), p.created_at, p.updated_at`
 
 func scanProfile(row pgxRow) (*ProfileRow, error) {
 	var p ProfileRow
-	err := row.Scan(&p.ID, &p.Name, &p.Doc, &p.Revision, &p.Nodes, &p.CreatedAt, &p.UpdatedAt)
+	err := row.Scan(&p.ID, &p.Name, &p.Doc, &p.Revision, &p.NodeIDs, &p.CreatedAt, &p.UpdatedAt)
+	p.Nodes = len(p.NodeIDs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -68,10 +78,116 @@ func nullJSON(raw json.RawMessage) any {
 
 func (s *Store) CreateProfile(ctx context.Context, name string, doc json.RawMessage) (*ProfileRow, error) {
 	var id int64
-	if err := s.pool.QueryRow(ctx, `INSERT INTO routing_profiles (name, doc) VALUES ($1, $2) RETURNING id`, name, doc).Scan(&id); err != nil {
-		return nil, mapWriteErr(err)
+	err := s.withTx(ctx, func(tx pgx.Tx) error {
+		active, err := s.lockRouting(ctx, tx, "server")
+		if err != nil {
+			return err
+		}
+		doc, err = prepareProfileWrite(ctx, tx, doc, nil, active)
+		if err != nil {
+			return err
+		}
+		return mapWriteErr(tx.QueryRow(ctx, `INSERT INTO routing_profiles (name, doc) VALUES ($1, $2) RETURNING id`, name, doc).Scan(&id))
+	})
+	if err != nil {
+		return nil, err
 	}
 	return s.GetProfile(ctx, id)
+}
+
+func prepareProfileWrite(ctx context.Context, tx pgx.Tx, doc json.RawMessage, prev *geoProfile, active bool) (json.RawMessage, error) {
+	var p noderoute.Profile
+	if err := json.Unmarshal(doc, &p); err != nil {
+		return nil, err
+	}
+	if prev != nil {
+		if err := checkCascadeOwners(ctx, tx, prev.ID, &p); err != nil {
+			return nil, err
+		}
+	}
+	if !active {
+		p.DropNegatedDomains()
+	}
+	if err := validateProfileGeo(ctx, tx, &p, active); err != nil {
+		return nil, err
+	}
+	if !active {
+		return doc, nil
+	}
+	for i, r := range p.Rules {
+		p.Rules[i].DisabledReason = ""
+		if r.Disabled && r.DisabledReason == "missing_geo" && prev != nil && slices.ContainsFunc(prev.Doc.Rules, func(old noderoute.Rule) bool {
+			return old.Disabled && old.DisabledReason == "missing_geo" && slices.Equal(old.Domain, r.Domain) && slices.Equal(old.IP, r.IP)
+		}) {
+			p.Rules[i].DisabledReason = "missing_geo"
+		}
+	}
+	return json.Marshal(p)
+}
+
+func checkCascadeOwners(ctx context.Context, tx pgx.Tx, profileID int64, p *noderoute.Profile) error {
+	targets := p.CascadeNodes()
+	if len(targets) == 0 {
+		return nil
+	}
+	var owners []int64
+	if err := tx.QueryRow(ctx, `SELECT ARRAY(SELECT id FROM nodes WHERE profile_id=$1 AND id=ANY($2) ORDER BY id)`,
+		profileID, targets).Scan(&owners); err != nil {
+		return err
+	}
+	for i, o := range p.Outbounds {
+		if o.Kind == noderoute.KindCascade && o.Cascade != nil && slices.Contains(owners, o.Cascade.NodeID) {
+			return &noderoute.FieldError{Field: fmt.Sprintf("doc.outbounds[%d].cascade.node_id", i),
+				Message: "this node uses the profile itself: it cannot cascade to itself"}
+		}
+	}
+	return nil
+}
+
+func validateProfileGeo(ctx context.Context, tx pgx.Tx, p *noderoute.Profile, active bool) error {
+	if len(p.GeoRefs()) == 0 {
+		return nil
+	}
+	catalogs, err := geoCatalogs(ctx, tx, "server", true)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `SELECT name,kind FROM geo_sources WHERE scope='server'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	kinds := map[string]string{}
+	for rows.Next() {
+		var key, kind string
+		if err := rows.Scan(&key, &kind); err != nil {
+			return err
+		}
+		kinds[key] = kind
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i, r := range p.Rules {
+		for _, part := range []struct {
+			kind string
+			rule noderoute.Rule
+		}{{"domain", noderoute.Rule{Domain: r.Domain}}, {"ip", noderoute.Rule{IP: r.IP}}} {
+			single := noderoute.Profile{Rules: []noderoute.Rule{part.rule}}
+			for key, selectors := range single.GeoRefs() {
+				field := fmt.Sprintf("doc.rules[%d].%s", i, part.kind)
+				if kinds[key] != part.kind {
+					return &noderoute.FieldError{Field: field, Message: fmt.Sprintf("unknown %s source %q", part.kind, key)}
+				}
+				for _, selector := range selectors {
+					if active && !r.Disabled && !catalogs[key].Catalog.Has(selector) {
+						return &noderoute.FieldError{Field: field, Message: "unknown category " + key + ":" + selector}
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) GetProfile(ctx context.Context, id int64) (*ProfileRow, error) {
@@ -79,7 +195,11 @@ func (s *Store) GetProfile(ctx context.Context, id int64) (*ProfileRow, error) {
 }
 
 func (s *Store) ListProfiles(ctx context.Context) ([]ProfileRow, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+profileColumns+` FROM routing_profiles p ORDER BY p.id`)
+	return listProfiles(ctx, s.pool, 0)
+}
+
+func listProfiles(ctx context.Context, q querier, id int64) ([]ProfileRow, error) {
+	rows, err := q.Query(ctx, `SELECT `+profileColumns+` FROM routing_profiles p WHERE $1::bigint=0 OR p.id=$1 ORDER BY p.id`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -101,11 +221,16 @@ func (s *Store) UpdateProfile(ctx context.Context, id int64, name string, doc js
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	active, err := s.lockRouting(ctx, tx, "server")
+	if err != nil {
+		return nil, err
+	}
 	if err := lockLinks(ctx, tx); err != nil {
 		return nil, err
 	}
 	var current int64
-	err = tx.QueryRow(ctx, `SELECT revision FROM routing_profiles WHERE id = $1 FOR UPDATE`, id).Scan(&current)
+	prev := geoProfile{ID: id}
+	err = tx.QueryRow(ctx, `SELECT revision,doc FROM routing_profiles WHERE id = $1 FOR UPDATE`, id).Scan(&current, &prev.Doc)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -114,6 +239,10 @@ func (s *Store) UpdateProfile(ctx context.Context, id int64, name string, doc js
 	}
 	if current != revision {
 		return nil, ErrStaleRevision
+	}
+	doc, err = prepareProfileWrite(ctx, tx, doc, &prev, active)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE routing_profiles SET name = $2, doc = $3, revision = revision + 1, updated_at = now() WHERE id = $1`,
@@ -138,6 +267,9 @@ func (s *Store) DeleteProfile(ctx context.Context, id int64) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if _, err := s.lockRouting(ctx, tx, "server"); err != nil {
+		return err
+	}
 	var locked int64
 	err = tx.QueryRow(ctx, `SELECT id FROM routing_profiles WHERE id = $1 FOR UPDATE`, id).Scan(&locked)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -348,11 +480,13 @@ func (s *Store) listNodeKeys(ctx context.Context, nodeID int64, everyInbound boo
 	return keys, rows.Err()
 }
 
-const geoColumns = `id, name, kind, url, sha256_url, created_at, updated_at`
+const geoColumns = `id, scope, name, label, kind, url, sha256_url, revision, active_id, checked_at, last_error, created_at, updated_at`
+const customGeo = `scope = 'server' AND name NOT IN ('geoip', 'geosite')`
 
 func scanGeo(row pgxRow) (*GeoSource, error) {
 	var g GeoSource
-	err := row.Scan(&g.ID, &g.Name, &g.Kind, &g.URL, &g.SHA256URL, &g.CreatedAt, &g.UpdatedAt)
+	err := row.Scan(&g.ID, &g.Scope, &g.Name, &g.Label, &g.Kind, &g.URL, &g.SHA256URL, &g.Revision,
+		&g.ActiveID, &g.CheckedAt, &g.LastError, &g.CreatedAt, &g.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -363,21 +497,64 @@ func scanGeo(row pgxRow) (*GeoSource, error) {
 }
 
 func (s *Store) CreateGeoSource(ctx context.Context, g GeoSource) (*GeoSource, error) {
-	return scanGeo(s.pool.QueryRow(ctx,
-		`INSERT INTO geo_sources (name, kind, url, sha256_url) VALUES ($1, $2, $3, $4) RETURNING `+geoColumns,
-		g.Name, g.Kind, g.URL, g.SHA256URL))
+	var out *GeoSource
+	err := s.withTx(ctx, func(tx pgx.Tx) error {
+		active, err := s.lockRouting(ctx, tx, "server")
+		if err != nil {
+			return err
+		}
+		out, err = scanGeo(tx.QueryRow(ctx,
+			`INSERT INTO geo_sources (name, kind, url, sha256_url, label) VALUES ($1, $2, $3, $4, COALESCE(NULLIF($5, ''), $1)) RETURNING `+geoColumns,
+			g.Name, g.Kind, g.URL, g.SHA256URL, g.Label))
+		if err == nil && active {
+			err = tx.QueryRow(ctx, `INSERT INTO geo_jobs(source_id,expected_revision,operation,url,sha256_url)
+				VALUES($1,$2,'initial',$3,$4) RETURNING id`, out.ID, out.Revision, out.URL, out.SHA256URL).Scan(&out.InitialJobID)
+		}
+		return err
+	})
+	return out, err
 }
 
 func (s *Store) GetGeoSource(ctx context.Context, id int64) (*GeoSource, error) {
-	return scanGeo(s.pool.QueryRow(ctx, `SELECT `+geoColumns+` FROM geo_sources WHERE id = $1`, id))
+	return scanGeo(s.pool.QueryRow(ctx, `SELECT `+geoColumns+` FROM geo_sources WHERE id = $1 AND `+customGeo, id))
 }
 
 func (s *Store) UpdateGeoSource(ctx context.Context, g GeoSource, bumpProfileIDs []int64) (*GeoSource, error) {
 	var out *GeoSource
 	err := s.withTx(ctx, func(tx pgx.Tx) error {
-		var err error
+		active, err := s.lockRouting(ctx, tx, "server")
+		if err != nil {
+			return err
+		}
+		if active {
+			return ErrGeoManaged
+		}
+		if err := lockLinks(ctx, tx); err != nil {
+			return err
+		}
+		current, err := scanGeo(tx.QueryRow(ctx, `SELECT `+geoColumns+` FROM geo_sources WHERE id=$1 AND `+customGeo+` FOR UPDATE`, g.ID))
+		if err != nil {
+			return err
+		}
+		profiles, err := lockedProfiles(ctx, tx)
+		if err != nil {
+			return err
+		}
+		for _, p := range profiles {
+			if len(p.Doc.GeoRefs()[current.Name]) == 0 {
+				continue
+			}
+			if g.Name != current.Name || g.Kind != current.Kind {
+				return ErrConflict
+			}
+			if g.URL != current.URL || g.SHA256URL != current.SHA256URL {
+				bumpProfileIDs = append(bumpProfileIDs, p.ID)
+			}
+		}
 		out, err = scanGeo(tx.QueryRow(ctx,
-			`UPDATE geo_sources SET name = $2, kind = $3, url = $4, sha256_url = $5, updated_at = now() WHERE id = $1 RETURNING `+geoColumns,
+			`UPDATE geo_sources SET name = $2, kind = $3, url = $4, sha256_url = $5, updated_at = now(),
+			 label = CASE WHEN label = name THEN $2 ELSE label END, revision = revision + 1
+			 WHERE id = $1 AND `+customGeo+` RETURNING `+geoColumns,
 			g.ID, g.Name, g.Kind, g.URL, g.SHA256URL))
 		if err != nil || len(bumpProfileIDs) == 0 {
 			return err
@@ -392,18 +569,42 @@ func (s *Store) UpdateGeoSource(ctx context.Context, g GeoSource, bumpProfileIDs
 }
 
 func (s *Store) DeleteGeoSource(ctx context.Context, id int64) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM geo_sources WHERE id = $1`, id)
-	if err != nil {
+	return s.DeleteGeoSourceRevision(ctx, id, 0)
+}
+
+func (s *Store) DeleteGeoSourceRevision(ctx context.Context, id, revision int64) error {
+	return s.withTx(ctx, func(tx pgx.Tx) error {
+		active, err := s.lockRouting(ctx, tx, "server")
+		if err != nil {
+			return err
+		}
+		g, err := scanGeo(tx.QueryRow(ctx, `SELECT `+geoColumns+` FROM geo_sources WHERE id=$1 AND `+customGeo+` FOR UPDATE`, id))
+		if err != nil {
+			return err
+		}
+		profiles, err := lockedProfiles(ctx, tx)
+		if err != nil {
+			return err
+		}
+		for _, p := range profiles {
+			if len(p.Doc.GeoRefs()[g.Name]) > 0 {
+				return ErrConflict
+			}
+		}
+		if (active || revision != 0) && revision != g.Revision {
+			return ErrStaleRevision
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM geo_sources WHERE id=$1 AND NOT EXISTS
+			(SELECT 1 FROM geo_jobs WHERE source_id=$1 AND state IN ('queued','running'))`, id)
+		if err == nil && tag.RowsAffected() == 0 {
+			return ErrConflict
+		}
 		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	})
 }
 
 func (s *Store) ListGeoSources(ctx context.Context) ([]GeoSource, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+geoColumns+` FROM geo_sources ORDER BY name`)
+	rows, err := s.pool.Query(ctx, `SELECT `+geoColumns+` FROM geo_sources WHERE `+customGeo+` ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -417,20 +618,4 @@ func (s *Store) ListGeoSources(ctx context.Context) ([]GeoSource, error) {
 		out = append(out, *g)
 	}
 	return out, rows.Err()
-}
-
-func (s *Store) RequestGeoRefresh(ctx context.Context) (int64, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(ctx)
-	var gen int64
-	if err := tx.QueryRow(ctx, `UPDATE settings SET geo_generation = geo_generation + 1 RETURNING geo_generation`).Scan(&gen); err != nil {
-		return 0, err
-	}
-	if _, err := tx.Exec(ctx, `SELECT bump_nodes_ordered(ARRAY(SELECT id FROM nodes WHERE profile_id IS NOT NULL))`); err != nil {
-		return 0, err
-	}
-	return gen, tx.Commit(ctx)
 }

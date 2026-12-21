@@ -3,20 +3,22 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ITG-Labs/sylph/pkg/noderoute"
 	"github.com/ITG-Labs/sylph/services/core/internal/model"
 )
 
 const nodeColumns = `id, cert_cn, name, ARRAY(SELECT gn.group_id FROM group_nodes gn WHERE gn.node_id = nodes.id ORDER BY gn.group_id), address, users_version, enabled, config_error, last_heartbeat, agent_version, xray_version,
-	active_users, agent_uptime_sec, xray_uptime_sec, last_sync_at, agent_per_inbound, agent_xhttp, profile_id, geo_status, routing_error, cert_not_after, tls_status, created_at`
+	active_users, agent_uptime_sec, xray_uptime_sec, last_sync_at, agent_per_inbound, agent_xhttp, agent_geo_v2, profile_id, geo_status, routing_error, cert_not_after, tls_status, created_at`
 
 func (s *Store) scanNode(row pgxRow) (*model.Node, error) {
 	n := &model.Node{}
 	err := row.Scan(&n.ID, &n.CertCN, &n.Name, &n.GroupIDs, &n.Address, &n.UsersVersion, &n.Enabled, &n.ConfigError, &n.LastHeartbeat, &n.AgentVersion, &n.XrayVersion,
-		&n.ActiveUsers, &n.AgentUptimeSec, &n.XrayUptimeSec, &n.LastSyncAt, &n.AgentPerInbound, &n.AgentXHTTP, &n.ProfileID, &n.GeoStatus, &n.RoutingError, &n.CertNotAfter, &n.TLSStatus, &n.CreatedAt)
+		&n.ActiveUsers, &n.AgentUptimeSec, &n.XrayUptimeSec, &n.LastSyncAt, &n.AgentPerInbound, &n.AgentXHTTP, &n.AgentGeoV2, &n.ProfileID, &n.GeoStatus, &n.RoutingError, &n.CertNotAfter, &n.TLSStatus, &n.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -60,8 +62,11 @@ func (s *Store) CreateNode(ctx context.Context, n *model.Node) error {
 }
 
 type NodeEffects struct {
-	RefreshLinks  bool
-	BumpCascading bool
+	RefreshLinks      bool
+	BumpCascading     bool
+	ConfirmUnassign   bool
+	CheckProfile      bool
+	PreviousProfileID *int64
 }
 
 func (s *Store) UpdateNode(ctx context.Context, n *model.Node) error {
@@ -74,9 +79,41 @@ func (s *Store) UpdateNodeWith(ctx context.Context, n *model.Node, fx NodeEffect
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if fx.RefreshLinks || fx.BumpCascading {
+	active, err := lockGeo(ctx, tx, "server")
+	if err != nil {
+		return err
+	}
+	if active || s.managedGeo || fx.RefreshLinks || fx.BumpCascading {
 		if err := lockLinks(ctx, tx); err != nil {
 			return err
+		}
+	}
+	if active || s.managedGeo {
+		var current *int64
+		var compatible bool
+		err = tx.QueryRow(ctx, `SELECT profile_id,agent_geo_v2 FROM nodes WHERE id=$1 FOR UPDATE`, n.ID).Scan(&current, &compatible)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if fx.CheckProfile && !sameProfile(current, fx.PreviousProfileID) {
+			return ErrStaleRevision
+		}
+		if !sameProfile(current, n.ProfileID) {
+			if !active && (n.ProfileID != nil || !fx.ConfirmUnassign) {
+				return ErrGeoPending
+			}
+			if n.ProfileID != nil {
+				if !compatible {
+					return ErrGeoAgent
+				}
+				if err := checkAssignment(ctx, tx, n.ID, *n.ProfileID); err != nil {
+					return err
+				}
+			}
+			fx.RefreshLinks = true
 		}
 	}
 	if n.GroupIDs != nil {
@@ -106,7 +143,32 @@ func (s *Store) UpdateNodeWith(ctx context.Context, n *model.Node, fx NodeEffect
 			return err
 		}
 	}
+	if !active && s.managedGeo && fx.ConfirmUnassign && n.ProfileID == nil {
+		if _, err := activateGeo(ctx, tx, "server"); err != nil {
+			return err
+		}
+	}
 	return tx.Commit(ctx)
+}
+
+func sameProfile(a, b *int64) bool {
+	return a == b || a != nil && b != nil && *a == *b
+}
+
+func checkAssignment(ctx context.Context, tx pgx.Tx, nodeID, profileID int64) error {
+	var p noderoute.Profile
+	err := tx.QueryRow(ctx, `SELECT doc FROM routing_profiles WHERE id=$1 FOR UPDATE`, profileID).Scan(&p)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrInvalidReference
+	}
+	if err != nil {
+		return err
+	}
+	if slices.Contains(p.CascadeNodes(), nodeID) {
+		return ErrConflict
+	}
+	p.DropNegatedDomains()
+	return validateProfileGeo(ctx, tx, &p, true)
 }
 
 func (s *Store) GetNode(ctx context.Context, id int64) (*model.Node, error) {
@@ -151,11 +213,79 @@ func (s *Store) TouchNodeHeartbeat(ctx context.Context, nodeID int64, hb model.N
 type AgentCaps struct {
 	PerInbound bool
 	XHTTP      bool
+	GeoV2      bool
+}
+
+type NodeSyncState struct {
+	ID           int64
+	UsersVersion int64
+	ProfileID    int64
+	GeoActive    bool
+	AgentCaps
+}
+
+func (s *Store) NodeSync(ctx context.Context, cn string) (NodeSyncState, error) {
+	var n NodeSyncState
+	err := s.pool.QueryRow(ctx, `SELECT n.id,n.users_version,coalesce(n.profile_id,0),c.activated_at IS NOT NULL,
+		n.agent_per_inbound,n.agent_xhttp,n.agent_geo_v2
+		FROM nodes n CROSS JOIN geo_scopes c WHERE n.cert_cn=$1 AND c.scope='server'`, cn).
+		Scan(&n.ID, &n.UsersVersion, &n.ProfileID, &n.GeoActive, &n.PerInbound, &n.XHTTP, &n.GeoV2)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return n, ErrNotFound
+	}
+	return n, err
+}
+
+func (s *Store) RegisterNodeGeo(ctx context.Context, id int64, capable bool) error {
+	_, err := s.pool.Exec(ctx, `UPDATE nodes SET agent_geo_v2=$2,users_version=next_users_version(users_version)
+		WHERE id=$1 AND agent_geo_v2<>$2`, id, capable)
+	return err
+}
+
+func (s *Store) ConfirmNodeSync(ctx context.Context, cn string, n NodeSyncState, caps AgentCaps) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE nodes SET last_sync_at=clock_timestamp(),agent_per_inbound=$1,agent_xhttp=$2
+		WHERE id=$3 AND cert_cn=$4 AND users_version=$5 AND coalesce(profile_id,0)=$6
+		AND agent_geo_v2=$7 AND agent_per_inbound=$8 AND agent_xhttp=$9
+		AND (SELECT activated_at IS NOT NULL FROM geo_scopes WHERE scope='server')=$10`,
+		caps.PerInbound, caps.XHTTP, n.ID, cn, n.UsersVersion, n.ProfileID,
+		n.GeoV2, n.PerInbound, n.XHTTP, n.GeoActive)
+	return tag.RowsAffected() == 1, err
+}
+
+type GeoFile struct {
+	Name   string
+	Kind   string
+	SHA256 string
+	Size   int64
+}
+
+func (s *Store) SyncProfile(ctx context.Context, id int64) (*ProfileRow, bool, error) {
+	p := &ProfileRow{ID: id}
+	var active bool
+	err := s.pool.QueryRow(ctx, `SELECT p.doc,p.revision,c.activated_at IS NOT NULL
+		FROM routing_profiles p CROSS JOIN geo_scopes c WHERE p.id=$1 AND c.scope='server'`, id).
+		Scan(&p.Doc, &p.Revision, &active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, ErrNotFound
+	}
+	return p, active, err
+}
+
+func (s *Store) ServerGeoFiles(ctx context.Context, profileID, revision int64, names []string) ([]GeoFile, error) {
+	rows, err := s.pool.Query(ctx, `SELECT g.name,g.kind,x.sha256,x.size
+		FROM geo_sources g JOIN geo_snapshots x ON x.id=g.active_id
+		WHERE g.scope='server' AND g.name=ANY($1)
+		AND EXISTS (SELECT 1 FROM routing_profiles WHERE id=$2 AND revision=$3)
+		ORDER BY g.name`, names, profileID, revision)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[GeoFile])
 }
 
 func (s *Store) TouchNodeSync(ctx context.Context, nodeID int64, caps AgentCaps) error {
-	_, err := s.pool.Exec(ctx, `UPDATE nodes SET last_sync_at = now(), agent_per_inbound = $2, agent_xhttp = $3 WHERE id = $1`,
-		nodeID, caps.PerInbound, caps.XHTTP)
+	_, err := s.pool.Exec(ctx, `UPDATE nodes SET last_sync_at = now(), agent_per_inbound = $2, agent_xhttp = $3, agent_geo_v2 = $4 WHERE id = $1`,
+		nodeID, caps.PerInbound, caps.XHTTP, caps.GeoV2)
 	return err
 }
 

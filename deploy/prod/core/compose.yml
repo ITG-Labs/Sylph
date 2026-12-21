@@ -21,12 +21,15 @@ services:
     network_mode: none
     volumes:
       - ./certs:/certs
+      - ./data/geo:/geo
     command:
       - sh
       - -euc
       - |
         chown -R 65532:65532 /certs
         chmod -R u=rX,go= /certs
+        chown -R 65532:65532 /geo
+        chmod -R u=rwX,go= /geo
 
   postgres:
     image: postgres:17-alpine
@@ -59,6 +62,7 @@ services:
       SYLPH_TLS_KEY: /certs/core/key.pem
       SYLPH_CLIENT_CA: /certs/ca.pem
       SYLPH_REVOKED_JSON: /certs/revoked.json
+      SYLPH_GEO_DIR: ${SYLPH_GEO_DIR:-/var/lib/sylph/geo}
       SYLPH_YOOKASSA_SHOP_ID: ${SYLPH_YOOKASSA_SHOP_ID:-}
       SYLPH_YOOKASSA_SECRET_KEY: ${SYLPH_YOOKASSA_SECRET_KEY:-}
       SYLPH_YOOKASSA_RETURN_URL: ${SYLPH_YOOKASSA_RETURN_URL:-}
@@ -69,6 +73,7 @@ services:
       SYLPH_LOG_LEVEL: ${SYLPH_LOG_LEVEL:-info}
     volumes:
       - ./certs:/certs:ro
+      - ./data/geo:${SYLPH_GEO_DIR:-/var/lib/sylph/geo}
     healthcheck:
       test: ["CMD", "/sylph", "healthcheck"]
       interval: 30s
@@ -96,7 +101,6 @@ services:
       SYLPH_CRON_RETENTION_DAYS: ${SYLPH_CRON_RETENTION_DAYS:-30}
       SYLPH_CRON_STATS_RETENTION_DAYS: ${SYLPH_CRON_STATS_RETENTION_DAYS:-365}
       SYLPH_CRON_IP_RETENTION_DAYS: ${SYLPH_CRON_IP_RETENTION_DAYS:-30}
-      SYLPH_CRON_GEOTAGS_EVERY: ${SYLPH_CRON_GEOTAGS_EVERY:-24h}
       SYLPH_LOG_LEVEL: ${SYLPH_LOG_LEVEL:-info}
     volumes:
       - type: bind

@@ -35,7 +35,7 @@ func seedBigBase(t *testing.T, s *Store) {
 		 SELECT pi.plan_id, pp.id, pi.inbound_id FROM plan_inbounds pi JOIN plan_pools pp ON pp.plan_id = pi.plan_id AND pp.name = 'main'
 		 WHERE pi.pool_id IS NULL`,
 		`INSERT INTO users (telegram_id, sub_token, email) SELECT i, 'tok' || i, '' FROM generate_series(1, 20000) i`,
-		`INSERT INTO user_keys (user_id, uuid) SELECT id, md5(id::text) FROM users`,
+		`INSERT INTO user_keys (user_id, uuid) SELECT id, md5(id::text)::uuid::text FROM users`,
 		`INSERT INTO subscriptions (user_id, plan_id, starts_at, expires_at)
 		 SELECT u.id, (SELECT id FROM plans ORDER BY id OFFSET (u.id % 20) LIMIT 1), now() - interval '1 day', now() + interval '29 days'
 		 FROM users u`,
@@ -71,21 +71,38 @@ func TestPoolQueriesStayFastOnABigBase(t *testing.T) {
 	if os.Getenv("SYLPH_TEST_BIG") == "" {
 		t.Skip("SYLPH_TEST_BIG not set")
 	}
-	s := setupStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
+	pool := TestEmptyPool(t)
+	if err := ApplyMigrations(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := NewStore(pool)
 	seedBigBase(t, s)
+	var users int
+	if err := pool.QueryRow(ctx, `SELECT count(DISTINCT u.id) FROM users u JOIN subscriptions s ON s.user_id=u.id JOIN user_keys k ON k.user_id=u.id`).Scan(&users); err != nil || users != 20000 {
+		t.Fatalf("users with subscriptions and keys: %d, %v", users, err)
+	}
 	timed(t, "notify candidates", 2*time.Second, func() error {
-		_, err := s.NotifyCandidates(ctx, time.Now())
+		candidates, err := s.NotifyCandidates(ctx, time.Now())
+		if err == nil && len(candidates) == 0 {
+			t.Fatal("no notification candidates")
+		}
 		return err
 	})
 	for _, node := range []int64{5, 35} {
 		timed(t, fmt.Sprintf("node %d keys", node), time.Second, func() error {
-			_, err := s.ListNodeKeys(ctx, node)
+			keys, err := s.ListNodeKeys(ctx, node)
+			if err == nil && len(keys) == 0 {
+				t.Fatalf("no keys for node %d", node)
+			}
 			return err
 		})
 	}
 	timed(t, "user list", time.Second, func() error {
-		_, err := s.ListUsers(ctx, UserFilter{Limit: 100})
+		users, err := s.ListUsers(ctx, UserFilter{Limit: 100})
+		if err == nil && len(users) != 100 {
+			t.Fatalf("listed %d users", len(users))
+		}
 		return err
 	})
 	var deltas []model.TrafficDelta
@@ -104,8 +121,15 @@ func TestPoolQueriesStayFastOnABigBase(t *testing.T) {
 		i++
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil || i != len(deltas) {
+		t.Fatalf("keys for deltas: %d, %v", i, err)
+	}
 	timed(t, "5000 deltas", 10*time.Second, func() error {
 		_, err := s.RecordDeltaBatch(ctx, 5, "big-1", deltas)
 		return err
 	})
+	var recorded int
+	if err := pool.QueryRow(ctx, `SELECT count(DISTINCT user_id) FROM traffic_deltas WHERE node_id=5 AND bytes_down=1000`).Scan(&recorded); err != nil || recorded != len(deltas) {
+		t.Fatalf("users with recorded deltas: %d, %v", recorded, err)
+	}
 }

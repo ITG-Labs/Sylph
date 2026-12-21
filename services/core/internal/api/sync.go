@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,6 +50,7 @@ func truncateRunes(s *string, n int) *string {
 
 func (s *Server) registerSyncRoutes(mux *http.ServeMux) {
 	s.route(mux, "POST /v1/sync/users", s.handleSyncUsers, mtls.RoleNode)
+	s.route(mux, "GET /v1/sync/geo/{sha256}", s.handleSyncGeo, mtls.RoleNode)
 	s.route(mux, "POST /v1/sync/deltas", s.handleSyncDeltas, mtls.RoleNode)
 	s.route(mux, "POST /v1/sync/heartbeat", s.handleSyncHeartbeat, mtls.RoleNode)
 }
@@ -87,6 +90,7 @@ func (s *Server) handleSyncUsers(w http.ResponseWriter, r *http.Request) {
 		KnownVersion int64 `json:"known_version"`
 		PerInbound   bool  `json:"per_inbound"`
 		XHTTP        bool  `json:"xhttp"`
+		GeoV2        bool  `json:"geo_v2"`
 	}
 	if !decodeJSON(w, r, &body, maxBodyBytes, false) {
 		return
@@ -94,9 +98,18 @@ func (s *Server) handleSyncUsers(w http.ResponseWriter, r *http.Request) {
 	caps := service.AgentCaps{
 		PerInbound: body.PerInbound,
 		XHTTP:      body.XHTTP,
+		GeoV2:      body.GeoV2,
 	}
 	resp, err := s.svc.SyncNodeUsers(r.Context(), cn, body.KnownVersion, caps)
 	if err != nil {
+		if errors.Is(err, store.ErrGeoAgent) {
+			writeError(w, http.StatusConflict, "geo_v2_required", "assigned profile requires a geo_v2 agent")
+			return
+		}
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "conflict", "node assignment changed, retry sync")
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusForbidden, "unknown_node", "node not registered")
 			return
@@ -106,6 +119,35 @@ func (s *Server) handleSyncUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleSyncGeo(w http.ResponseWriter, r *http.Request) {
+	file, err := s.svc.OpenNodeGeo(r.Context(), clientCN(r), r.PathValue("sha256"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "geo file unavailable")
+		return
+	}
+	if err != nil {
+		logging.RecordError(w, err)
+		writeError(w, http.StatusInternalServerError, "internal", "geo download failed")
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		logging.RecordError(w, err)
+		writeError(w, http.StatusInternalServerError, "internal", "geo download failed")
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodHead {
+		return
+	}
+	if _, err := io.CopyN(w, file, info.Size()); err != nil {
+		logging.RecordError(w, err)
+	}
 }
 
 func (s *Server) handleSyncDeltas(w http.ResponseWriter, r *http.Request) {

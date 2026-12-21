@@ -36,7 +36,20 @@ export interface Balancer {
   fallback?: string
 }
 
-export interface Rule {
+export interface RuleState {
+  disabled?: boolean
+  disabled_reason?: "missing_geo"
+}
+
+export function toggleRule<T extends RuleState>(rule: T, enabled: boolean): T {
+  const next = { ...rule }
+  delete next.disabled_reason
+  if (enabled) delete next.disabled
+  else next.disabled = true
+  return next
+}
+
+export interface Rule extends RuleState {
   name?: string
   domain?: string[]
   ip?: string[]
@@ -69,6 +82,7 @@ export interface Profile {
   revision: number
   nodes: number
   node_ids: number[]
+  missing: string[][]
   warnings: ProfileWarning[] | null
   created_at: string
   updated_at: string
@@ -86,6 +100,7 @@ export interface GeoSource {
 
 export interface GeoStatus {
   sha256?: string
+  applied_sha256?: string
   size?: number
   downloaded_at?: string
   error?: string
@@ -161,6 +176,7 @@ export function starterDoc(): RoutingDoc {
 }
 
 export const isPlanRule = (r: Rule) => (r.plans?.length ?? 0) > 0
+export const maxServerRules = 200
 
 export function orderRules(rules: Rule[]): Rule[] {
   return [...rules.filter((r) => !isPlanRule(r)), ...rules.filter(isPlanRule)]
@@ -288,6 +304,7 @@ export const ruleTemplates: RuleTemplate[] = [
 
 export function docProblems(doc: RoutingDoc): string[] {
   const out: string[] = []
+  if (doc.rules.length > maxServerRules) out.push(`В профиле может быть не более ${maxServerRules} правил`)
   if (doc.outbounds.length === 0) out.push("Нужен хотя бы один выход")
   const all = targets(doc).map((t) => t.value)
   if (!doc.default || !all.includes(doc.default)) out.push("Выберите направление для остального трафика")
@@ -311,7 +328,10 @@ export function changedCascades(a: RoutingDoc | null, b: RoutingDoc | null): num
 }
 
 export function restartsXray(a: RoutingDoc, b: RoutingDoc): boolean {
-  const fileOf = (d: RoutingDoc) => JSON.stringify({ ...d, rules: d.rules.filter((r) => !isPlanRule(r)), byPlan: d.rules.some(isPlanRule) })
+  const fileOf = (d: RoutingDoc) => {
+    const active = d.rules.filter((r) => !r.disabled)
+    return JSON.stringify({ ...d, rules: active.filter((r) => !isPlanRule(r)), byPlan: active.some(isPlanRule) })
+  }
   return fileOf(a) !== fileOf(b)
 }
 
@@ -329,6 +349,7 @@ export function warningText(w: ProfileWarning, nodeName: (id: number) => string)
 }
 
 const messages: [RegExp, string][] = [
+  [/^the rule set must fit in 16384 bytes$/, "После нормализации набор правил превышает 16 КиБ. Сократите список условий."],
   [/must be a public hostname or IP/, "укажите публичный домен или IP-адрес"],
   [/must be a hostname/, "укажите домен"],
   [/must be 1-65535/, "порт от 1 до 65535"],
@@ -356,8 +377,8 @@ const messages: [RegExp, string][] = [
   [/profile is used by nodes/, "профиль назначен нодам; сначала назначьте им другой профиль"],
   [/routing profiles refer to this (name|source)/, "источник используется в профилях маршрутизации; сначала измените их"],
   [/routing profiles use this source as/, "профили используют источник с другим типом; сначала измените их"],
-  [/is not a geo source of domains/, "источник доменов не найден; добавьте его в разделе «Настройки» → «Geo-базы»"],
-  [/is not a geo source of IPs/, "источник IP-адресов не найден; добавьте его в разделе «Настройки» → «Geo-базы»"],
+  [/is not a geo source of domains/, "источник доменов не найден; добавьте его в разделе «Геобазы»"],
+  [/is not a geo source of IPs/, "источник IP-адресов не найден; добавьте его в разделе «Геобазы»"],
   [/plan \d+ not found/, "тариф не найден"],
   [/^node not found$/, "нода не найдена"],
   [/this node uses the profile itself/, "этот профиль назначен самой ноде, каскад на себя невозможен"],
@@ -368,6 +389,7 @@ export function translateRouting(msg: string): string {
 }
 
 function translate(msg: string): string {
+  if (msg.startsWith("unknown category ")) return `категория отсутствует: ${msg.slice(17)}`
   for (const [re, ru] of messages) if (re.test(msg)) return ru
   return msg
 }
@@ -405,7 +427,10 @@ const fieldNames: Record<string, string> = {
 
 export function describeRoutingError(err: unknown, doc?: RoutingDoc): string | null {
   if (!(err instanceof ApiError) || !err.field) return null
+  if (err.field === "geo") return "Каталог ещё не активирован. Сохранение временно недоступно."
+  if (err.field === "revision" && err.status === 409) return "Данные изменились. Обновите страницу или отмените изменения и проверьте актуальную версию."
   const msg = translate(err.message)
+  if (err.field === "rules" && msg !== err.message) return msg
   const m = /^doc\.(outbounds|balancers|rules)\[(\d+)\](?:\.(?:proxy|direct|cascade)?\.?([a-z_]+))?$/.exec(err.field)
   if (m) {
     const i = Number(m[2])

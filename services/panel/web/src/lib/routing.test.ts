@@ -26,6 +26,17 @@ function doc(): RoutingDoc {
 }
 
 describe("routing", () => {
+  it("ignores disabled rules for restarts but counts them towards the profile limit", () => {
+    const original = starterDoc()
+    const next = starterDoc()
+    next.rules = Array.from({ length: 200 }, () => ({ disabled: true, to: "block", ip: ["geoip:ru"] }))
+    expect(restartsXray(original, next)).toBe(false)
+    expect(docProblems(next)).toEqual([])
+    next.rules.push({ to: "direct", plans: [5], disabled: true })
+    expect(docProblems(next).join()).toContain("200")
+    next.rules[0].disabled = false
+    expect(restartsXray(original, next)).toBe(true)
+  })
   it("templates point at the first block and direct outbounds", () => {
     const d = doc()
     const all = Object.fromEntries(ruleTemplates.map((t) => [t.id, t.rules(d)]))

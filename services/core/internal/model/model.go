@@ -31,6 +31,7 @@ type Node struct {
 	LastSyncAt      *time.Time      `json:"last_sync_at"`
 	AgentPerInbound bool            `json:"agent_per_inbound"`
 	AgentXHTTP      bool            `json:"agent_xhttp"`
+	AgentGeoV2      bool            `json:"agent_geo_v2"`
 	Status          string          `json:"status,omitempty"`
 	Inbounds        int             `json:"inbounds"`
 	OnlineUsers     int             `json:"online_users"`

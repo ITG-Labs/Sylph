@@ -91,10 +91,14 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	if err := writeSynced(tmp, data, mode); err != nil {
 		return err
 	}
+	return publishSynced(tmp, path)
+}
+
+func publishSynced(tmp, path string) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return fmt.Errorf("rename: %w", err)
 	}
-	return syncDir(dir)
+	return syncDir(filepath.Dir(path))
 }
 
 func writeSynced(path string, data []byte, mode os.FileMode) error {

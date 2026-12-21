@@ -340,7 +340,7 @@ func TestSyncCarriesPlansAndGeo(t *testing.T) {
 	if _, err := svc.UpdateNode(ctx, n.ID, NodePatch{ProfileID: Optional[int64]{Set: true, Value: &p.ID}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.RequestGeoRefresh(ctx); err != nil {
+	if _, err := poolOf(svc).Exec(ctx, `UPDATE settings SET geo_generation=1`); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := svc.SyncNodeUsers(ctx, n.CertCN, 0, AgentCaps{PerInbound: true})
@@ -352,6 +352,274 @@ func TestSyncCarriesPlansAndGeo(t *testing.T) {
 	}
 	if resp.Geo == nil || resp.Geo.Generation != 1 || len(resp.Geo.Sources) != 1 || resp.Geo.Sources[0].Name != "ru-blocked" || resp.Geo.Sources[0].Kind != "domain" {
 		t.Fatalf("geo = %+v", resp.Geo)
+	}
+}
+
+func TestGeoActiveSources(t *testing.T) {
+	ctx := t.Context()
+	s := setupService(t)
+	n, _ := realityNode(t, s, "entry")
+	p := geoProfile(t, s, "mixed")
+	if _, err := s.UpdateNode(ctx, n.ID, NodePatch{ProfileID: Optional[int64]{Set: true, Value: &p.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	caps := AgentCaps{GeoV2: true}
+	if err := s.store.TouchNodeSync(ctx, n.ID, caps); err != nil {
+		t.Fatal(err)
+	}
+	initialGeo(t, s, false)
+	resp, err := s.SyncNodeUsers(ctx, n.CertCN, -1, caps)
+	if err != nil || resp.Routing == nil || len(resp.Routing.Rules) != 1 || resp.Routing.Rules[0].Name != "first" ||
+		resp.Geo == nil || len(resp.Geo.Sources) != 1 || resp.Geo.Sources[0].Name != "geoip" {
+		t.Fatalf("effective assignment: %+v %v", resp, err)
+	}
+	checkPreview := func(digit string) {
+		t.Helper()
+		raw, err := s.PreviewProfile(ctx, p.ID, &n.ID)
+		if err != nil || !strings.Contains(string(raw), "ext:sylph/"+strings.Repeat(digit, 64)+".dat:!ru") ||
+			strings.Contains(string(raw), "google") || strings.Contains(string(raw), "hunter2") {
+			t.Fatalf("preview: %s %v", raw, err)
+		}
+	}
+	checkPreview("b")
+	id := geoReplacement(t, s, "server", "geoip", "https://example.org/update")
+	if err := s.store.PublishGeo(ctx, id, geoCandidate("c", "ip", false)); err != nil {
+		t.Fatal(err)
+	}
+	checkPreview("c")
+	g, err := s.CreateGeoSource(ctx, GeoSourceInput{Name: "custom", Kind: "domain", URL: "https://example.org/private.dat", SHA256URL: "https://example.org/private.sha256"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := s.store.ClaimGeo(ctx)
+	if err != nil || j == nil || j.SourceID != g.ID {
+		t.Fatalf("custom job: %v %v", j, err)
+	}
+	if err := s.store.PublishGeo(ctx, j.ID, geoCandidate("d", "domain", true)); err != nil {
+		t.Fatal(err)
+	}
+	d := basicDoc()
+	d["rules"] = []noderoute.Rule{{To: "block", Domain: []string{"custom:google@ads", "geosite:google"}}}
+	custom, err := s.CreateProfile(ctx, "custom", docOf(t, d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateNode(ctx, n.ID, NodePatch{ProfileID: Optional[int64]{Set: true, Value: &custom.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = s.SyncNodeUsers(ctx, n.CertCN, resp.Version, caps)
+	if err != nil || resp.Geo == nil || len(resp.Geo.Sources) != 2 || resp.Geo.Sources[0].Name != "custom" ||
+		resp.Geo.Sources[0].SHA256 != strings.Repeat("d", 64) || resp.Geo.Sources[1].Name != "geosite" ||
+		strings.Contains(string(docOf(t, resp.Geo)), "url") {
+		t.Fatalf("custom manifest: %+v %v", resp, err)
+	}
+}
+
+func TestGeoConcurrentPublication(t *testing.T) {
+	s := setupService(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	n, _ := realityNode(t, s, "entry")
+	p := geoProfile(t, s, "mixed")
+	if _, err := s.UpdateNode(ctx, n.ID, NodePatch{ProfileID: Optional[int64]{Set: true, Value: &p.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	caps := AgentCaps{GeoV2: true}
+	if err := s.store.TouchNodeSync(ctx, n.ID, caps); err != nil {
+		t.Fatal(err)
+	}
+	initialGeo(t, s, true)
+	job := geoReplacement(t, s, "server", "geosite", "https://example.org/no-ads")
+	pool := poolOf(s)
+	gate, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Rollback(ctx)
+	if _, err := gate.Exec(ctx, `LOCK TABLE user_keys IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	var resp *SyncResponse
+	go func() {
+		var syncErr error
+		resp, syncErr = s.SyncNodeUsers(ctx, n.CertCN, -1, caps)
+		done <- syncErr
+	}()
+	for {
+		var blocked bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%JOIN user_keys%')`).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := s.store.PublishGeo(ctx, job, geoCandidate("c", "domain", false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	now, err := s.store.GetNode(ctx, n.ID)
+	if err != nil || resp.Version != now.UsersVersion || resp.Routing == nil || len(resp.Routing.Rules) != 1 ||
+		resp.Geo == nil || len(resp.Geo.Sources) != 1 || resp.Geo.Sources[0].Name != "geoip" {
+		t.Fatalf("sync crossed publication: %+v, current: %+v %v", resp, now, err)
+	}
+}
+
+func TestGeoKnownVersionWaitsForAssignment(t *testing.T) {
+	s := setupService(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	n, _ := realityNode(t, s, "entry")
+	p := geoProfile(t, s, "mixed")
+	caps := AgentCaps{GeoV2: true}
+	if err := s.store.TouchNodeSync(ctx, n.ID, caps); err != nil {
+		t.Fatal(err)
+	}
+	initialGeo(t, s, true)
+	assigned, err := s.UpdateNode(ctx, n.ID, NodePatch{ProfileID: Optional[int64]{Set: true, Value: &p.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := poolOf(s)
+	gate, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Rollback(ctx)
+	var version int64
+	if err := gate.QueryRow(ctx, `UPDATE nodes SET profile_id=NULL WHERE id=$1 RETURNING users_version`, n.ID).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	var resp *SyncResponse
+	go func() {
+		var syncErr error
+		resp, syncErr = s.SyncNodeUsers(ctx, n.CertCN, assigned.UsersVersion, caps)
+		done <- syncErr
+	}()
+	for {
+		var blocked bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))`, gate.Conn().PgConn().PID()).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := gate.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if resp.Version != version || resp.Users == nil || resp.Routing != nil || resp.Geo != nil {
+		t.Fatalf("got %+v after unassignment, want full version %d replacing %d", resp, version, assigned.UsersVersion)
+	}
+}
+
+func TestGeoCapabilityRetryAfterFailure(t *testing.T) {
+	ctx := t.Context()
+	s := setupService(t)
+	n, _ := realityNode(t, s, "retry")
+	p := geoProfile(t, s, "mixed")
+	assigned, err := s.UpdateNode(ctx, n.ID, NodePatch{ProfileID: Optional[int64]{Set: true, Value: &p.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps := AgentCaps{GeoV2: true}
+	breakProfile := func() func() {
+		t.Helper()
+		row, err := s.store.GetProfile(ctx, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := poolOf(s).Exec(ctx, `UPDATE routing_profiles SET doc='{"outbounds":1}' WHERE id=$1`, p.ID); err != nil {
+			t.Fatal(err)
+		}
+		return func() {
+			if _, err := poolOf(s).Exec(ctx, `UPDATE routing_profiles SET doc=$2 WHERE id=$1`, p.ID, row.Doc); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	retry := func(version int64) int64 {
+		t.Helper()
+		heal := breakProfile()
+		before, err := s.store.GetNode(ctx, n.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp, err := s.SyncNodeUsers(ctx, n.CertCN, version, caps); err == nil || resp != nil {
+			t.Fatalf("broken profile sync: %+v %v", resp, err)
+		}
+		failed, err := s.store.GetNode(ctx, n.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(failed.LastSyncAt, before.LastSyncAt) || !failed.AgentGeoV2 ||
+			failed.AgentPerInbound != before.AgentPerInbound || failed.AgentXHTTP != before.AgentXHTTP {
+			t.Errorf("failure marked as success: last_sync_at %v -> %v, geo=%v xhttp=%v per_inbound=%v", before.LastSyncAt, failed.LastSyncAt, failed.AgentGeoV2, failed.AgentXHTTP, failed.AgentPerInbound)
+		}
+		heal()
+		resp, err := s.SyncNodeUsers(ctx, n.CertCN, version, caps)
+		if err != nil || resp.Users == nil || resp.Routing == nil {
+			t.Errorf("retry after capability change returned %+v %v", resp, err)
+			return version
+		}
+		ok, err := s.store.GetNode(ctx, n.ID)
+		if err != nil || ok.LastSyncAt == nil || ok.AgentPerInbound != caps.PerInbound || ok.AgentXHTTP != caps.XHTTP || ok.UsersVersion != resp.Version {
+			t.Fatalf("retry was not recorded: %+v %v", ok, err)
+		}
+		return resp.Version
+	}
+	version := retry(assigned.UsersVersion)
+	caps.PerInbound = true
+	if got := retry(version); got != version {
+		t.Fatalf("per-inbound sync changed version %d -> %d", version, got)
+	}
+	caps.XHTTP = true
+	if got := retry(version); got != version {
+		t.Fatalf("XHTTP sync changed version %d -> %d", version, got)
+	}
+	if resp, err := s.SyncNodeUsers(ctx, n.CertCN, version, caps); err != nil || resp.Users != nil {
+		t.Fatalf("successful retry did not restore short sync: %+v %v", resp, err)
+	}
+}
+
+func TestGeoNodeStatus(t *testing.T) {
+	s := NewService(nil, nil)
+	now := time.Now()
+	before := now.Add(-2 * DefaultNodeOffline)
+	expected, old := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for _, tt := range []struct {
+		name                    string
+		heartbeat               *time.Time
+		applied, failure, state string
+	}{
+		{"staged", &now, old, "", "pending"},
+		{"applied", &now, expected, "", "applied"},
+		{"failed", &now, old, "rejected", "error"},
+		{"stale", &before, expected, "", "offline"},
+		{"never", nil, "", "", "offline"},
+	} {
+		n := &model.Node{ID: 1, Name: "entry", Enabled: true, AgentGeoV2: true, LastHeartbeat: tt.heartbeat,
+			GeoStatus: docOf(t, map[string]any{"geoip": map[string]string{"sha256": expected, "applied_sha256": tt.applied, "error": tt.failure}})}
+		got := s.GeoNodeStatus(n, "geoip", expected, now)
+		if got.State != tt.state || got.ExpectedSHA256 != expected || got.AppliedSHA256 != tt.applied || got.Error != tt.failure {
+			t.Errorf("%s: %+v", tt.name, got)
+		}
+	}
+	n := &model.Node{Enabled: true, LastHeartbeat: &now}
+	if got := s.GeoNodeStatus(n, "geoip", expected, now); got.State != "error" || got.Error == "" {
+		t.Errorf("incompatible agent: %+v", got)
 	}
 }
 

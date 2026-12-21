@@ -8,10 +8,50 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 )
+
+func TestGeoProtocol(t *testing.T) {
+	data := []byte("snapshot")
+	sha := sumOf(data)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/sync/geo/"+sha {
+			_, _ = w.Write(data)
+			return
+		}
+		var req map[string]any
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/sync/users" || json.NewDecoder(r.Body).Decode(&req) != nil || req["geo_v2"] != true {
+			t.Errorf("unexpected request: %s %s %v", r.Method, r.URL.Path, req)
+			w.WriteHeader(400)
+			return
+		}
+		if req["known_version"] == float64(1) {
+			_, _ = io.WriteString(w, `{"geo":{"generation":3,"sources":[{"name":"sites","kind":"domain","url":"https://example.org/sites.dat"}]}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"geo":{"version":2,"sources":[{"name":"geosite","kind":"domain","sha256":"`+sha+`","size":8}]}}`)
+	}))
+	defer srv.Close()
+	c := newCoreClientForTest(&Config{CoreURL: srv.URL}, discardLogger())
+	old, err := c.SyncUsers(t.Context(), 1)
+	if err != nil || old.Geo.Version != 0 || old.Geo.Generation != 3 || old.Geo.Sources[0].URL != "https://example.org/sites.dat" {
+		t.Fatalf("legacy: %+v, %v", old, err)
+	}
+	next, err := c.SyncUsers(t.Context(), 2)
+	if err != nil || next.Geo.Version != 2 || next.Geo.Sources[0] != (GeoSource{Name: "geosite", Kind: "domain", SHA256: sha, Size: 8}) {
+		t.Fatalf("v2: %+v, %v", next, err)
+	}
+	var dst strings.Builder
+	if err := c.DownloadGeo(t.Context(), sha, &dst, 8); err != nil || dst.String() != "snapshot" {
+		t.Fatalf("download: %q, %v", dst.String(), err)
+	}
+	if c.DownloadGeo(t.Context(), sha, io.Discard, 9) == nil || c.DownloadGeo(t.Context(), "../bad", io.Discard, 8) == nil {
+		t.Fatal("accepted a short response or malformed SHA")
+	}
+}
 
 type fakeCore struct {
 	mu              sync.Mutex

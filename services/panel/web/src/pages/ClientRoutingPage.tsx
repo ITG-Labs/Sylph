@@ -1,29 +1,25 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useState } from "react"
 import { Link } from "react-router"
 import { AnimatePresence, motion } from "motion/react"
 import { toast } from "sonner"
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Pencil, Plus, Trash2, TriangleAlert } from "lucide-react"
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Ellipsis, Pencil, Plus, Trash2 } from "lucide-react"
+import { ActionDialog } from "@/components/common/ActionDialog"
 import { PageHeader } from "@/components/layout/PageHeader"
 import { LoadError, LoadingBlock } from "@/components/common/QueryState"
 import { Empty, Section } from "@/components/common/Section"
-import { ClientRuleDialog } from "@/components/routing/ClientRuleDialog"
+import { ClientRuleDialog, Compatibility, type DraftCheck, issueKey, useIssues } from "@/components/routing/ClientRuleDialog"
+import { RuleTokens } from "@/components/routing/RuleConditions"
+import { catalogVersion, draftRules, missingConditions, replaceRule, RuleWarning, useRoutingGate, useRuleLink } from "@/components/routing/RuleState"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { Switch } from "@/components/ui/switch"
 import { core } from "@/lib/api"
-import { actionLabels, clientLabels, issuesFor, moveRule, putBody, reasonLabels, ruleKey, type ClientRoutingView, type ClientRule } from "@/lib/clientRouting"
+import { actionLabels, clientLimit, maxClientRules, moveRule, putBody, ruleKey, type ClientRoutingView, type ClientRule } from "@/lib/clientRouting"
 import { ApiError, describeError } from "@/lib/errors"
-import { fmtDateTime } from "@/lib/format"
-import { useClientRouting, useGeoTags, useNodes } from "@/lib/queries"
+import { useClientRouting, useInvalidate, useNodes } from "@/lib/queries"
+import { describeRoutingError, toggleRule, translateRouting } from "@/lib/routing"
 import { useQueryClient } from "@tanstack/react-query"
-
-function conditions(r: ClientRule): { label: string; value: string }[] {
-  const out: { label: string; value: string }[] = []
-  if (r.domain?.length) out.push({ label: "домены", value: r.domain.join(", ") })
-  if (r.ip?.length) out.push({ label: "IP", value: r.ip.join(", ") })
-  if (r.port) out.push({ label: "порт", value: r.port })
-  if (r.network) out.push({ label: "сеть", value: r.network.toUpperCase() })
-  return out
-}
 
 function fieldIndex(field: string): number | null {
   const m = /^rules\[(\d+)\]/.exec(field)
@@ -33,28 +29,50 @@ function fieldIndex(field: string): number | null {
 export function ClientRoutingPage() {
   const routing = useClientRouting()
   const nodes = useNodes()
-  const tags = useGeoTags()
+  const { ready, notice, catalog } = useRoutingGate("client")
+  const invalidate = useInvalidate()
   const qc = useQueryClient()
   const [draft, setDraft] = useState<ClientRule[] | null>(null)
-  const [dialog, setDialog] = useState<{ index?: number } | null>(null)
+  const [dialog, setDialog] = useState<{ index?: number; deleting?: boolean } | null>(null)
   const [saving, setSaving] = useState(false)
   const [fieldError, setFieldError] = useState<{ index: number | null; text: string } | null>(null)
-  const seen = useRef<number | null>(null)
-
+  const [base, setBase] = useState<ClientRoutingView>()
+  const [checked, setChecked] = useState<DraftCheck>()
+  const [conflict, setConflict] = useState(false)
   const saved = routing.data
-  const dirty = !!saved && !!draft && JSON.stringify(draft.map(ruleKey)) !== JSON.stringify(saved.rules.map(ruleKey))
+  const version = catalogVersion(catalog, saved?.geo)
+  const dirty = !!base && !!draft && JSON.stringify(draft.map(ruleKey)) !== JSON.stringify(base.rules.map(ruleKey))
+  const preview = useIssues(dirty && draft && ready ? issueKey(draft, version) : "", checked)
+  const reset = (doc: ClientRoutingView) => {
+    setBase(doc)
+    setDraft(draftRules(doc.rules))
+    setChecked(undefined)
+    setFieldError(null)
+    setConflict(false)
+  }
 
   useEffect(() => {
-    if (!saved || dirty) return
-    seen.current = saved.revision
-    setDraft(structuredClone(saved.rules))
-  }, [saved, dirty])
+    if (saved && !dirty && !dialog && base !== saved) reset(saved)
+  }, [saved, dirty, base, dialog])
+  useRuleLink(catalog && !routing.isFetching && (dirty || base === saved) ? draft ?? undefined : undefined, (index) => setDialog({ index }))
 
   if (routing.isPending) return <LoadingBlock rows={4} />
-  if (routing.isError) return <LoadError error={routing.error} onRetry={() => routing.refetch()} />
-  if (!saved || !draft) return <LoadingBlock rows={4} />
+  if (routing.isError && !saved) return <LoadError error={routing.error} onRetry={() => routing.refetch()} />
+  if (!saved || !draft || !base) return <LoadingBlock rows={4} />
 
   const rules = draft
+  const stale = conflict || saved.revision !== base.revision
+  const view = stale ? base : saved
+  const locked = !ready || saving
+  const compatibility = dirty ? preview.issues : view.issues
+  const checking = dirty && !compatibility
+  const problem = stale ? "Правила изменились. Нажмите «Отменить», чтобы загрузить актуальную версию." : clientLimit(rules)
+  const warning = problem ?? (fieldError?.index === null ? fieldError.text : null)
+  const current = dialog?.index !== undefined ? rules[dialog.index] : undefined
+  const update = (next: ClientRule[]) => {
+    setFieldError(null)
+    setDraft(next)
+  }
   const nodeName = (id?: number) => nodes.data?.find((n) => n.id === id)?.name ?? `нода ${id}`
   const overlapsOf = (i: number) => (dirty ? [] : saved.overlaps.filter((o) => o.rule === i))
 
@@ -62,17 +80,19 @@ export function ClientRoutingPage() {
     setSaving(true)
     setFieldError(null)
     try {
-      const next = await core.put<ClientRoutingView>("/v1/admin/client-routing", putBody(rules, seen.current ?? saved.revision))
-      seen.current = next.revision
+      const next = await core.put<ClientRoutingView>("/v1/admin/client-routing", putBody(rules, base.revision))
       qc.setQueryData(["client-routing"], next)
-      setDraft(structuredClone(next.rules))
+      reset(next)
+      await invalidate(["geo-catalog"])
       toast.success("Правила сохранены — клиенты получат их при следующем обновлении подписки")
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        toast.error("Правила изменил кто-то другой — обновите страницу")
+        if (err.field !== "geo") setConflict(true)
+        toast.error(describeRoutingError(err) ?? describeError(err))
+        await invalidate(["client-routing"], ["geo-catalog"])
       } else if (err instanceof ApiError && err.field) {
-        setFieldError({ index: fieldIndex(err.field), text: err.message })
-        toast.error(describeError(err))
+        setFieldError({ index: fieldIndex(err.field), text: translateRouting(err.message) })
+        toast.error(describeRoutingError(err) ?? describeError(err))
       } else {
         toast.error(describeError(err))
       }
@@ -82,35 +102,24 @@ export function ClientRoutingPage() {
   }
 
   return (
-    <div className={dirty ? "pb-24" : undefined}>
+    <div className={dirty ? "pb-40" : undefined}>
       <Link to="/routing" className="glass-pill mb-4 inline-flex h-8 items-center gap-1.5 rounded-full pr-3.5 pl-2.5 text-sm text-muted-foreground transition-[background-color,color,scale] duration-200 hover:bg-white/16 hover:text-foreground active:scale-[0.96]">
         <ArrowLeft className="size-4" />
         Маршрутизация
       </Link>
       <PageHeader
         title="Клиентский роутинг"
-        description="правила, которые Happ, ITG Ray и SimpleXray получают вместе с подпиской"
+        description="Happ, ITG Ray, SimpleXray и Incy"
         actions={
-          <Button onClick={() => setDialog({})} disabled={rules.length >= 64}>
+          <Button onClick={() => setDialog({})} disabled={locked || rules.length >= maxClientRules}>
             <Plus />
             Правило
           </Button>
         }
       />
 
-      <div className={`mb-4 flex gap-3 rounded-2xl border p-4 text-sm ${saved.geo.loaded ? "border-white/10" : "border-warning/25 bg-warning/[0.07]"}`}>
-        {!saved.geo.loaded && <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warning" />}
-        <div>
-          {saved.geo.loaded ? (
-            <>
-              База категорий runetfreedom <span className="font-mono">{saved.geo.release || "—"}</span>, обновлена {fmtDateTime(saved.geo.fetched_at)}
-            </>
-          ) : (
-            "Список категорий ещё не загружен — правила с geosite/geoip сохранить нельзя. cron загружает его раз в сутки и при старте."
-          )}
-          {saved.updated_at && <div className="mt-1 text-muted-foreground">Правила изменены {fmtDateTime(saved.updated_at)}</div>}
-        </div>
-      </div>
+      {notice}
+      {routing.isError && <LoadError error={routing.error} onRetry={() => routing.refetch()} />}
 
       <Section title="Правила" description="проверяются сверху вниз; первое подошедшее правило решает, куда пойдёт трафик">
         {rules.length === 0 ? (
@@ -118,58 +127,51 @@ export function ClientRoutingPage() {
         ) : (
           <div className="flex flex-col gap-2">
             {rules.map((r, i) => {
-              const check = issuesFor(saved, r)
+              const missing = missingConditions(r, view.missing)
+              const edit = () => setDialog({ index: i })
               const err = fieldError && fieldError.index === i ? fieldError.text : null
               return (
-                <div key={i} className="well flex flex-col gap-2 rounded-xl p-3 sm:flex-row sm:items-start">
+                <article key={i} className="well flex min-w-0 flex-col gap-2 rounded-xl p-3 [overflow-wrap:anywhere] sm:flex-row sm:items-center">
                   <div className="flex min-w-0 flex-1 flex-col gap-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-white/8 text-xs tabular-nums text-muted-foreground">{i + 1}</span>
                       <span className="text-sm font-medium">{r.name}</span>
                       <ArrowRight className="size-3.5 text-muted-foreground" />
-                      <Badge variant={r.action === "block" ? "destructive" : r.action === "direct" ? "success" : "info"}>
-                        {r.action === "node" ? `${actionLabels.node} ${nodeName(r.node_id)}` : actionLabels[r.action]}
+                      <Badge className="max-w-full whitespace-normal" variant={r.disabled ? "secondary" : r.action === "block" ? "destructive" : r.action === "direct" ? "success" : "info"}>
+                        {r.disabled ? "Отключено" : r.action === "node" ? `${actionLabels.node} ${nodeName(r.node_id)}` : actionLabels[r.action]}
                       </Badge>
                     </div>
-                    <div className="flex flex-wrap gap-1.5 pl-8">
-                      {conditions(r).map((c) => (
-                        <span key={c.label} className="inline-flex max-w-full items-center gap-1 rounded-full bg-white/6 px-2.5 py-0.5 text-xs">
-                          <span className="text-muted-foreground">{c.label}</span>
-                          <span className="truncate font-mono">{c.value}</span>
-                        </span>
-                      ))}
-                    </div>
-                    <div className="flex flex-col gap-1 pl-8 text-xs">
-                      {!check.checked && <span className="text-muted-foreground">совместимость с клиентами проверится после сохранения</span>}
-                      {check.issues.map((x) => (
-                        <span key={x.client} className={x.skip ? "text-warning" : "text-muted-foreground"}>
-                          {clientLabels[x.client]}: {reasonLabels[x.reason] ?? x.reason}
-                        </span>
-                      ))}
-                      {check.missing.length > 0 && <span className="text-destructive">категории пропали из базы: {check.missing.join(", ")} — правило не отправляется</span>}
+                    <div className="flex flex-col gap-1.5 text-xs sm:pl-8">
+                      <RuleTokens values={[...(r.domain ?? []), ...(r.ip ?? []), r.port || "", r.network?.toUpperCase() || ""].filter(Boolean)} missing={missing} />
+                      <RuleWarning missing={missing} automatic={!!r.disabled_reason} edit={edit} />
+                      {!r.disabled && <Compatibility issues={compatibility?.[i] ?? []} />}
                       {overlapsOf(i).map((o) => (
                         <span key={`${o.earlier}-${o.value}`} className="text-warning">
-                          пересекается с правилом «{saved.rules[o.earlier]?.name}» по <span className="font-mono">{o.value}</span>: в Happ и SimpleXray порядок между действиями не сохраняется
+                          пересекается с правилом «{saved.rules[o.earlier]?.name}» по <span className="font-mono">{o.value}</span>: в Happ, Incy и SimpleXray порядок между действиями не сохраняется
                         </span>
                       ))}
                       {err && <span className="text-destructive">{err}</span>}
                     </div>
                   </div>
-                  <div className="flex shrink-0 gap-1 self-end sm:self-center">
-                    <Button variant="ghost" size="icon-sm" aria-label="Выше" disabled={i === 0} onClick={() => setDraft(moveRule(rules, i, i - 1))}>
-                      <ArrowUp />
-                    </Button>
-                    <Button variant="ghost" size="icon-sm" aria-label="Ниже" disabled={i === rules.length - 1} onClick={() => setDraft(moveRule(rules, i, i + 1))}>
-                      <ArrowDown />
-                    </Button>
-                    <Button variant="ghost" size="icon-sm" aria-label="Изменить правило" onClick={() => setDialog({ index: i })}>
+                  <div className="flex shrink-0 items-center gap-1 self-end sm:self-center">
+                    <Switch aria-label={`Включить ${r.name}`} disabled={locked || !!missing.length} checked={!r.disabled}
+                      onCheckedChange={(enabled) => update(replaceRule(rules, i, toggleRule(r, enabled)))} />
+                    <Button variant="ghost" size="icon-sm" aria-label="Изменить правило" disabled={locked} onClick={edit}>
                       <Pencil />
                     </Button>
-                    <Button variant="ghost" size="icon-sm" aria-label="Удалить правило" onClick={() => setDraft(rules.filter((_, k) => k !== i))}>
-                      <Trash2 />
-                    </Button>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button variant="ghost" size="icon-sm" disabled={locked} aria-label={`Действия · ${r.name}`}><Ellipsis /></Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" collisionPadding={10}>
+                        <DropdownMenuItem disabled={i === 0} onSelect={() => update(moveRule(rules, i, i - 1))}><ArrowUp />Выше</DropdownMenuItem>
+                        <DropdownMenuItem disabled={i === rules.length - 1} onSelect={() => update(moveRule(rules, i, i + 1))}><ArrowDown />Ниже</DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem variant="destructive" onSelect={() => setDialog({ index: i, deleting: true })}><Trash2 />Удалить</DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
                   </div>
-                </div>
+                </article>
               )
             })}
           </div>
@@ -185,18 +187,16 @@ export function ClientRoutingPage() {
             transition={{ type: "spring", bounce: 0.25, duration: 0.5 }}
             className="glass-strong fixed inset-x-3 bottom-3 z-40 mx-auto flex max-w-3xl flex-col gap-2 rounded-3xl p-3 sm:flex-row sm:items-center lg:left-[17.5rem]"
           >
-            <div className="min-w-0 flex-1 px-2 text-sm">Есть несохранённые изменения</div>
+            <div aria-live="polite" className="min-w-0 flex-1 px-2 text-sm">{warning ? <span role="alert" className="text-warning">{warning}</span> : preview.status ?? "Есть несохранённые изменения"}</div>
             <div className="flex gap-2 max-sm:justify-end">
               <Button
                 variant="ghost"
-                onClick={() => {
-                  setDraft(structuredClone(saved.rules))
-                  setFieldError(null)
-                }}
+                disabled={saving}
+                onClick={() => reset(saved)}
               >
                 Отменить
               </Button>
-              <Button onClick={save} disabled={saving}>
+              <Button onClick={save} disabled={locked || !!problem || checking}>
                 Сохранить
               </Button>
             </div>
@@ -204,18 +204,24 @@ export function ClientRoutingPage() {
         )}
       </AnimatePresence>
 
-      <ClientRuleDialog
-        open={!!dialog}
-        onOpenChange={(v) => !v && setDialog(null)}
-        rule={dialog?.index !== undefined ? rules[dialog.index] : undefined}
+      {dialog && (dialog.deleting ? (
+        <ActionDialog open title="Удалить правило?" description={<span className="break-all">{current?.name}</span>} destructive confirmLabel="Удалить"
+          onOpenChange={() => setDialog(null)} onConfirm={async () => update(rules.filter((_, k) => k !== dialog.index))} />
+      ) : <ClientRuleDialog
+        onClose={() => setDialog(null)}
+        index={dialog.index}
         nodes={nodes.data ?? []}
-        tags={tags.data}
-        onSave={(r) => {
-          if (dialog?.index === undefined) setDraft([...rules, r])
-          else setDraft(rules.map((x, k) => (k === dialog.index ? r : x)))
-          setFieldError(null)
+        locked={locked}
+        sources={catalog?.sources ?? []}
+        version={version}
+        rules={rules}
+        missing={current ? missingConditions(current, view.missing) : []}
+        savedIssues={dialog.index === undefined ? [] : compatibility?.[dialog.index]}
+        onSave={(r, check) => {
+          setChecked(check)
+          update(replaceRule(rules, dialog.index, r))
         }}
-      />
+      />)}
     </div>
   )
 }

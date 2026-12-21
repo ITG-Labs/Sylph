@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ITG-Labs/sylph/internal/version"
+	"github.com/ITG-Labs/sylph/pkg/clientroute"
 	"github.com/ITG-Labs/sylph/pkg/logging"
 )
 
@@ -128,7 +129,8 @@ func (s *Server) serve(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	if !tokenPattern.MatchString(r.PathValue("token")) {
 		return fail(http.StatusNotFound, "bad_token")
 	}
-	if wantsPage(r) {
+	client, _ := clientroute.DetectRequest(r.UserAgent(), r.Header.Get("X-Client"))
+	if client != clientroute.Incy && wantsPage(r) {
 		return s.servePage(ctx, w, r, r.PathValue("token"))
 	}
 	if formatErr != nil {
@@ -175,7 +177,7 @@ func (s *Server) serve(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	if support := supportURL(view); support != "" {
 		h.Set("Support-Url", support)
 	}
-	if link, err := routingHeader(view, conns, r.UserAgent()); err != nil {
+	if link, err := routingHeader(view, conns, client); err != nil {
 		s.log.WarnContext(ctx, "routing_render_failed", "error", err.Error())
 	} else if link != "" {
 		h.Set("Routing", link)

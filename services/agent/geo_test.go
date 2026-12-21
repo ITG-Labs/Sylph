@@ -17,6 +17,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ITG-Labs/sylph/pkg/geodb"
 	"github.com/ITG-Labs/sylph/services/agent/internal/xrayapi/geodata"
 )
 
@@ -36,6 +37,10 @@ func ipDat(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func managedSource(name, kind string, data []byte) GeoSource {
+	return GeoSource{Name: name, Kind: kind, SHA256: sumOf(data), Size: int64(len(data))}
 }
 
 type geoServer struct {
@@ -188,23 +193,23 @@ func TestGeoRefusesNamesThatResolveToInternalAddresses(t *testing.T) {
 	tlsConfig := srv.Client().Transport.(*http.Transport).TLSClientConfig
 	geo := &SyncGeo{Generation: 1, Sources: []GeoSource{{Name: "ru", Kind: "domain", URL: srv.URL + "/ru.dat"}}}
 	g := testGeo(t, srv)
-	g.client = publicClient(tlsConfig, publicAddr)
+	g.client = geodb.PublicClient(tlsConfig, geodb.PublicAddr)
 	g.Ensure(context.Background(), geo, nil)
 	if st := g.Status()["ru"]; !strings.Contains(st.Error, "internal address") || srv.hits["ru.dat"].Load() != 0 {
 		t.Fatalf("a name that resolves to 127.0.0.1 was fetched: %+v", st)
 	}
 	g = testGeo(t, srv)
-	g.client = publicClient(tlsConfig, func(string) bool { return true })
+	g.client = geodb.PublicClient(tlsConfig, func(string) bool { return true })
 	g.Ensure(context.Background(), geo, nil)
 	if st := g.Status()["ru"]; st.Error != "" || st.SHA256 == "" {
 		t.Fatalf("the guarded client cannot download at all: %+v", st)
 	}
 	for _, host := range []string{"127.0.0.1", "10.1.2.3", "169.254.169.254", "100.64.0.1", "198.18.0.5", "::1", "::ffff:127.0.0.1", "fe80::1", "fd00::1", "64:ff9b::a00:1", "0.0.0.0"} {
-		if publicAddr(host) {
+		if geodb.PublicAddr(host) {
 			t.Errorf("%s passes as public", host)
 		}
 	}
-	if !publicAddr("1.1.1.1") || !publicAddr("2606:4700::1111") {
+	if !geodb.PublicAddr("1.1.1.1") || !geodb.PublicAddr("2606:4700::1111") {
 		t.Error("public addresses are refused")
 	}
 	if NewGeoManager(t.TempDir(), "", discardLogger()).client.Transport.(*http.Transport).Proxy != nil {
@@ -290,6 +295,39 @@ func TestGeoKeepsTheOldBaseWhenTagsOfTheRulesAreGone(t *testing.T) {
 	st := g.Status()["ru"]
 	if err != nil || !bytes.Equal(got, v1) || st.SHA256 != sumOf(v1) || !strings.Contains(st.Error, "RU") {
 		t.Fatalf("a base without the tags the rules use replaced the old one: %+v", st)
+	}
+}
+
+func TestGeoKeepsOldFileOnInvalidRecord(t *testing.T) {
+	invalidRegex, err := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{{
+		Code:   "RU",
+		Domain: []*geodata.Domain{{Type: geodata.Domain_Regex, Value: "["}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1 := siteDat(t, "example.ru")
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"empty domain", append(siteDat(t, "new.example"), siteDatCode(t, "EMPTY", "")...)},
+		{"invalid regex", invalidRegex},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newGeoServer(t, map[string][]byte{"ru.dat": v1})
+			g := testGeo(t, srv)
+			geo := &SyncGeo{Generation: 1, Sources: []GeoSource{{Name: "ru", Kind: "domain", URL: srv.URL + "/ru.dat?token=SECRET"}}}
+			g.Ensure(t.Context(), geo, nil)
+			srv.files["ru.dat"] = tc.data
+			geo.Generation++
+			g.Ensure(t.Context(), geo, nil)
+			got, err := os.ReadFile(g.path("ru"))
+			st := g.Status()["ru"]
+			if err != nil || !bytes.Equal(got, v1) || st.SHA256 != sumOf(v1) || st.Error == "" || strings.Contains(st.Error, "SECRET") {
+				t.Fatalf("bad refresh: %v, %+v", err, st)
+			}
+		})
 	}
 }
 

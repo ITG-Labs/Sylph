@@ -109,6 +109,32 @@ func TestRoutingHeaderNoFeed(t *testing.T) {
 	}
 }
 
+func TestClientGeoMatrix(t *testing.T) {
+	v := okView()
+	if err := json.Unmarshal([]byte(`{"client_routing":{"updated_at":"2026-09-01T00:00:00Z","rules":[
+		{"name":"mixed","action":"block","domain":["domain:example.com","geosite:missing"]}],
+		"geo":{"geoip_url":"https://db.example/ip","geosite_url":"https://db.example/site","missing_srs":["geosite:missing"],"srs_status":"stale"}}}`), v); err != nil {
+		t.Fatal(err)
+	}
+	h := newTestServer(&fakeCore{view: v}, nil)
+	for _, ua := range []string{"ITGRay/1", "unknown", "notINCY/1", "INCY", ""} {
+		rec := get(h, "/"+testToken, map[string]string{"User-Agent": ua})
+		if rec.Code != 200 || rec.Header().Values("Routing") != nil {
+			t.Errorf("%s: unexpected routing header", ua)
+		}
+	}
+	rec := get(h, "/"+testToken, map[string]string{"User-Agent": "INCY/1"})
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(rec.Header().Get("Routing"), "incy://routing/onadd/"))
+	var p map[string]any
+	if err != nil || json.Unmarshal(raw, &p) != nil || p["Name"] != "Sylph VPN" || p["Geositeurl"] != "https://db.example/site" {
+		t.Fatalf("Incy = %s, %v", raw, err)
+	}
+	v.ClientRouting.Rules[0].Port = "443"
+	if rec := get(h, "/"+testToken, map[string]string{"X-Client": "INCY"}); rec.Code != 200 || rec.Header().Values("Routing") != nil {
+		t.Fatal("Incy got a port rule")
+	}
+}
+
 func TestRoutingHeaderNothingLeftForClient(t *testing.T) {
 	core := &fakeCore{view: routingView(clientroute.Rule{Name: "smtp", Action: clientroute.ActionBlock, Port: "25"})}
 	h := newTestServer(core, nil)

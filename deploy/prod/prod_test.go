@@ -132,6 +132,50 @@ func serviceBlock(t *testing.T, compose, name string) string {
 	return m[1]
 }
 
+func TestGeoVolume(t *testing.T) {
+	data, err := fs.ReadFile(Files, "core/compose.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compose := string(data)
+	core, perms := serviceBlock(t, compose, "core"), serviceBlock(t, compose, "perms")
+	if !strings.Contains(core, "    <<: *locked\n") || !strings.Contains(compose, "x-locked: &locked\n  read_only: true\n") ||
+		strings.Contains(core, "read_only: false") {
+		t.Error("core needs a writable geo bind mount under its read-only root")
+	}
+	for _, dir := range []string{"/var/lib/sylph/geo", "/srv/catalog"} {
+		resolved := strings.ReplaceAll(core, "${SYLPH_GEO_DIR:-/var/lib/sylph/geo}", dir)
+		if !strings.Contains(resolved, "      SYLPH_GEO_DIR: "+dir+"\n") || !strings.Contains(resolved, "      - ./data/geo:"+dir+"\n") {
+			t.Errorf("missing writable mount for SYLPH_GEO_DIR=%s", dir)
+		}
+	}
+	if !strings.Contains(core, "      perms:\n        condition: service_completed_successfully") ||
+		!strings.Contains(perms, "      - ./data/geo:/geo\n") || !strings.Contains(perms, "chown -R 65532:65532 /geo") ||
+		!strings.Contains(perms, "chmod -R u=rwX,go= /geo") {
+		t.Error("perms must prepare private writable geo storage for UID 65532 before core starts")
+	}
+}
+
+func TestManagedGeoSharedWithXray(t *testing.T) {
+	for _, stand := range []struct{ path, suffix, volume string }{
+		{"node/compose.yml", "", "./data/xray-geo"},
+		{"../test/node/docker-compose.yml", "", "xray-geo"},
+		{"../test/subs/docker-compose.yml", "", "xray-geo"},
+		{"../test/subs/docker-compose.yml", "-2", "xray-geo-2"},
+	} {
+		data, err := os.ReadFile(stand.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for role, mode := range map[string]string{"agent": "", "xray": ":ro"} {
+			mount := "      - " + stand.volume + ":/usr/local/share/xray/sylph" + mode + "\n"
+			if !strings.Contains(serviceBlock(t, string(data), role+stand.suffix), mount) {
+				t.Errorf("%s: %s needs %s", stand.path, role+stand.suffix, strings.TrimSpace(mount))
+			}
+		}
+	}
+}
+
 func TestNodeXrayRunsWithoutKernelSplice(t *testing.T) {
 	prod, err := fs.ReadFile(Files, "node/compose.yml")
 	if err != nil {

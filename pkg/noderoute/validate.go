@@ -19,14 +19,16 @@ import (
 )
 
 const (
-	maxOutbounds    = 64
-	maxBalancers    = 16
-	maxRules        = 200
-	maxListItems    = 1000
-	maxTextRunes    = 256
-	maxRuleName     = 64
-	maxRawBytes     = 16 << 10
-	maxPlansPerRule = 50
+	MaxProfileBytes        = 64 << 10
+	MaxProfileRequestBytes = MaxProfileBytes + (16 << 10)
+	maxOutbounds           = 64
+	maxBalancers           = 16
+	maxRules               = 200
+	maxListItems           = 1000
+	maxTextRunes           = 256
+	maxRuleName            = 64
+	maxRawBytes            = 16 << 10
+	maxPlansPerRule        = 50
 )
 
 var (
@@ -418,6 +420,9 @@ func checkProbe(p *Probe) error {
 }
 
 func checkRule(field string, r *Rule, targets map[string]bool) error {
+	if r.DisabledReason != "" && r.DisabledReason != "missing_geo" {
+		return fieldErr(field+".disabled_reason", "must be empty or missing_geo")
+	}
 	if utf8.RuneCountInString(r.Name) > maxRuleName {
 		return fieldErr(field+".name", "must be at most %d characters", maxRuleName)
 	}
@@ -547,7 +552,7 @@ func normalizeIP(v string) (string, error) {
 		return addr.String(), nil
 	}
 	prefix, rest, ok := splitPrefix(v)
-	if !ok || rest == "" || !geoCodeOK(rest) {
+	if !ok || !geoCodeOK(rest) || strings.Contains(rest, "@") || strings.TrimLeft(rest, "!") == "" {
 		return "", valueError("must be an IP, a CIDR, geoip:<code> or <source>:<code>")
 	}
 	if prefix == "geoip" {
@@ -566,7 +571,8 @@ func geoCodeOK(code string) bool {
 }
 
 func domainCodeOK(code string) bool {
-	return geoCodeOK(code) && !strings.HasPrefix(code, "!")
+	return geoCodeOK(code) && !strings.HasPrefix(code, "!") && !strings.HasPrefix(code, "@") &&
+		!strings.HasSuffix(code, "@") && !strings.Contains(code, "@@")
 }
 
 func negatedDomain(v string) bool {
@@ -658,7 +664,7 @@ func (p *Profile) SourceCodes() map[string][]string {
 			if !ok || slices.Contains(builtin, prefix) {
 				continue
 			}
-			code, _, _ := strings.Cut(strings.TrimPrefix(rest, "!"), "@")
+			code, _, _ := strings.Cut(strings.TrimLeft(rest, "!"), "@")
 			code = strings.ToUpper(code)
 			if !slices.Contains(out[prefix], code) {
 				out[prefix] = append(out[prefix], code)
@@ -678,6 +684,9 @@ func (p *Profile) SourceCodes() map[string][]string {
 func (p *Profile) Plans() []int64 {
 	var out []int64
 	for _, r := range p.Rules {
+		if r.Disabled {
+			continue
+		}
 		for _, id := range r.Plans {
 			if !slices.Contains(out, id) {
 				out = append(out, id)
