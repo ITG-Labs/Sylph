@@ -157,11 +157,18 @@ func (f field) text() bool {
 }
 
 func scanEntry(ctx context.Context, kind string, buf []byte) (string, Category, bool) {
-	first := next(&buf)
-	if first.num != 1 || !first.text() {
+	if len(buf) < 2 || buf[0] != 0x0a || buf[1] > 127 || int(buf[1]) > len(buf)-2 {
 		return "", Category{}, false
 	}
-	code := strings.ToLower(string(first.b))
+	raw := buf[2 : 2+int(buf[1])]
+	if !(field{b: raw}).text() {
+		return "", Category{}, false
+	}
+	code := strings.ToLower(string(raw))
+	if strings.ToUpper(code) != string(raw) {
+		return "", Category{}, false
+	}
+	buf = buf[2+len(raw):]
 	var cat Category
 	if kind == "domain" {
 		cat.AttributeSets = make(map[string]int)

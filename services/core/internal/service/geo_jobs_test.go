@@ -151,6 +151,47 @@ func TestGeoJobsFailure(t *testing.T) {
 	}
 }
 
+func TestGeoRejectedCandidateKeepsSnapshot(t *testing.T) {
+	s := setupService(t)
+	ctx := t.Context()
+	initialGeo(t, s, true)
+	p := geoProfile(t, s, "protected")
+	for _, tc := range []struct{ name, kind, body string }{
+		{"geoip", "ip", "\x0a\x0e\x0a\x02ru\x12\x08\x0a\x04\x05\x00\x00\x00\x10\x08"},
+		{"geosite", "domain", "\x0a\x0d\x0a\x06Google\x12\x03\x12\x01x"},
+	} {
+		source := func() store.GeoSource {
+			t.Helper()
+			var g store.GeoSource
+			if err := poolOf(s).QueryRow(ctx, `SELECT url,sha256_url,active_id,last_error FROM geo_sources WHERE scope='server' AND name=$1`, tc.name).Scan(&g.URL, &g.SHA256URL, &g.ActiveID, &g.LastError); err != nil {
+				t.Fatal(err)
+			}
+			return g
+		}
+		before := source()
+		j := geoReplacement(t, s, "server", tc.name, "https://example.org/rejected")
+		path := filepath.Join(t.TempDir(), "candidate.dat")
+		if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		w := geoWorker{svc: s, fetch: func(context.Context, string, string, string, string) (geodb.Snapshot, error) {
+			c, err := geodb.Scan(tc.kind, path)
+			return geodb.Snapshot{Catalog: c, Size: int64(len(tc.body)), SHA256: strings.Repeat("d", 64)}, err
+		}}
+		if err := w.process(ctx, &store.GeoJob{ID: j, Scope: "server", Kind: tc.kind}); err != nil {
+			t.Fatal(err)
+		}
+		after := source()
+		if after.URL != before.URL || after.SHA256URL != before.SHA256URL || after.ActiveID == nil || *before.ActiveID != *after.ActiveID || after.LastError == "" {
+			t.Errorf("%s replaced verified source: %+v", tc.name, after)
+		}
+		got, err := s.GetProfile(ctx, p.ID)
+		if err != nil || got.Revision != p.Revision || !bytes.Equal(got.Doc, p.Doc) {
+			t.Fatalf("changed rules: %+v %v", got, err)
+		}
+	}
+}
+
 func TestGeoSRSFallback(t *testing.T) {
 	s := setupService(t)
 	ctx := t.Context()
