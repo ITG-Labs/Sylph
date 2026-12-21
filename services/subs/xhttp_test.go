@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 const ownerExtra = `{"xPaddingObfsMode":true,"xPaddingKey":"_ym_d","xPaddingPlacement":"cookie","xPaddingMethod":"tokenish","sessionIDPlacement":"query","sessionIDKey":"sid","seqPlacement":"query","seqKey":"part","uplinkDataPlacement":"body"}`

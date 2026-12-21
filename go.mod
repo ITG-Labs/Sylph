@@ -1,5 +1,5 @@
 module github.com/ITG-Labs/sylph
 
-go 1.27.3
+go 1.27.5
 
 require google.golang.org/protobuf v1.36.12
