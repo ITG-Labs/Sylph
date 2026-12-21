@@ -1,4 +1,4 @@
-import { useRef, type ReactNode } from "react"
+import { useMemo, useRef, type ReactNode } from "react"
 import { Link } from "react-router"
 import { Check, Ellipsis, Globe2, Info, LoaderCircle, Network, Pencil, RefreshCw, Trash2, TriangleAlert } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
@@ -82,8 +82,9 @@ function SourceStatus({ source: s, busy }: { source: GeoSource; busy: boolean })
 
 type OpenDialog = (action: SourceAction, trigger: HTMLButtonElement | null) => void
 
-function SourceCard({ source: s, selected, busy, frozen, choose, open }: {
+function SourceCard({ source: s, duplicate, selected, busy, frozen, choose, open }: {
   source: GeoSource
+  duplicate: boolean
   selected: boolean
   busy: boolean
   frozen: boolean
@@ -95,7 +96,8 @@ function SourceCard({ source: s, selected, busy, frozen, choose, open }: {
   const categories = useGeoCategories(s.id, s.revision)
   const count = categories.data?.revision === s.revision ? categories.data.categories.length : undefined
   const Icon = s.kind === "ip" ? Network : Globe2
-  const title = sourceTitle(s)
+  const suffix = duplicate && s.name !== s.label ? ` (${s.name})` : ""
+  const title = sourceTitle(s) + suffix
   const show = (kind: Exclude<SourceAction["kind"], "add">) => {
     openingDialog.current = true
     open({ kind, source: s }, trigger.current)
@@ -111,7 +113,7 @@ function SourceCard({ source: s, selected, busy, frozen, choose, open }: {
           </span>
           <span className="min-w-0 flex-1">
             <span className="block font-semibold tracking-tight">{geoKinds[s.kind]}</span>
-            <span className="block truncate text-xs text-muted-foreground sm:text-sm" title={s.label}>{s.label}</span>
+            <span className={cn("block text-xs text-muted-foreground sm:text-sm", duplicate ? "[overflow-wrap:anywhere]" : "truncate")} title={s.label}>{s.label}{suffix}</span>
           </span>
           <span className="hidden sm:flex"><SourceStatus source={s} busy={busy} /></span>
         </span>
@@ -161,12 +163,22 @@ export function GeoSourcesSection({ catalog, selected, choose, open }: {
   open: OpenDialog
 }) {
   const jobs = useGeoJobs()
+  const duplicates = useMemo(() => {
+    const seen = new Set<string>()
+    const repeated = new Set<string>()
+    for (const source of catalog.sources) {
+      const title = sourceTitle(source)
+      if (seen.has(title)) repeated.add(title)
+      seen.add(title)
+    }
+    return repeated
+  }, [catalog.sources])
   return (
     <>
       <CatalogNotices catalog={catalog} />
       <div className="grid grid-cols-2 gap-2 sm:gap-4">
         {catalog.sources.map((s) => (
-          <SourceCard key={s.id} source={s} selected={selected === s.id} choose={() => choose(s.id)} open={open}
+          <SourceCard key={s.id} source={s} duplicate={duplicates.has(sourceTitle(s))} selected={selected === s.id} choose={() => choose(s.id)} open={open}
             frozen={!catalog.ready || !s.ready} busy={geoBusy(s) || jobs.some((j) => j.id === s.id)} />
         ))}
       </div>

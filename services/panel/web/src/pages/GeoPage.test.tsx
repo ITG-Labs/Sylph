@@ -34,6 +34,10 @@ function catalog(scope: GeoScope = "server"): GeoCatalog {
   }
 }
 
+function status({ id, kind, label, active_id, last_error, job }: GeoSource) {
+  return Response.json({ id, kind, label, active_id, last_error, job })
+}
+
 afterEach(() => {
   cleanup()
   vi.useRealTimers()
@@ -86,6 +90,32 @@ async function edit() {
   return input
 }
 
+it("shows distinct keys on same-kind namesakes and their action buttons, even for an inactive source", async () => {
+  const server = catalog()
+  server.sources.push({ ...source(6, "custom"), name: "backup", active_id: null })
+  setup(server)
+  await check("geoip:ru")
+  for (const key of ["custom", "backup"]) {
+    const title = `GeoIP · Extra (${key})`
+    expect(button(title).textContent).toContain(`(${key})`)
+    expect(button(`Действия ${title}`)).toBeTruthy()
+  }
+  fireEvent.click((await menu("GeoIP · Extra (backup)")).getByText("Сведения"))
+  expect(await screen.findByText("Источник · backup")).toBeTruthy()
+})
+
+it("keeps standard titles concise and never repeats a key that is already the label", async () => {
+  const server = catalog()
+  server.sources[2].label = "custom"
+  server.sources.push({ ...source(6, "custom"), name: "backup", label: "custom" })
+  setup(server)
+  await check("geoip:ru")
+  for (const title of ["GeoIP · runetfreedom", "GeoSite · runetfreedom", "GeoIP · custom", "GeoIP · custom (backup)"]) {
+    expect(button(title)).toBeTruthy()
+    expect(button(`Действия ${title}`)).toBeTruthy()
+  }
+})
+
 it("keeps full refs across filters and sources, then resets on scope change", async () => {
   setup()
   fireEvent.click(await check("geoip:ru"))
@@ -136,16 +166,17 @@ it.each(["server", "client"] as const)("replaces the %s URL, waits for validatio
   const firstPoll = new Promise<void>((resolve) => { started = resolve })
   const qc = setup(server, (path, req) => {
     if (path === "?scope=client") return Response.json(client)
-    if (path !== (scope === "client" ? "/3" : "/1")) return
-    if (req.method === "PATCH") {
+    if (path === `/${s.id}` && req.method === "PATCH") {
       patch = JSON.parse(String(req.body))
       s.candidate_url = replacement
       s.job = { id: 8, state: "running", error: "" }
       return Response.json({ id: s.id, job_id: 8 }, { status: 202 })
     }
-    polls++
-    started()
-    return Response.json(s)
+    if (path === `/${s.id}?status=1`) {
+      polls++
+      started()
+      return status(s)
+    }
   })
   if (scope === "client") {
     clients()
@@ -175,7 +206,35 @@ it.each(["server", "client"] as const)("replaces the %s URL, waits for validatio
   expect(screen.getByLabelText<HTMLInputElement>("Ссылка на SHA-256").value).toBe("")
 })
 
-it("stops a forbidden job once, ignores the same pending job on catalog reload and follows a new one", async () => {
+it("waits for the tracked job and reports a first publication failure without promising a saved version", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+  const error = vi.spyOn(toast, "error")
+  const success = vi.spyOn(toast, "success")
+  const server = catalog()
+  const s = server.sources[0]
+  s.active_id = null
+  s.job = { id: 8, state: "queued", error: "" }
+  let polls = 0
+  setup(server, (path) => {
+    if (path !== "/1?status=1") return
+    polls++
+    if (polls === 1) return status({ ...s, job: null })
+    if (polls === 2) return status({ ...s, job: { id: 7, state: "succeeded", error: "" } })
+    s.job = { id: 8, state: "failed", error: "Geo publication failed" }
+    return status(s)
+  })
+  await expect.poll(() => polls).toBe(1)
+  await act(() => vi.advanceTimersByTimeAsync(2000))
+  expect(error).not.toHaveBeenCalled()
+  await act(() => vi.advanceTimersByTimeAsync(2000))
+  await expect.poll(() => error.mock.calls[0]?.[0]).toBe("GeoIP · runetfreedom: Не удалось опубликовать геобазу.")
+  expect(success).not.toHaveBeenCalled()
+})
+
+it.each([
+  [403, "forbidden", /доступ/],
+  [404, "not_found", /больше не найдена/],
+] as const)("stops polling after %i, ignores the same pending job on catalog reload and follows a new one", async (code, reason, message) => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
   const error = vi.spyOn(toast, "error")
   const success = vi.spyOn(toast, "success")
@@ -184,13 +243,13 @@ it("stops a forbidden job once, ignores the same pending job on catalog reload a
   s.job = { id: 8, state: "running", error: "" }
   let polls = 0
   const qc = setup(server, (path) => {
-    if (path !== "/1") return
+    if (path !== "/1?status=1") return
     polls++
-    if (s.job?.id === 8) return Response.json({ code: "forbidden" }, { status: 403 })
+    if (s.job?.id === 8) return Response.json({ code: reason }, { status: code })
     s.job = { id: 9, state: "succeeded", error: "" }
-    return Response.json(s)
+    return status(s)
   })
-  await expect.poll(() => error.mock.calls[0]?.[0]).toMatch(/доступ/)
+  await expect.poll(() => error.mock.calls[0]?.[0]).toMatch(message)
   const reload = () => act(() => qc.invalidateQueries({ queryKey: ["geo-catalog", "server"] }))
   await reload()
   await act(() => vi.advanceTimersByTimeAsync(6000))
@@ -216,7 +275,7 @@ it("reports transient status unavailability once, continues polling and reports 
   s.job = { id: 8, state: "running", error: "" }
   let polls = 0
   setup(server, (path) => {
-    if (path !== "/1") return
+    if (path !== "/1?status=1") return
     polls++
     if (polls < 3) return Response.json({ code: "too_many_requests" }, { status: 429 })
     s.job = { id: 8, state: "succeeded", error: "" }
@@ -242,7 +301,7 @@ it("refreshes categories even if publication finished before the first status re
       s.job = { id: 9, state: "succeeded", error: "" }
       return Response.json({ id: 1, job_id: 9 }, { status: 202 })
     }
-    if (path === "/1") return Response.json(s)
+    if (path === "/1?status=1") return status(s)
   })
   await check("geoip:ru")
   fireEvent.click((await menu()).getByText("Обновить"))
@@ -322,7 +381,7 @@ it("creates a server source and removes only that source's refs on revision-chec
       server.sources.push(created)
       return Response.json({ id: 6, job_id: 21 }, { status: 202 })
     }
-    if (path === "/6") return Response.json(created)
+    if (path === "/6?status=1") return status(created)
     if (path === "/6?revision=2" && req.method === "DELETE") {
       server.sources.pop()
       return Response.json({ ok: true })
@@ -367,10 +426,10 @@ it("follows a superseding job without reporting the previous job as successful",
   s.job = { id: 7, state: "queued", error: "" }
   let reads = 0
   setup(server, (path) => {
-    if (path !== "/1") return
+    if (path !== "/1?status=1") return
     reads++
     s.job = reads === 1 ? { id: 8, state: "running", error: "" } : { id: 8, state: "failed", error: "interrupted" }
-    return Response.json(s)
+    return status(s)
   })
   await expect.poll(() => failure.mock.calls[0]?.[0]).toContain("прервана")
   expect(reads).toBe(2)

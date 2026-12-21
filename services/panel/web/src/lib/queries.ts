@@ -4,7 +4,7 @@ import { toast } from "sonner"
 import { core } from "./api"
 import type { ClientRoutingView, GeoTags } from "./clientRouting"
 import { ApiError } from "./errors"
-import { geoBusy, geoFailure, sourceTitle, type GeoAccepted, type GeoCatalog, type GeoCategories, type GeoScope, type GeoSource as ScopedSource } from "./geo"
+import { geoBusy, geoFailure, sourceTitle, type GeoAccepted, type GeoCatalog, type GeoCategories, type GeoJobStatus, type GeoScope, type GeoSource as ScopedSource } from "./geo"
 import { normalizeDoc, type GeoSource, type Profile } from "./routing"
 import type { Group, InboundRef, Node, NodeAddress, Plan } from "./types"
 
@@ -59,9 +59,9 @@ export function useGeoJobs() {
   return useQuery<GeoJobs>({ queryKey: jobKey, queryFn: skipToken, initialData: emptyJobs }).data?.active ?? []
 }
 
-async function geoJobStatus(id: number): Promise<ScopedSource | "denied" | "gone" | "unavailable"> {
+async function geoJobStatus(id: number): Promise<GeoJobStatus | "denied" | "gone" | "unavailable"> {
   try {
-    return await core.get<ScopedSource>(`/v1/admin/geo-sources/${id}`)
+    return await core.get<GeoJobStatus>(`/v1/admin/geo-sources/${id}?status=1`)
   } catch (err) {
     if (err instanceof ApiError && (err.status === 401 || err.status === 403)) return "denied"
     if (err instanceof ApiError && err.status === 404) return "gone"

@@ -44,6 +44,8 @@ export interface GeoSource extends BaseSource {
   }[]
 }
 
+export type GeoJobStatus = Pick<GeoSource, "id" | "kind" | "label" | "active_id" | "last_error" | "job">
+
 export interface GeoCatalog {
   ready: boolean
   sources: GeoSource[]
@@ -59,9 +61,9 @@ export interface GeoCatalog {
 }
 
 export const geoKinds = { ip: "GeoIP", domain: "GeoSite" }
-export const sourceTitle = (s: GeoSource) => `${geoKinds[s.kind]} · ${s.label}`
+export const sourceTitle = (s: Pick<GeoSource, "kind" | "label">) => `${geoKinds[s.kind]} · ${s.label}`
 export const defaultGeoURL = (name: string) => `https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/${name}.dat`
-export const geoBusy = (s: GeoSource) => s.job?.state === "queued" || s.job?.state === "running"
+export const geoBusy = (s: Pick<GeoSource, "job">) => s.job?.state === "queued" || s.job?.state === "running"
 export const geoAvailable = (s: GeoSource) => s.ready && s.active_id !== null
 
 export function rulePath(rule: Pick<GeoDependency, "profile_id" | "rule_index">) {
@@ -96,7 +98,7 @@ export function geoError(err: unknown) {
   return describeError(err)
 }
 
-export function geoFailure(s: GeoSource) {
+export function geoFailure(s: Pick<GeoSource, "last_error" | "job">) {
   const reason = s.last_error || s.job?.error
   if (reason === "interrupted") return "Проверка прервана. Запустите её повторно."
   if (reason === "Source revision changed") return "Источник изменён во время проверки."
