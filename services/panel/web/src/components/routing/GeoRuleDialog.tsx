@@ -83,7 +83,7 @@ function Create({ scope, refs, initialSource, onClose, profiles, client, error, 
   }
   if (client) {
     return (
-      <ClientRuleDialog {...common} version={catalogVersion(geo.data, client.geo)} revision={client.revision} otherRules={client.rules} onSave={async (rule) => {
+      <ClientRuleDialog {...common} version={catalogVersion(geo.data, client.geo)} revision={client.revision} rules={client.rules} onSave={async (rule) => {
         try {
           const next = await core.put<ClientRoutingView>("/v1/admin/client-routing", putBody([...client.rules, rule], client.revision))
           qc.setQueryData(["client-routing"], next)

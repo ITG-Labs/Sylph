@@ -140,16 +140,35 @@ func clientValidationTags(cr store.ClientRouting) *clientroute.Tags {
 }
 
 func (s *Service) ClientRoutingIssues(ctx context.Context, rule clientroute.Rule) ([]clientroute.Issue, error) {
+	issues, err := s.ClientDraftIssues(ctx, []clientroute.Rule{rule})
+	if err != nil {
+		return nil, err
+	}
+	return issues[0], nil
+}
+
+func (s *Service) ClientDraftIssues(ctx context.Context, draft []clientroute.Rule) ([][]clientroute.Issue, error) {
 	cr, err := s.store.ClientRoutingAdmin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	tags := clientValidationTags(cr)
-	rules, err := clientroute.Validate([]clientroute.Rule{rule}, tags)
+	rules, err := clientroute.Validate(draft, tags)
 	if err != nil {
 		return nil, geoWriteError(err)
 	}
-	return append([]clientroute.Issue{}, clientroute.IssuesFor(rules[0], clientGeoConfig(cr, rules))...), nil
+	return clientIssues(rules, clientGeoConfig(cr, rules)), nil
+}
+
+func clientIssues(rules []clientroute.Rule, geo clientroute.GeoConfig) [][]clientroute.Issue {
+	issues := make([][]clientroute.Issue, len(rules))
+	for i, r := range rules {
+		issues[i] = append([]clientroute.Issue{}, clientroute.IssuesFor(r, geo)...)
+	}
+	for _, i := range clientroute.SimpleXrayTruncated(rules) {
+		issues[i] = append(issues[i], clientroute.Issue{Client: clientroute.SimpleXray, Skip: true, Reason: "limits"})
+	}
+	return issues
 }
 
 func (s *Service) GetClientRouting(ctx context.Context) (*ClientRoutingView, error) {
@@ -161,7 +180,7 @@ func (s *Service) GetClientRouting(ctx context.Context) (*ClientRoutingView, err
 	geo := clientGeoConfig(cr, rules)
 	v := &ClientRoutingView{
 		Rules: rules, Revision: cr.Revision, UpdatedAt: cr.UpdatedAt,
-		Issues: make([][]clientroute.Issue, len(rules)), Missing: make([][]string, len(rules)),
+		Issues: clientIssues(rules, geo), Missing: make([][]string, len(rules)),
 		Overlaps: clientroute.Overlaps(rules),
 	}
 	if v.Overlaps == nil {
@@ -172,14 +191,7 @@ func (s *Service) GetClientRouting(ctx context.Context) (*ClientRoutingView, err
 	if cr.SRS.Loaded() {
 		v.Geo.Release, v.Geo.FetchedAt = cr.SRS.Release, &cr.SRS.FetchedAt
 	}
-	for _, i := range clientroute.SimpleXrayTruncated(rules) {
-		v.Issues[i] = append(v.Issues[i], clientroute.Issue{Client: clientroute.SimpleXray, Skip: true, Reason: "limits"})
-	}
 	for i, r := range rules {
-		v.Issues[i] = append(clientroute.IssuesFor(r, geo), v.Issues[i]...)
-		if v.Issues[i] == nil {
-			v.Issues[i] = []clientroute.Issue{}
-		}
 		v.Missing[i] = tags.Missing(r)
 		if v.Missing[i] == nil {
 			v.Missing[i] = []string{}

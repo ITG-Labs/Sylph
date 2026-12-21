@@ -3,10 +3,49 @@ package api
 import (
 	"context"
 	"net/http"
+	"slices"
 	"testing"
 
 	"github.com/ITG-Labs/sylph/pkg/clientroute"
 )
+
+func TestClientDraftCompatibility(t *testing.T) {
+	e := newAdminEnv(t)
+	const path = "/v1/admin/client-routing/issues"
+	if _, err := e.svc.PutClientGeoTags(t.Context(), clientroute.Tags{Geosite: []string{"google"}, Geoip: []string{"ru"}}); err != nil {
+		t.Fatal(err)
+	}
+	rules := make([]clientroute.Rule, 33)
+	for i := range rules {
+		rules[i] = clientroute.Rule{Name: "node", Action: "node", NodeID: int64(i + 1), Domain: []string{"a.ru", "full:b.ru"}}
+	}
+	check := func(want int) {
+		t.Helper()
+		r := e.call(t, "POST", path, map[string]any{"rules": rules})
+		mustStatus(t, r, 200)
+		var got [][]clientroute.Issue
+		r.decode(t, &got)
+		if len(got) != len(rules) {
+			t.Fatal(string(r.body))
+		}
+		for i, list := range got {
+			limits := slices.Contains(list, clientroute.Issue{Client: clientroute.SimpleXray, Reason: "limits", Skip: true})
+			if limits != (i == want) || rules[i].Disabled && len(list) != 0 || !rules[i].Disabled && !slices.Contains(list, clientroute.Issue{Client: clientroute.Incy, Reason: "full", Skip: true}) {
+				t.Fatalf("row %d: %+v", i, list)
+			}
+		}
+	}
+	check(32)
+	rules[0].Disabled = true
+	check(-1)
+	rules[1].Domain = append(rules[1].Domain, "geosite:google")
+	check(32)
+	rules[0], rules[32] = rules[32], rules[0]
+	check(31)
+	rules[4].Domain = []string{"geosite:missing"}
+	mustField(t, e.call(t, "POST", path, map[string]any{"rules": rules}), 400, "bad_request", "rules[4].domain")
+	mustStatus(t, e.call(t, "POST", path, map[string]any{"rules": []clientroute.Rule{}, "rule": rules[0]}), 400)
+}
 
 func TestAdminClientRouting(t *testing.T) {
 	e := newAdminEnv(t)

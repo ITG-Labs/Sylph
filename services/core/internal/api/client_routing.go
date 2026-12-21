@@ -54,14 +54,26 @@ func (s *Server) handleClientGeoTagsGet(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleClientRoutingIssues(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Rule clientroute.Rule `json:"rule"`
+		Rule  *clientroute.Rule  `json:"rule"`
+		Rules []clientroute.Rule `json:"rules"`
 	}
 	if !decodeBody(w, r, &body) {
 		return
 	}
-	issues, err := s.svc.ClientRoutingIssues(r.Context(), body.Rule)
+	if (body.Rule == nil) == (body.Rules == nil) {
+		writeError(w, http.StatusBadRequest, "bad_request", "provide either rule or rules")
+		return
+	}
+	if body.Rule != nil {
+		body.Rules = []clientroute.Rule{*body.Rule}
+	}
+	issues, err := s.svc.ClientDraftIssues(r.Context(), body.Rules)
 	if err != nil {
 		s.writeServiceError(w, err, "client_routing")
+		return
+	}
+	if body.Rule != nil {
+		writeJSON(w, http.StatusOK, issues[0])
 		return
 	}
 	writeJSON(w, http.StatusOK, issues)

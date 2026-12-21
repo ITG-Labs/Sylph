@@ -58,7 +58,7 @@ function setup(entry: string, options: {
     if (path === "nodes") return Response.json([node])
     if (path === "plans") return Response.json([{ id: 4, name: "Базовый" }])
     if (path === "profiles") return Response.json(profiles)
-    if (path === "client-routing/issues") return Response.json([])
+    if (path === "client-routing/issues") return Response.json(JSON.parse(String(req.body)).rules.map(() => []))
     if (req.method === "PATCH") return Response.json({ ok: true })
     const data = path === "client-routing" ? client : profiles.find((p) => path === `profiles/${p.id}`)
     if (!data) return Response.json({}, { status: 404 })
@@ -108,6 +108,75 @@ const create = async () => {
   await screen.findByRole("dialog")
 }
 
+const directions = (count: number): ClientRoutingView => ({
+  ...structuredClone(initial),
+  rules: Array.from({ length: count }, (_, i) => ({ name: `Узел ${i+1}`, action: "node", node_id: i+1, domain: ["domain:net.org"] })),
+  issues: Array.from({ length: count }, (_, i) => i >= 32 ? [{ client: "simplexray", reason: "limits", skip: true }] : []),
+  missing: Array.from({ length: count }, () => []),
+})
+
+it("checks one ordered draft after moving, disabling and enabling a direction", async () => {
+  const requests: ClientRule[][] = []
+  let release!: (response: Response) => void
+  const late = new Promise<Response>((resolve) => { release = resolve })
+  setup("/routing/clients", { client: directions(33), handle(path, req) {
+    if (path !== "client-routing/issues") return
+    const { rules } = JSON.parse(String(req.body))
+    requests.push(rules)
+    if (requests.length === 2) return late
+    return Response.json(directions(33).issues)
+  } })
+  const warning = /SimpleXray:.*32 блока/
+  expect((await screen.findByText(warning)).closest("article")?.textContent).toContain("Узел 33")
+  fireEvent.keyDown(screen.getByRole("button", { name: "Действия · Узел 33" }), { key: "Enter" })
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Выше" }))
+  await waitFor(() => expect(requests).toHaveLength(1))
+  expect(requests[0].slice(-2).map((r) => r.node_id)).toEqual([33,32])
+  expect((await screen.findByText(warning)).closest("article")?.textContent).toContain("Узел 32")
+  fireEvent.click(screen.getByRole("switch", { name: "Включить Узел 2" }))
+  await waitFor(() => expect(requests).toHaveLength(2))
+  expect(requests[1][1].disabled).toBe(true)
+  expect(screen.queryByText(warning)).toBeNull()
+  fireEvent.click(screen.getByRole("switch", { name: "Включить Узел 2" }))
+  await screen.findByText(warning)
+  await act(async () => release(Response.json(Array(33).fill([]))))
+  expect(screen.getByText(warning).closest("article")?.textContent).toContain("Узел 32")
+}, 15000)
+
+it("checks the appended catalog direction against all 32 earlier targets", async () => {
+  const seen: ClientRule[][] = []
+  setup("/geo/clients", { client: directions(32), handle(path, req) {
+    if (path !== "client-routing/issues") return
+    seen.push(JSON.parse(String(req.body)).rules)
+    return Response.json(directions(33).issues)
+  } })
+  await create()
+  await screen.findByRole("textbox", { name: "Название" })
+  fill("Название", "Домой")
+  await waitFor(() => expect(seen).toHaveLength(1))
+  expect(seen[0]).toEqual([...directions(32).rules, { name: "Домой", action: "direct", ip: ["geoip:ru"] }])
+  expect(await within(screen.getByRole("dialog")).findByText(/SimpleXray:.*32 блока/)).toBeTruthy()
+})
+
+it("previews repairs for Incy without counting a disabled rule in the SimpleXray limit", async () => {
+  const client = directions(34)
+  client.rules[32].disabled = true
+  client.issues[32] = []
+  const seen: ClientRule[][] = []
+  setup("/routing/clients?rule=32", { client, handle(path, req) {
+    if (path !== "client-routing/issues") return
+    const { rules } = JSON.parse(String(req.body))
+    seen.push(rules)
+    const issues = directions(34).issues
+    issues[32].push({ client: "incy", reason: "node_via_active", skip: false })
+    return Response.json(issues)
+  } })
+  const dialog = within(await screen.findByRole("dialog"))
+  await dialog.findByText(/Incy:.*активный сервер/)
+  expect(seen[0][32].node_id).toBe(33)
+  expect(dialog.queryByText(/SimpleXray:.*32 блока/)).toBeNull()
+})
+
 it("resets a cascade, names the affected node and inserts the catalog rule before plan rules", async () => {
   const { writes, router } = setup("/geo")
   await create()
@@ -135,13 +204,13 @@ it("opens the client catalog editor, rejects mixed conditions and ignores late i
   const seen: ClientRule[] = []
   const { writes, router } = setup("/geo/clients", { client: structuredClone(initial), handle(path, req) {
     if (path !== "client-routing/issues") return
-    const rule = JSON.parse(String(req.body)).rule
+    const rule = JSON.parse(String(req.body)).rules[2]
     seen.push(rule)
-    return rule.port ? Response.json([
+    return rule.port ? Response.json([[], [], [
       { client: "incy", reason: "port", skip: true },
       { client: "itgray", reason: "srs_source", skip: false },
       { client: "itgray", reason: "srs_missing", skip: true },
-    ]) : slow
+    ]]) : slow
   } })
   await create()
   await screen.findByRole("textbox", { name: "Название" })
@@ -154,7 +223,7 @@ it("opens the client catalog editor, rejects mixed conditions and ignores late i
   fill("Домены, IP и подсети", "::1")
   fill("Порты", "443")
   await screen.findByText(/Incy:.*порт/)
-  await act(async () => resolve(Response.json([])))
+  await act(async () => resolve(Response.json([[], [], []])))
   expect(screen.getByText(/Incy:.*порт/)).toBeTruthy()
   expect(screen.getByText(/ITG Ray:.*runetfreedom/)).toBeTruthy()
   expect(screen.getByText(/ITG Ray:.*пропущено/)).toBeTruthy()
@@ -176,6 +245,7 @@ it("keeps the disabled reason through reordering and lets the user explicitly en
   expect(screen.getByDisplayValue("Реклама")).toBeTruthy()
   await submit("Отмена")
   expect(router.state.location.search).toBe("")
+  await waitFor(() => expect(button("Сохранить").disabled).toBe(false))
   click("Сохранить")
   await waitFor(() => expect(writes.length).toBe(1))
   const saved = writes[0].body
@@ -196,9 +266,9 @@ it("checks an enabled copy after repair and keeps the Incy port warning on manua
   const checked: ClientRule[] = []
   const { writes } = setup("/routing/clients?rule=1", { handle(path, req) {
     if (path !== "client-routing/issues") return
-    const { rule } = JSON.parse(String(req.body))
+    const rule = JSON.parse(String(req.body)).rules[1]
     checked.push(rule)
-    return Response.json(rule.disabled || !rule.port ? [] : [{ client: "incy", reason: "port", skip: true }])
+    return Response.json([[], rule.disabled || !rule.port ? [] : [{ client: "incy", reason: "port", skip: true }]])
   } })
   await screen.findByRole("dialog")
   click("Убрать geoip:gone")
@@ -223,9 +293,9 @@ it("checks a previously disabled rule on direct enable and waits for a successfu
   const checked: ClientRule[] = []
   const { writes } = setup("/routing/clients", { client, handle(path, req) {
     if (path !== "client-routing/issues") return
-    checked.push(JSON.parse(String(req.body)).rule)
+    checked.push(JSON.parse(String(req.body)).rules[1])
     if (checked.length === 1) return Response.json({ code: "busy" }, { status: 429 })
-    return Response.json([{ client: "incy", reason: "port", skip: true }])
+    return Response.json([[], [{ client: "incy", reason: "port", skip: true }]])
   } })
   fireEvent.click(await screen.findByRole("switch", { name: "Включить Реклама" }))
   expect(button("Сохранить").disabled).toBe(true)
@@ -247,8 +317,8 @@ it("rechecks the open catalog editor on SRS status and release changes and ignor
     if (path !== "client-routing/issues") return
     calls++
     if (srs.release === "2") return slow
-    if (srs.status === "stale") return Response.json([{ client: "itgray", reason: "srs_stale", skip: false }])
-    return Response.json([{ client: "itgray", reason: "srs_missing", skip: true }])
+    if (srs.status === "stale") return Response.json([[], [], [{ client: "itgray", reason: "srs_stale", skip: false }]])
+    return Response.json([[], [], [{ client: "itgray", reason: "srs_missing", skip: true }]])
   } })
   const refresh = () => act(async () => { await qc.invalidateQueries({ queryKey: ["geo-catalog", "client"] }) })
   await create()
@@ -266,7 +336,7 @@ it("rechecks the open catalog editor on SRS status and release changes and ignor
   srs.release = "3"
   await refresh()
   await screen.findByText(/ITG Ray:.*последнему доступному/)
-  await act(async () => resolve(Response.json([{ client: "itgray", reason: "srs_missing", skip: true }])))
+  await act(async () => resolve(Response.json([[], [], [{ client: "itgray", reason: "srs_missing", skip: true }]])))
   expect(screen.queryByText(/ITG Ray:.*пропущено/)).toBeNull()
   expect(button("Добавить правило").disabled).toBe(false)
 })
@@ -278,9 +348,9 @@ it("refreshes draft and saved warnings when SRS changes independently of source 
   const srs: NonNullable<GeoCatalog["srs"]> = { status: "loaded", release: "1", fetched_at: date, checked_at: date, error: "" }
   const { qc } = setup("/routing/clients", { client, srs, handle(path) {
     if (path !== "client-routing/issues") return
-    return Response.json(client.geo.srs_status === "unavailable"
+    return Response.json([client.issues[0], [], client.geo.srs_status === "unavailable"
       ? [{ client: "itgray", reason: "srs_unavailable", skip: false }]
-      : srs.fetched_at === date ? client.issues[0] : [])
+      : srs.fetched_at === date ? client.issues[0] : []])
   } })
   await screen.findByText("Офис")
   click("Правило")
@@ -350,6 +420,7 @@ it("reloads a 409 without replaying the old enabled draft against the new revisi
     return Response.json({ code: "conflict", field: "revision" }, { status: 409 })
   } })
   fireEvent.click(await screen.findByRole("switch", { name: "Включить Офис" }))
+  await waitFor(() => expect(button("Сохранить").disabled).toBe(false))
   click("Сохранить")
   await screen.findByText(/Правила изменились/)
   expect(button("Сохранить").disabled).toBe(true)
@@ -406,7 +477,7 @@ it("allows retrying a failed draft check without retyping the rule and shows eve
   let retry = false
   setup("/routing/clients", { client, handle(path) {
     if (path === "client-routing/issues") {
-      if (retry) return Response.json([{ client: "incy", reason: "node_via_active", skip: false }])
+      if (retry) return Response.json([[{ client: "incy", reason: "node_via_active", skip: false }], []])
       retry = true
       return Response.json({ code: "busy" }, { status: 429 })
     }
@@ -486,7 +557,7 @@ it("submits expanded IPs for checking and keeps the draft with the normalized si
   client.rules[0].domain = Array(25).fill("keyword:" + "a".repeat(450))
   const checks: ClientRule[] = []
   const { writes } = setup("/routing/clients", { client, handle(path, req) {
-    if (path === "client-routing/issues" && req.method === "POST") checks.push(JSON.parse(String(req.body)).rule)
+    if (path === "client-routing/issues" && req.method === "POST") checks.push(JSON.parse(String(req.body)).rules[2])
     if (path === "client-routing" && req.method === "PUT") {
       return Response.json({ field: "rules", message: "the rule set must fit in 16384 bytes" }, { status: 400 })
     }
