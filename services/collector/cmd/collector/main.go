@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"math"
 	"os"
+	"os/signal"
 	"slices"
 	"strings"
 	"syscall"
@@ -17,11 +19,20 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 2 || os.Args[1] != "sample" {
-		fmt.Fprintln(os.Stderr, "usage: collector sample [-interfaces eth0,eth1] [-filesystems root,data] [-interval 10s]")
+	var err error
+	switch {
+	case len(os.Args) >= 2 && os.Args[1] == "sample":
+		err = sample(os.Args[2:])
+	case len(os.Args) == 2 && os.Args[1] == "adapter":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		a := collector.Adapter{EngineSocket: "/var/run/docker.sock", ManifestPath: "/etc/sylph/installed.json"}
+		err = a.Serve(ctx, "/run/sylph/adapter.sock")
+		stop()
+	default:
+		fmt.Fprintln(os.Stderr, "usage: collector adapter | sample [-interfaces eth0,eth1] [-filesystems root,data] [-interval 10s]")
 		os.Exit(2)
 	}
-	if err := sample(os.Args[2:]); err != nil {
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

@@ -33,6 +33,8 @@ services:
 
   monitor:
     <<: *locked
+    labels:
+      io.sylph.logs: "true"
     image: ghcr.io/itg-labs/sylph-monitor:${SYLPH_VERSION:?set SYLPH_VERSION in .env}
     restart: unless-stopped
     environment:

@@ -197,6 +197,14 @@ func (api *API) serveIngest(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "")
 		return
 	}
+	for i, r := range b.Logs {
+		safe, ok := telemetry.SafeRecord(r)
+		if !ok {
+			writeAPIError(w, http.StatusBadRequest, "")
+			return
+		}
+		b.Logs[i] = safe
+	}
 	ack, err := api.ingest(r.Context(), limits, id, b)
 	switch {
 	case errors.Is(err, errInFlight):

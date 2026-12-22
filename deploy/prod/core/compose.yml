@@ -49,6 +49,8 @@ services:
 
   core:
     <<: *locked
+    labels:
+      io.sylph.logs: "true"
     image: ghcr.io/itg-labs/sylph-core:${SYLPH_VERSION:?set SYLPH_VERSION in .env}
     restart: unless-stopped
     stop_grace_period: 2m
@@ -91,6 +93,8 @@ services:
 
   cron:
     <<: *locked
+    labels:
+      io.sylph.logs: "true"
     image: ghcr.io/itg-labs/sylph-cron:${SYLPH_VERSION:?set SYLPH_VERSION in .env}
     restart: unless-stopped
     environment:

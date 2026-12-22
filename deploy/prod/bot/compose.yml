@@ -61,6 +61,8 @@ services:
 
   bot:
     <<: *locked
+    labels:
+      io.sylph.logs: "true"
     image: ghcr.io/itg-labs/sylph-bot:${SYLPH_VERSION:?set SYLPH_VERSION in .env}
     restart: unless-stopped
     environment:
