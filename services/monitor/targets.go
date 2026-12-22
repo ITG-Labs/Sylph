@@ -120,7 +120,7 @@ func (p Probe) endpoint() (endpoint, error) {
 		if err != nil || !publicIP(ip) || !publicName(p.Target) {
 			return ep, errInvalidData
 		}
-		ep.expected = ip.Unmap()
+		ep.expected = ip
 	case "icmp":
 		if p.Expected != "" {
 			return ep, errInvalidData
@@ -196,7 +196,7 @@ func (r *Runner) checkEndpoint(ctx context.Context, p Probe, ep endpoint) (strin
 			if !publicIP(addr) {
 				return "blocked", nil
 			}
-			if addr.Unmap() == ep.expected {
+			if addr == ep.expected {
 				match = true
 			}
 		}

@@ -113,6 +113,7 @@ func (s ProbeState) apply(o ProbeObservation) ProbeState {
 
 type Runner struct {
 	engine  *Engine
+	dnsFile string
 	lookup  func(context.Context, string, string) ([]netip.Addr, error)
 	dial    func(context.Context, string, string) (net.Conn, error)
 	listen  func(string, string) (net.PacketConn, error)
@@ -130,10 +131,10 @@ type Runner struct {
 }
 
 func NewRunner(engine *Engine, v *Victoria) *Runner {
-	resolver := &net.Resolver{PreferGo: true, StrictErrors: true}
-	r := &Runner{engine: engine, lookup: resolver.LookupNetIP, dial: (&net.Dialer{}).DialContext,
+	r := &Runner{engine: engine, dnsFile: "/etc/resolv.conf", dial: (&net.Dialer{}).DialContext,
 		listen:  func(network, addr string) (net.PacketConn, error) { return icmp.ListenPacket(network, addr) },
 		current: make(map[string]ProbeState), active: make(map[string]bool), history: make(chan []metricRow, 256)}
+	r.lookup = r.lookupDNS
 	if v != nil {
 		r.write = func(ctx context.Context, rows []metricRow) error {
 			return insertRows(ctx, v.metrics, rows, v.metrics.confirmMetrics)
