@@ -131,6 +131,7 @@ func NewAPI(reg *Registry, cfg *Config) (*API, error) {
 		return nil, err
 	}
 	api.collectorCA = api.issuer.Cert
+	api.handlers["GET /v1/watch/status"] = api.serveWatch
 	api.handlers["POST /v1/collector/metrics"] = api.serveIngest
 	api.handlers["POST /v1/collector/logs"] = api.serveIngest
 	for _, pattern := range historyRoutes {
@@ -262,6 +263,11 @@ func (api *API) Handler() http.Handler {
 }
 
 func (api *API) authorize(r *http.Request, role string) (Identity, int) {
+	if role != mtls.RoleCoreWatch && len(r.TLS.PeerCertificates) != 0 {
+		if got, _ := mtls.RoleOf(r.TLS.PeerCertificates[0]); got == mtls.RoleCoreWatch {
+			return Identity{}, http.StatusForbidden
+		}
+	}
 	switch role {
 	case publicCA:
 		return Identity{}, 0

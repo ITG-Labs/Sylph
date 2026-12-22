@@ -17,9 +17,75 @@ import (
 	"time"
 
 	"github.com/ITG-Labs/sylph/pkg/mtls"
+	"github.com/ITG-Labs/sylph/pkg/telemetry"
 	"github.com/ITG-Labs/sylph/services/core/internal/model"
 	"github.com/ITG-Labs/sylph/services/core/internal/service"
 )
+
+func TestWatchEvents(t *testing.T) {
+	e := newAPIEnv(t)
+	ctx := t.Context()
+	url := e.ts.URL + "/v1/monitor/state"
+	c := e.client(t, "observer", mtls.RoleMonitor)
+	if _, err := e.pool.Exec(ctx, `INSERT INTO monitor_watch(cert_cn) VALUES ('observer'),('other');
+		INSERT INTO monitor_watch_events(cert_cn,source,state,at)
+		SELECT 'observer','api','warning',now() FROM generate_series(1,101);
+		INSERT INTO monitor_watch_events(cert_cn,source,state,at) VALUES ('other','both','critical',now())`); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().UTC().Truncate(time.Microsecond).Add(60 * 24 * time.Hour)
+	if _, err := e.pool.Exec(ctx, `INSERT INTO nodes(cert_cn,name,enabled,last_heartbeat,last_sync_at,cert_not_after) VALUES
+		('known','a',true,now(),now(),$1),('disabled','b',false,now(),now(),$1),('never','c',true,NULL,NULL,$1),
+		('unknown','d',true,now(),now(),NULL),('soon','e',true,now(),now(),now()+interval '1 day')`, deadline); err != nil {
+		t.Fatal(err)
+	}
+	code, data := do(t, c, "GET", url, "", nil)
+	if code != 200 || strings.Contains(string(data), "watch_events") || strings.Contains(string(data), "certificate_expiries") {
+		t.Fatalf("legacy response %d %s", code, data)
+	}
+	const header = "X-Sylph-Watch-After"
+	for _, bad := range []string{"", "-1", "1,2", "abc", "9223372036854775808"} {
+		if code, _ := do(t, c, "GET", url, "", map[string]string{header: bad}); code != 400 {
+			t.Fatalf("cursor %q: %d", bad, code)
+		}
+	}
+	page := func(after string) []telemetry.WatchEvent {
+		t.Helper()
+		code, data := do(t, c, "GET", url, "", map[string]string{header: after})
+		var st struct {
+			GeneratedAt time.Time              `json:"generated_at"`
+			Problems    []service.Problem      `json:"problems"`
+			Events      []telemetry.WatchEvent `json:"watch_events"`
+			Expiries    map[string]time.Time   `json:"certificate_expiries"`
+		}
+		if err := json.Unmarshal(data, &st); err != nil || code != 200 || st.GeneratedAt.Location() != time.UTC || st.Events == nil ||
+			len(st.Expiries) != 2 || st.Expiries["cert:node:known"] != deadline || st.Expiries["cert:node:soon"].IsZero() ||
+			!slices.ContainsFunc(st.Problems, func(p service.Problem) bool { return p.Category == "cert" && p.Key == "cert:node:soon" && p.Level == 2 }) {
+			t.Fatalf("extended response %d %s: %v", code, data, err)
+		}
+		return st.Events
+	}
+	first, second := page("0"), page("100")
+	if len(first) != 100 || len(second) != 1 || len(page("101")) != 0 {
+		t.Fatalf("pages: %d %d", len(first), len(second))
+	}
+	for i, event := range append(first, second...) {
+		if event.ID != int64(i+1) || event.At.Location() != time.UTC || event.Source != "api" || event.State != "warning" {
+			t.Fatalf("event %d: %+v", i, event)
+		}
+	}
+	if code, _ := do(t, e.client(t, "observer", mtls.RoleBot), "GET", url, "", map[string]string{header: "0"}); code != 403 {
+		t.Fatal(code)
+	}
+	if _, err := e.pool.Exec(ctx, `UPDATE nodes SET cert_not_after=$1 WHERE cert_cn='soon'`, deadline); err != nil {
+		t.Fatal(err)
+	}
+	code, data = do(t, c, "GET", url, "", map[string]string{header: "101"})
+	var renewed service.ExtendedMonitorState
+	if code != 200 || json.Unmarshal(data, &renewed) != nil || renewed.MonitorState == nil || renewed.Problems == nil || len(renewed.Problems) != 0 || renewed.CertificateExpiries["cert:node:soon"] != deadline {
+		t.Fatalf("renewed node: %d %s", code, data)
+	}
+}
 
 func waitForActivity(t *testing.T, e *apiEnv, cn string) service.ServiceView {
 	t.Helper()
