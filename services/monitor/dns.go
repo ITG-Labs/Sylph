@@ -90,7 +90,7 @@ func (d *probeDNS) resolve(ctx context.Context, host string, kind dnsmessage.Typ
 			}
 			if cname, ok := rr.Body.(*dnsmessage.CNAMEResource); ok {
 				next := strings.ToLower(cname.CNAME.String())
-				if rr.Header.Length < 2 || !publicName(next) || aliases[name] != "" && aliases[name] != next {
+				if !publicName(next) || aliases[name] != "" && aliases[name] != next {
 					return nil, errProbeDNS
 				}
 				aliases[name] = next
@@ -133,6 +133,42 @@ func (d *probeDNS) resolve(ctx context.Context, host string, kind dnsmessage.Typ
 	}
 }
 
+func exactDNSName(data []byte) bool {
+	for len(data) > 0 {
+		n := int(data[0])
+		switch {
+		case n == 0:
+			return len(data) == 1
+		case n >= 0xc0:
+			return len(data) == 2
+		case n > 63 || n >= len(data):
+			return false
+		}
+		data = data[n+1:]
+	}
+	return false
+}
+
+func validAnswerLengths(parser *dnsmessage.Parser) bool {
+	for {
+		header, err := parser.AnswerHeader()
+		if err == dnsmessage.ErrSectionDone {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		if header.Type == dnsmessage.TypeCNAME {
+			raw, err := parser.UnknownResource()
+			if err != nil || !exactDNSName(raw.Data) {
+				return false
+			}
+		} else if parser.SkipAnswer() != nil {
+			return false
+		}
+	}
+}
+
 func (d *probeDNS) query(ctx context.Context, host string, kind dnsmessage.Type) (dnsmessage.Message, error) {
 	var msg dnsmessage.Message
 	name, err := dnsmessage.NewName(host)
@@ -160,7 +196,7 @@ func (d *probeDNS) query(ctx context.Context, host string, kind dnsmessage.Type)
 		if h.Truncated {
 			continue
 		}
-		if parser.SkipAllQuestions() != nil || parser.SkipAllAnswers() != nil || parser.SkipAllAuthorities() != nil || parser.SkipAllAdditionals() != nil {
+		if parser.SkipAllQuestions() != nil || !validAnswerLengths(&parser) || parser.SkipAllAuthorities() != nil || parser.SkipAllAdditionals() != nil {
 			return msg, errProbeDNS
 		}
 		if err := msg.Unpack(data); err != nil || len(msg.Questions) != 1 {

@@ -266,3 +266,59 @@ func TestProbeDNSDeadline(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestTargetPolicyDNSCNAMELength(t *testing.T) {
+	for _, enc := range []struct {
+		name string
+		wire string
+	}{
+		{"compressed", "\x05other\xc0\x10"},
+		{"uncompressed", "\x05other\x07example\x03com\x00"},
+	} {
+		for _, tc := range []struct {
+			name   string
+			length int
+		}{
+			{"valid", len(enc.wire)},
+			{"undersized", 2},
+			{"short-terminal", len(enc.wire) - 1},
+			{"oversized", len(enc.wire) + 1},
+		} {
+			t.Run(enc.name+"/"+tc.name, func(t *testing.T) {
+				f := newDNSFixture(t)
+				f.reply = func(_ string, msg *dnsmessage.Message) {
+					q := msg.Questions[0]
+					if q.Type == dnsmessage.TypeA {
+						msg.Answers = []dnsmessage.Resource{dnsRecord(q.Name.String(), "8.8.8.8")}
+						return
+					}
+					if q.Name.String() == "other.example.com." {
+						return
+					}
+					msg.Answers = []dnsmessage.Resource{dnsRecord("api.example.com.", "other.example.com.")}
+					f.editWire = func(wire []byte) []byte {
+						f.editWire = nil
+						off := bytes.LastIndex(wire, []byte("\x05other"))
+						if off < 2 {
+							t.Fatal("missing CNAME")
+						}
+						binary.BigEndian.PutUint16(wire[off-2:], uint16(tc.length))
+						wire = append(wire[:off], enc.wire...)
+						if tc.length > len(enc.wire) {
+							wire = append(wire, 0)
+						}
+						return wire
+					}
+				}
+				got := f.Check(t.Context(), sampleProbe())
+				if tc.name == "valid" {
+					if got.Status != "up" || len(f.queries) != 3 || f.queries[2] != "udp TypeAAAA other.example.com." || len(f.dials) != 1 || f.dials[0] != "tcp 8.8.8.8:443" {
+						t.Fatal(got, f.queries, f.dials)
+					}
+				} else if got.Reason != "dns" || len(f.queries) != 2 || len(f.dials) != 0 {
+					t.Fatal(got, f.queries, f.dials)
+				}
+			})
+		}
+	}
+}
