@@ -190,9 +190,10 @@ func (a *Adapter) Serve(ctx context.Context, socket string) error {
 
 type engineReader struct {
 	*Adapter
-	client   *http.Client
-	prefix   string
-	previous map[string]dockerStats
+	client       *http.Client
+	prefix       string
+	previous     map[string]dockerStats
+	lastLogFirst string
 }
 
 func (e *engineReader) open(ctx context.Context, path string) (io.ReadCloser, error) {
@@ -284,7 +285,8 @@ func (e *engineReader) collect(ctx context.Context, q dockerRequest) (r dockerRe
 		return
 	}
 	e.prefix = "/v" + version.ApiVersion
-	var rows []struct{ ID string }
+	type containerRef struct{ ID string }
+	var rows []containerRef
 	if !e.readJSON(ctx, "/containers/json?all=1", &rows) || rows == nil {
 		return
 	}
@@ -296,7 +298,14 @@ func (e *engineReader) collect(ctx context.Context, q dockerRequest) (r dockerRe
 	if len(rows) >= telemetry.MaxRecords {
 		snapshot = "partial"
 	}
-	for _, row := range rows {
+	slices.SortFunc(rows, func(a, b containerRef) int { return strings.Compare(a.ID, b.ID) })
+	start := 0
+	for start < len(rows) && rows[start].ID <= e.lastLogFirst {
+		start++
+	}
+	firstLog := true
+	for i := range rows {
+		row := rows[(start+i)%len(rows)]
 		if ctx.Err() != nil {
 			snapshot, status = "partial", "unavailable"
 			break
@@ -312,6 +321,10 @@ func (e *engineReader) collect(ctx context.Context, q dockerRequest) (r dockerRe
 		e.metrics(ctx, &r, now, key, c, current)
 		trusted, logs := e.logStatus(c, manifest, q.PolicyUntil)
 		if logs == "eligible" {
+			if firstLog {
+				e.lastLogFirst = c.ID
+				firstLog = false
+			}
 			var verified bool
 			logs, verified = e.readLogs(ctx, &r, c, q)
 			if !verified {

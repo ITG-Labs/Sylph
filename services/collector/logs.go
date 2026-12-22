@@ -163,7 +163,6 @@ func parseFrames(body io.Reader, id installedContainer, cursor LogCursor, now ti
 		if _, err := io.ReadFull(body, frame); err != nil {
 			return nil, cursor, false
 		}
-		consumed += len(header) + size
 		stamp, line, found := bytes.Cut(frame, []byte(" "))
 		at, err := time.Parse(time.RFC3339Nano, string(stamp))
 		if !found || err != nil || at.Before(pos.At) {
@@ -179,6 +178,7 @@ func parseFrames(body io.Reader, id installedContainer, cursor LogCursor, now ti
 		if at.Before(cursor.At) || at.Equal(cursor.At) && pos.Offset <= cursor.Offset {
 			continue
 		}
+		consumed += len(header) + size
 		next = pos
 		if len(line) > 16<<10 || !bytes.HasSuffix(line, []byte("\n")) {
 			continue

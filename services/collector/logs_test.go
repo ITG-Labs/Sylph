@@ -230,10 +230,56 @@ func TestLogIdentityCursor(t *testing.T) {
 	s.Cursors = nil
 	f.edit(func() {
 		f.logs = append(fixtureFrames(line), bytes.Repeat(fixtureFrames(strings.Repeat("x", 16000)), 300)...)
+		f.logs = append(f.logs, fixtureFrames(line)...)
 	})
 	_, _, page, err := s.Read(t.Context())
 	pos := s.NextCursors[core.id]
 	if err != nil || len(page) != 1 || pos.Offset <= 1 || pos.Offset >= 301 {
 		t.Fatal("large backlog stalled", err, len(page), pos)
+	}
+	s.Cursors = s.NextCursors
+	_, _, tail, err := s.Read(t.Context())
+	if err != nil || len(tail) != 1 || tail[0].ID == page[0].ID || !s.NextCursors[core.id].At.Equal(dockerTime) {
+		t.Fatal("cursor did not cross replayed prefix", err, tail, s.NextCursors)
+	}
+	_, _, replay, err := s.Read(t.Context())
+	if err != nil || len(replay) != 1 || replay[0].ID != tail[0].ID {
+		t.Fatal("unstable second page", err, replay)
+	}
+}
+
+func TestLogIdentityFairness(t *testing.T) {
+	core, panel := containerFixture("a", "core"), containerFixture("b", "panel")
+	f, s, manifest := startFixture(t, core, panel)
+	installFixture(t, manifest, true, core, panel)
+	s.PolicyUntil = dockerTime.Add(time.Hour)
+	streams := map[string][]byte{}
+	for _, c := range []fixtureContainer{core, panel} {
+		line := fmt.Sprintf(`{"time":"2026-12-22T11:59:58Z","level":"INFO","msg":"starting","service":%q}`, c.service)
+		streams[c.id] = bytes.Repeat(fixtureFrames(line), 2001)
+	}
+	f.edit(func() {
+		f.onLogs = func(c *fixtureContainer) { f.logs = streams[c.id] }
+	})
+	ids := map[string]bool{}
+	for round := range 2 {
+		counts := map[string]int{}
+		for range 2 {
+			_, _, logs, err := s.Read(t.Context())
+			if err != nil || len(logs) != 500 {
+				t.Fatal(err, len(logs))
+			}
+			for _, r := range logs {
+				if ids[r.ID] {
+					t.Fatal("duplicate across pages", r.ID)
+				}
+				ids[r.ID] = true
+				counts[r.Service]++
+			}
+			s.Cursors = s.NextCursors
+		}
+		if counts["core"] != 500 || counts["panel"] != 500 {
+			t.Fatalf("round %d: source starved: %v", round, counts)
+		}
 	}
 }
