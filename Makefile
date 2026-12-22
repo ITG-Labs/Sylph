@@ -3,7 +3,7 @@
 XRAY_VERSION := $(shell sed -n 's/^XRAY_VERSION=//p' deploy/prod/node/.env.example)
 XRAY_IMAGE := ghcr.io/xtls/xray-core:$(XRAY_VERSION)
 
-PKGS := ./... ./services/core/... ./services/agent/... ./services/cron/... ./services/subs/... ./services/bot/... ./services/panel/... ./services/monitor/... ./tools/sylph/...
+PKGS := ./... ./services/core/... ./services/agent/... ./services/cron/... ./services/subs/... ./services/bot/... ./services/panel/... ./services/monitor/... ./services/collector/... ./tools/sylph/...
 
 build:
 	go build $(PKGS)
@@ -15,7 +15,7 @@ vet:
 	go vet $(PKGS)
 
 lint:
-	golangci-lint run
+	golangci-lint run $(PKGS)
 
 ca-init:
 	go run ./tools/sylphca init --dir ca

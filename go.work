@@ -4,6 +4,7 @@ use (
 	.
 	./services/agent
 	./services/bot
+	./services/collector
 	./services/core
 	./services/cron
 	./services/monitor

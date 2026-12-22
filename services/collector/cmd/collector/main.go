@@ -1,0 +1,88 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"math"
+	"os"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/ITG-Labs/sylph/pkg/telemetry"
+	"github.com/ITG-Labs/sylph/services/collector"
+)
+
+func main() {
+	if len(os.Args) < 2 || os.Args[1] != "sample" {
+		fmt.Fprintln(os.Stderr, "usage: collector sample [-interfaces eth0,eth1] [-filesystems root,data] [-interval 10s]")
+		os.Exit(2)
+	}
+	if err := sample(os.Args[2:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func sample(args []string) error {
+	flags := flag.NewFlagSet("sample", flag.ExitOnError)
+	interfaces := flags.String("interfaces", "", "comma-separated host interfaces")
+	filesystems := flags.String("filesystems", "root", "comma-separated filesystem aliases")
+	interval := flags.Duration("interval", 10*time.Second, "time between readings")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || *interval <= 0 {
+		return fmt.Errorf("sample requires a positive interval and no positional arguments")
+	}
+	s := collector.Sampler{
+		Proc: os.DirFS("/host/proc"), Sys: os.DirFS("/host/sys"),
+		Interfaces: names(*interfaces), Filesystems: names(*filesystems), Disk: diskUsage,
+	}
+	s.Read(time.Now())
+	time.Sleep(*interval)
+	now := time.Now()
+	samples, events := s.Read(now)
+	b := telemetry.Batch{
+		Version: 1, Generation: 1, Seq: 1, ID: rand.Text(), Stream: "metrics",
+		At: now.UTC(), Samples: samples, Events: events,
+	}
+	if err := telemetry.Validate(b, now); err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(b)
+}
+
+func names(list string) []string {
+	if list == "" {
+		return nil
+	}
+	return strings.Split(list, ",")
+}
+
+func diskUsage(device string) (collector.DiskUsage, error) {
+	path := "/host/fs/" + device
+	mounts, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return collector.DiskUsage{}, err
+	}
+	for line := range strings.SplitSeq(string(mounts), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 6 || fields[4] != path || !slices.Contains(strings.Split(fields[5], ","), "ro") {
+			continue
+		}
+		var stat syscall.Statfs_t
+		if err := syscall.Statfs(path, &stat); err != nil {
+			return collector.DiskUsage{}, err
+		}
+		if stat.Bsize <= 0 || stat.Blocks > math.MaxUint64/uint64(stat.Bsize) || stat.Bfree > stat.Blocks || stat.Bavail > stat.Bfree {
+			return collector.DiskUsage{}, fmt.Errorf("invalid filesystem counters")
+		}
+		size := uint64(stat.Bsize)
+		return collector.DiskUsage{Total: stat.Blocks * size, Free: stat.Bfree * size, Available: stat.Bavail * size}, nil
+	}
+	return collector.DiskUsage{}, os.ErrNotExist
+}
