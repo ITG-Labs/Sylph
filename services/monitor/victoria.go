@@ -475,10 +475,11 @@ func (v *Victoria) Write(ctx context.Context, id Identity, b telemetry.Batch) er
 				labels[key] = val
 			}
 		}
-		rows = append(rows, newMetric(labels, e.At, 1))
+		digest := sha256.Sum256([]byte(e.ID))
+		primary := binary.BigEndian.Uint64(digest[24:]) >> 11
+		rows = append(rows, newMetric(labels, e.At, float64(primary)))
 		identity := maps.Clone(labels)
 		identity["__name__"] += "_identity"
-		digest := sha256.Sum256([]byte(e.ID))
 		for part := range 3 {
 			value := uint64(part)<<48 | binary.BigEndian.Uint64(digest[part*8:])>>16
 			rows = append(rows, newMetric(identity, e.At, float64(value)))

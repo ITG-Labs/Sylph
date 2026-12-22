@@ -520,6 +520,74 @@ func TestVictoriaRoundTripEvents(t *testing.T) {
 			t.Fatal("did not verify stored event")
 		}
 	})
+	t.Run("missing_primary_then_complete", func(t *testing.T) {
+		tr := v.metrics.client.Transport
+		defer func() { v.metrics.client.Transport = tr }()
+		var remaining []metricRow
+		var primary int
+		v.metrics.client.Transport = storeTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/v1/import" {
+				data, err := io.ReadAll(r.Body)
+				r.Body.Close()
+				if err != nil {
+					return nil, err
+				}
+				for line := range bytes.Lines(data) {
+					var row metricRow
+					if err := json.Unmarshal(line, &row); err != nil {
+						return nil, err
+					}
+					if row.Metric["__name__"] == "event_start" {
+						primary++
+						pos := bytes.Index(line, []byte(id.HostID))
+						if pos < 0 {
+							return nil, fmt.Errorf("missing authenticated host")
+						}
+						copy(line[pos:], other.HostID)
+					} else {
+						remaining = append(remaining, row)
+					}
+				}
+				r = r.Clone(r.Context())
+				r.Body = io.NopCloser(bytes.NewReader(data))
+			}
+			return tr.RoundTrip(r)
+		})
+		retry := testMetrics(at)
+		retry.ID = "partial-batch"
+		retry.Samples = nil
+		retry.Events = []telemetry.Event{{ID: "partial", Kind: "start", Container: "prod.core.1", At: at}}
+		err := v.Write(t.Context(), id, retry)
+		v.metrics.client.Transport = tr
+		if primary != 1 || len(remaining) == 0 {
+			t.Fatalf("unexpected import: primary=%d remaining=%d", primary, len(remaining))
+		}
+		waitStorage(t, func() bool {
+			ok, readErr := v.metrics.confirmMetrics(t.Context(), remaining)
+			recoveryOK(t, readErr)
+			return ok
+		})
+		if err == nil {
+			t.Error("prior event confirmed the missing primary row")
+		}
+		recoveryOK(t, v.Write(t.Context(), id, retry))
+		params := url.Values{"match[]": {`event_start{host_id="` + id.HostID + `"}`}}
+		data, err := v.metrics.get(t.Context(), "/api/v1/export?"+params.Encode(), 1<<20)
+		recoveryOK(t, err)
+		values := make(map[float64]bool)
+		for line := range bytes.Lines(data) {
+			var row struct {
+				Values []float64 `json:"values"`
+			}
+			recoveryOK(t, json.Unmarshal(line, &row))
+			for _, value := range row.Values {
+				values[value] = true
+			}
+		}
+		if len(values) != 2 {
+			t.Fatalf("expected two distinct primary values after retry, got %v", values)
+		}
+	})
 	t.Run("historical_events_on_dense_host", func(t *testing.T) {
 		var seed bytes.Buffer
 		enc := json.NewEncoder(&seed)
