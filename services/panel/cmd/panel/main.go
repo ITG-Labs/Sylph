@@ -85,11 +85,6 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	api, err := apiclient.New("panel", cfg.CoreURL, tlsCfg, logger)
-	if err != nil {
-		return err
-	}
-	go pulse.Run(ctx, api, logger, pulse.Every, nil)
 	proxy, err := panel.NewCoreProxy(cfg.CoreURL, client, logger)
 	if err != nil {
 		return err
@@ -99,6 +94,14 @@ func run(logger *slog.Logger) error {
 		logger.Warn("ui_not_built")
 	}
 	server := panel.NewServer(panel.NewAuth(admins, cfg.SessionTTL), proxy, cfg.TrustedProxies, dist, cfg.SessionTTL, logger)
+	if err := server.ConfigureMonitor(cfg.MonitorURL, tlsCfg); err != nil {
+		return err
+	}
+	api, err := apiclient.New("panel", cfg.CoreURL, tlsCfg, logger)
+	if err != nil {
+		return err
+	}
+	go pulse.Run(ctx, api, logger, pulse.Every, nil)
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           server.Handler(),

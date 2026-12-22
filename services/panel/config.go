@@ -3,14 +3,18 @@ package panel
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
 type Config struct {
 	CoreURL        string
+	MonitorURL     string
 	TLSCert        string
 	TLSKey         string
 	CACert         string
@@ -36,6 +40,10 @@ func LoadConfig() (*Config, error) {
 	if cfg.CoreURL == "" || err != nil || u.Scheme != "https" || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
 		return nil, errors.New("SYLPH_CORE_URL must be https://host[:port]")
 	}
+	cfg.MonitorURL, err = monitorURL(os.Getenv("SYLPH_MONITOR_URL"))
+	if err != nil {
+		return nil, err
+	}
 	if cfg.TLSCert == "" || cfg.TLSKey == "" || cfg.CACert == "" {
 		return nil, errors.New("SYLPH_TLS_CERT, SYLPH_TLS_KEY and SYLPH_CA_CERT are required")
 	}
@@ -54,6 +62,35 @@ func LoadConfig() (*Config, error) {
 		return nil, fmt.Errorf("SYLPH_PANEL_TRUSTED_PROXIES: %w", err)
 	}
 	return cfg, nil
+}
+
+var monitorHost = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*$`)
+
+func monitorURL(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	invalid := errors.New("SYLPH_MONITOR_URL must be https://host[:port]")
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") ||
+		strings.TrimSuffix(raw, "/") != "https://"+u.Host {
+		return "", invalid
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		addr, err := netip.ParseAddr(u.Hostname())
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", invalid
+		}
+	} else if !monitorHost.MatchString(u.Hostname()) {
+		return "", invalid
+	}
+	if u.Port() != "" {
+		port, err := strconv.ParseUint(u.Port(), 10, 16)
+		if err != nil || port == 0 {
+			return "", invalid
+		}
+	}
+	return "https://" + u.Host, nil
 }
 
 func envOr(key string, fallback string) string {
