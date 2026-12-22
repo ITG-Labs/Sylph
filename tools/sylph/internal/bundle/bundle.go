@@ -22,14 +22,15 @@ import (
 )
 
 const (
-	Prefix       = "sylph-certs:"
-	Ext          = ".sylph-certs"
-	manifestName = "sylph-bundle.json"
-	formatV1     = 1
-	maxBundle    = 1 << 20
-	maxEntry     = 256 << 10
-	RevokedFile  = "revoked.json"
-	CAFile       = "ca.pem"
+	Prefix            = "sylph-certs:"
+	Ext               = ".sylph-certs"
+	manifestName      = "sylph-bundle.json"
+	formatV1          = 1
+	maxBundle         = 1 << 20
+	maxEntry          = 256 << 10
+	RevokedFile       = "revoked.json"
+	CAFile            = "ca.pem"
+	MonitorServerName = "monitor.sylph.internal"
 )
 
 type Manifest struct {
@@ -48,6 +49,7 @@ type pair struct {
 	cert, key string
 	server    bool
 	role      string
+	name      string
 }
 
 type Leaf struct {
@@ -68,7 +70,30 @@ func pairs(role string) []pair {
 	return []pair{{cert: "cert.pem", key: "key.pem", role: role}}
 }
 
-func Paths(role string) []string {
+func monitorPair(role string) pair {
+	switch role {
+	case mtls.RoleMonitor:
+		return pair{cert: "server/cert.pem", key: "server/key.pem", server: true, name: MonitorServerName}
+	case "core":
+		return pair{cert: "watch/cert.pem", key: "watch/key.pem", role: mtls.RoleCoreWatch, name: mtls.RoleCoreWatch}
+	default:
+		return pair{}
+	}
+}
+
+func MonitorExtras(role string) []string {
+	p := monitorPair(role)
+	if p.name == "" {
+		return nil
+	}
+	paths := []string{p.cert, p.key}
+	if role == mtls.RoleMonitor {
+		paths = append(paths, RevokedFile)
+	}
+	return paths
+}
+
+func basePaths(role string) []string {
 	paths := []string{CAFile}
 	for _, p := range pairs(role) {
 		paths = append(paths, p.cert, p.key)
@@ -77,6 +102,10 @@ func Paths(role string) []string {
 		paths = append(paths, RevokedFile)
 	}
 	return paths
+}
+
+func Paths(role string) []string {
+	return append(basePaths(role), MonitorExtras(role)...)
 }
 
 func allowed(role string, path string) bool {
@@ -107,24 +136,59 @@ func Collect(caDir string, role string, name string, coreName string, now time.T
 	b.Files[CAFile] = ca
 	names := LeafNames(role, name, coreName)
 	for i, p := range pairs(role) {
-		certPath, keyPath := castore.LeafPaths(caDir, names[i])
-		if b.Files[p.cert], err = os.ReadFile(certPath); err != nil {
-			return nil, err
-		}
-		if b.Files[p.key], err = os.ReadFile(keyPath); err != nil {
+		if err := b.collectPair(caDir, names[i], p); err != nil {
 			return nil, err
 		}
 	}
 	if role == "core" {
-		revoked, err := os.ReadFile(castore.RevokedPath(caDir))
-		switch {
-		case err == nil:
-			b.Files[RevokedFile] = revoked
-		case !errors.Is(err, fs.ErrNotExist):
+		if err := b.collectRevoked(caDir); err != nil {
 			return nil, err
 		}
 	}
 	return b, nil
+}
+
+func (b *Bundle) collectPair(caDir, name string, p pair) error {
+	certPath, keyPath := castore.LeafPaths(caDir, name)
+	cert, err := os.ReadFile(certPath)
+	if err != nil {
+		return err
+	}
+	key, err := os.ReadFile(keyPath)
+	if err != nil {
+		return err
+	}
+	b.Files[p.cert], b.Files[p.key] = cert, key
+	return nil
+}
+
+func (b *Bundle) collectRevoked(caDir string) error {
+	revoked, err := os.ReadFile(castore.RevokedPath(caDir))
+	if errors.Is(err, fs.ErrNotExist) {
+		if b.Manifest.Role == mtls.RoleMonitor {
+			b.Files[RevokedFile] = []byte(`{"serials":[]}`)
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	b.Files[RevokedFile] = revoked
+	return nil
+}
+
+func (b *Bundle) AddMonitoring(caDir string) error {
+	p := monitorPair(b.Manifest.Role)
+	if p.name == "" {
+		return fmt.Errorf("мониторинг недоступен для роли %s", b.Manifest.Role)
+	}
+	if err := b.collectPair(caDir, p.name, p); err != nil {
+		return err
+	}
+	if b.Manifest.Role == mtls.RoleMonitor {
+		return b.collectRevoked(caDir)
+	}
+	return nil
 }
 
 func (b *Bundle) Encode() ([]byte, error) {
@@ -270,10 +334,27 @@ func (b *Bundle) Verify(role string, coreName string, now time.Time) ([]Leaf, er
 	if b.Manifest.Role != role {
 		return nil, fmt.Errorf("пакет предназначен для роли %s, а устанавливается роль %s", b.Manifest.Role, role)
 	}
-	for _, p := range Paths(role) {
+	for _, p := range basePaths(role) {
 		if _, ok := b.Files[p]; !ok && p != RevokedFile {
 			return nil, fmt.Errorf("в пакете отсутствует %s", p)
 		}
+	}
+	checks := pairs(role)
+	extras := MonitorExtras(role)
+	var missing string
+	hasExtras := false
+	for _, path := range extras {
+		if _, ok := b.Files[path]; ok {
+			hasExtras = true
+		} else {
+			missing = path
+		}
+	}
+	if hasExtras {
+		if missing != "" {
+			return nil, fmt.Errorf("в пакете отсутствует %s", missing)
+		}
+		checks = append(checks, monitorPair(role))
 	}
 	ca, err := mtls.ParseCertPEM(b.Files[CAFile])
 	if err != nil || !ca.IsCA {
@@ -286,7 +367,7 @@ func (b *Bundle) Verify(role string, coreName string, now time.Time) ([]Leaf, er
 		var list struct {
 			Serials []string `json:"serials"`
 		}
-		if err := json.Unmarshal(data, &list); err != nil {
+		if err := json.Unmarshal(data, &list); err != nil || (role == mtls.RoleMonitor && list.Serials == nil) {
 			return nil, errors.New("revoked.json в пакете повреждён")
 		}
 		revoked = map[string]bool{}
@@ -295,7 +376,7 @@ func (b *Bundle) Verify(role string, coreName string, now time.Time) ([]Leaf, er
 		}
 	}
 	var leaves []Leaf
-	for _, p := range pairs(role) {
+	for _, p := range checks {
 		leaf, err := verifyPair(b, p, roots, coreName, now)
 		if err != nil {
 			return nil, err
@@ -333,7 +414,16 @@ func verifyPair(b *Bundle, p pair, roots *x509.CertPool, coreName string, now ti
 		return Leaf{}, fmt.Errorf("%s не соответствует сертификату %s", p.key, p.cert)
 	}
 	leaf := Leaf{Path: p.cert, Name: cert.Subject.CommonName, Serial: cert.SerialNumber.String(), NotAfter: cert.NotAfter}
+	if p.name != "" && leaf.Name != p.name {
+		return Leaf{}, fmt.Errorf("%s: имя сертификата %s, требуется %s", p.cert, leaf.Name, p.name)
+	}
 	if p.server {
+		if p.name != "" {
+			if err := cert.VerifyHostname(p.name); err != nil {
+				return Leaf{}, fmt.Errorf("%s: %w", p.cert, err)
+			}
+			return leaf, nil
+		}
 		if err := cert.VerifyHostname(coreName); err != nil {
 			return Leaf{}, fmt.Errorf("сертификат ядра выпущен для %s, а SYLPH_CORE_NAME = %s", strings.Join(cert.DNSNames, ", "), coreName)
 		}

@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -43,6 +44,75 @@ func roundTrip(t *testing.T, b *Bundle) *Bundle {
 		t.Fatal(err)
 	}
 	return back
+}
+
+func TestMonitorExtras(t *testing.T) {
+	dir := newCA(t)
+	const coreName = "core.sylph.internal"
+	issue(t, dir, coreName, mtls.ServerUsage, "")
+	issue(t, dir, "cron", mtls.ClientUsage, mtls.RoleCron)
+	issue(t, dir, "monitor", mtls.ClientUsage, mtls.RoleMonitor)
+	issue(t, dir, "monitor.sylph.internal", mtls.ServerUsage, "")
+	issue(t, dir, "core-watch", mtls.ClientUsage, "core-watch")
+	issue(t, dir, "other-watch", mtls.ClientUsage, "core-watch")
+	if len(MonitorExtras("panel")) != 0 {
+		t.Fatal("panel should have no monitoring files")
+	}
+	for _, tc := range []struct {
+		role, wrongName, baseKey string
+		paths                    []string
+	}{
+		{"monitor", coreName, "key.pem", []string{"server/cert.pem", "server/key.pem", "revoked.json"}},
+		{"core", "other-watch", "cron/key.pem", []string{"watch/cert.pem", "watch/key.pem"}},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			if got := MonitorExtras(tc.role); !slices.Equal(got, tc.paths) {
+				t.Fatalf("extras = %v, want %v", got, tc.paths)
+			}
+			b, err := Collect(dir, tc.role, tc.role, coreName, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := roundTrip(t, b).Verify(tc.role, coreName, now); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.AddMonitoring(dir); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := roundTrip(t, b).Verify(tc.role, coreName, now); err != nil {
+				t.Fatal(err)
+			}
+			if tc.role == "monitor" {
+				bad := roundTrip(t, b)
+				bad.Files[RevokedFile] = []byte(`{}`)
+				if _, err := bad.Verify(tc.role, coreName, now); err == nil {
+					t.Fatal("accepted monitor bundle without a serial list")
+				}
+			}
+			for _, missing := range tc.paths {
+				bad := roundTrip(t, b)
+				delete(bad.Files, missing)
+				if _, err := bad.Verify(tc.role, coreName, now); err == nil {
+					t.Errorf("accepted partial set without %s", missing)
+				}
+			}
+			bad := roundTrip(t, b)
+			bad.Files[tc.paths[1]] = b.Files[tc.baseKey]
+			if _, err := bad.Verify(tc.role, coreName, now); err == nil {
+				t.Fatal("accepted mismatched key")
+			}
+			cert, key := castore.LeafPaths(dir, tc.wrongName)
+			for i, path := range []string{cert, key} {
+				bad.Files[tc.paths[i]], err = os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := bad.Verify(tc.role, coreName, now); err == nil {
+				t.Fatalf("accepted credentials for %s", tc.wrongName)
+			}
+		})
+	}
 }
 
 func TestCoreBundle(t *testing.T) {
@@ -131,10 +201,13 @@ func TestVerifyRejects(t *testing.T) {
 	}{
 		"foreign CA":       {func(b *Bundle) { b.Files[CAFile] = foreign }, now, "не подписан"},
 		"key from another": {func(b *Bundle) { b.Files["key.pem"] = botBundle.Files["key.pem"] }, now, "не соответствует сертификату"},
-		"cert of bot role": {func(b *Bundle) { b.Files["cert.pem"] = botBundle.Files["cert.pem"]; b.Files["key.pem"] = botBundle.Files["key.pem"] }, now, "для роли \"bot\""},
-		"expired":          {func(b *Bundle) {}, now.Add(400 * 24 * time.Hour), "истёк"},
-		"missing key":      {func(b *Bundle) { delete(b.Files, "key.pem") }, now, "отсутствует key.pem"},
-		"leaf as CA":       {func(b *Bundle) { b.Files[CAFile] = b.Files["cert.pem"] }, now, "не является сертификатом CA"},
+		"cert of bot role": {func(b *Bundle) {
+			b.Files["cert.pem"] = botBundle.Files["cert.pem"]
+			b.Files["key.pem"] = botBundle.Files["key.pem"]
+		}, now, "для роли \"bot\""},
+		"expired":     {func(b *Bundle) {}, now.Add(400 * 24 * time.Hour), "истёк"},
+		"missing key": {func(b *Bundle) { delete(b.Files, "key.pem") }, now, "отсутствует key.pem"},
+		"leaf as CA":  {func(b *Bundle) { b.Files[CAFile] = b.Files["cert.pem"] }, now, "не является сертификатом CA"},
 	}
 	for name, c := range cases {
 		b := roundTrip(t, good)
@@ -183,6 +256,8 @@ func TestDecodeRejects(t *testing.T) {
 		"no manifest":  tarGz(t, map[string]string{"ca.pem": "x"}),
 		"traversal":    tarGz(t, map[string]string{manifestName: manifest, "../../etc/passwd": "x"}),
 		"foreign file": tarGz(t, map[string]string{manifestName: manifest, "revoked.json": "{}"}),
+		"wrong server": tarGz(t, map[string]string{manifestName: `{"version":1,"role":"core"}`, "server/cert.pem": "x"}),
+		"wrong watch":  tarGz(t, map[string]string{manifestName: `{"version":1,"role":"monitor"}`, "watch/key.pem": "x"}),
 		"new format":   tarGz(t, map[string]string{manifestName: `{"version":2,"role":"panel"}`}),
 	}
 	for name, data := range cases {

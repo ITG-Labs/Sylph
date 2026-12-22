@@ -33,6 +33,20 @@ func TestMonitorIsKnownRole(t *testing.T) {
 	}
 }
 
+func TestMonitorIdentity(t *testing.T) {
+	ca := mustCA(t)
+	watch, err := ca.Issue("core-watch", ClientUsage, RoleCoreWatch, testNow, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if role, ok := RoleOf(watch.Cert); !ok || role != "core-watch" {
+		t.Fatalf("watch role = %q, %v", role, ok)
+	}
+	if IsKnownRole("collector") {
+		t.Fatal("collector must not be a Sylph role")
+	}
+}
+
 func TestIssueClientCertRequiresKnownRole(t *testing.T) {
 	ca := mustCA(t)
 	if _, err := ca.Issue("bot", ClientUsage, "", testNow, time.Hour); err == nil {

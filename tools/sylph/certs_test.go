@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/x509"
 	"io"
 	"os"
 	"path/filepath"
@@ -28,6 +30,102 @@ func newCA(t *testing.T, issued time.Time) string {
 func runCerts(t *testing.T, args ...string) error {
 	t.Helper()
 	return cmdCerts(context.Background(), &ui.UI{Out: io.Discard}, args)
+}
+
+func TestMonitorExtras(t *testing.T) {
+	for _, tc := range []struct {
+		role, extra, base string
+		baseLeaves        int
+	}{
+		{"monitor", "server/", "", 1},
+		{"core", "watch/", "core/", 2},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			ca := newCA(t, time.Now())
+			out := t.TempDir()
+			load := func(flags ...string) *bundle.Bundle {
+				t.Helper()
+				args := []string{"bundle", tc.role, "--ca", ca, "--file", "--out", out}
+				if err := runCerts(t, append(args, flags...)...); err != nil {
+					t.Fatal(err)
+				}
+				b, err := bundle.Load(filepath.Join(out, tc.role+bundle.Ext))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := b.Verify(tc.role, role.DefaultCoreName, b.Manifest.Created); err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			old := load()
+			if old.Manifest.Version != 1 || len(old.Files) != 1+2*tc.baseLeaves {
+				t.Fatalf("unexpected default V1 bundle: %+v, %d files", old.Manifest, len(old.Files))
+			}
+			b := load("--monitoring")
+			if !bytes.Equal(old.Files[tc.base+"key.pem"], b.Files[tc.base+"key.pem"]) ||
+				bytes.Equal(b.Files[tc.extra+"key.pem"], b.Files[tc.base+"key.pem"]) {
+				t.Fatal("expected a dedicated key and unchanged base key")
+			}
+			cert, err := mtls.ParseCertPEM(b.Files[tc.extra+"cert.pem"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.role == "monitor" {
+				if len(cert.DNSNames) != 1 || cert.DNSNames[0] != "monitor.sylph.internal" ||
+					len(cert.ExtKeyUsage) != 1 || cert.ExtKeyUsage[0] != x509.ExtKeyUsageServerAuth || len(b.Files["revoked.json"]) == 0 {
+					t.Fatal("expected monitor server certificate and revocation list")
+				}
+			} else if r, ok := mtls.RoleOf(cert); !ok || r != "core-watch" || cert.Subject.CommonName != "core-watch" ||
+				len(cert.ExtKeyUsage) != 1 || cert.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth {
+				t.Fatal("expected core-watch client certificate")
+			}
+			if err := runCerts(t, "renew", tc.role, "--ca", ca); err != nil {
+				t.Fatal(err)
+			}
+			if len(load().Files) != len(old.Files) || !bytes.Equal(load("--monitoring").Files[tc.extra+"key.pem"], b.Files[tc.extra+"key.pem"]) {
+				t.Fatal("default mode included or rotated monitoring credentials")
+			}
+			var output bytes.Buffer
+			args := []string{"revoke", cert.Subject.CommonName, "--ca", ca, "--yes"}
+			if err := cmdCerts(t.Context(), &ui.UI{Out: &output}, args); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(output.String(), "certs renew "+tc.role+" --monitoring") {
+				t.Errorf("missing renewal hint: %s", output.String())
+			}
+			if tc.role == "core" && !strings.Contains(output.String(), "certs bundle monitor --monitoring") {
+				t.Errorf("missing watch revocation delivery hint: %s", output.String())
+			}
+			err = runCerts(t, "bundle", tc.role, "--ca", ca, "--monitoring", "--file", "--out", out)
+			if err == nil || !strings.Contains(err.Error(), "certs renew "+tc.role+" --monitoring") {
+				t.Fatalf("expected monitoring renewal hint, got %v", err)
+			}
+			if err := runCerts(t, "renew", tc.role, "--ca", ca, "--monitoring"); err != nil {
+				t.Fatal(err)
+			}
+			renewed := load("--monitoring")
+			if bytes.Equal(renewed.Files[tc.extra+"key.pem"], b.Files[tc.extra+"key.pem"]) ||
+				!bytes.Contains(renewed.Files["revoked.json"], []byte(cert.SerialNumber.String())) {
+				t.Fatal("missing replacement key or revoked serial")
+			}
+			dir := t.TempDir()
+			if _, err := writeCerts(dir, renewed); err != nil {
+				t.Fatal(err)
+			}
+			r, err := role.Get(tc.role)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if leaves, err := currentCerts(dir, r, role.DefaultCoreName, renewed.Manifest.Created); err != nil || len(leaves) != tc.baseLeaves+1 {
+				t.Fatalf("installed leaves = %+v, %v", leaves, err)
+			}
+		})
+	}
+	ca := newCA(t, time.Now())
+	if err := runCerts(t, "bundle", "panel", "--monitoring", "--ca", ca, "--file", "--out", t.TempDir()); err == nil {
+		t.Fatal("accepted --monitoring for panel")
+	}
 }
 
 func TestBundleRefusesRevokedLeafAndPointsToRenew(t *testing.T) {
