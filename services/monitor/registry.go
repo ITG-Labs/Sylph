@@ -29,6 +29,7 @@ type Registry struct {
 	dir  string
 	file *os.File
 	id   string
+	now  func() time.Time
 }
 
 const (
@@ -63,9 +64,9 @@ func OpenRegistry(ctx context.Context, dir string) (*Registry, error) {
 	fresh := errors.Is(err, os.ErrNotExist)
 	flags := os.O_RDONLY
 	if fresh {
-		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-			if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
-				return nil, errors.New("missing registry with existing SQLite sidecar")
+		for _, file := range []string{path + "-wal", path + "-shm", path + "-journal", filepath.Join(dir, issuerFile)} {
+			if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
+				return nil, errors.New("missing registry with existing state")
 			}
 		}
 		flags |= os.O_CREATE | os.O_EXCL
@@ -85,7 +86,7 @@ func OpenRegistry(ctx context.Context, dir string) (*Registry, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	reg := &Registry{db: db, dir: dir, file: file}
+	reg := &Registry{db: db, dir: dir, file: file, now: time.Now}
 	if err := reg.migrate(ctx, fresh); err != nil {
 		reg.Close()
 		return nil, fmt.Errorf("open registry: %w", err)
@@ -151,12 +152,16 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, schemaV1); err != nil {
 		return err
 	}
 	reg.id = uuid.NewString()
-	if _, err := tx.ExecContext(ctx, "INSERT INTO schema_version(id,version,state_version) VALUES (?,1,0)", reg.id); err != nil {
+	hash, err := createIssuer(reg.dir, reg.now())
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO schema_version(id,version,state_version,issuer_hash) VALUES (?,1,0,?)", reg.id, hash); err != nil {
 		return err
 	}
 	for _, stmt := range stateTriggers() {
@@ -181,7 +186,7 @@ func stateTriggers() map[string]string {
 const schemaV1 = `
 CREATE TABLE schema_version (
 	singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL,
-	version INTEGER NOT NULL, state_version INTEGER NOT NULL CHECK(state_version>=0)
+	version INTEGER NOT NULL, state_version INTEGER NOT NULL CHECK(state_version>=0), issuer_hash BLOB NOT NULL
 ) STRICT;
 CREATE TABLE hosts (
 	id TEXT PRIMARY KEY, name TEXT NOT NULL, location TEXT NOT NULL DEFAULT '',
@@ -204,6 +209,9 @@ CREATE TABLE credentials (
 	request_id TEXT REFERENCES requests(id), expires_at INTEGER NOT NULL, revoked_at INTEGER
 ) STRICT;
 CREATE INDEX credentials_host ON credentials(host_id, generation);
+CREATE UNIQUE INDEX credentials_request ON credentials(request_id);
+CREATE INDEX requests_host ON requests(host_id);
+CREATE INDEX requests_expiring ON requests(expires_at) WHERE token_hash IS NOT NULL OR secret_hash IS NOT NULL;
 CREATE TABLE audit (
 	id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL,
 	action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL
@@ -259,9 +267,14 @@ func (reg *Registry) Active(ctx context.Context, cert *x509.Certificate) (Identi
 		return Identity{}, err
 	}
 	id := Identity{HostID: cert.Subject.CommonName, Serial: cert.SerialNumber.String()}
-	err := reg.db.QueryRowContext(ctx, `SELECT c.generation FROM credentials c JOIN hosts h ON h.id=c.host_id
+	var supersedes bool
+	err := reg.db.QueryRowContext(ctx, `SELECT c.generation, EXISTS(
+		SELECT 1 FROM credentials old WHERE old.host_id=c.host_id AND old.generation=c.generation
+		AND old.expires_at<c.expires_at AND old.revoked_at IS NULL)
+		FROM credentials c JOIN hosts h ON h.id=c.host_id
 		WHERE c.serial=? AND c.host_id=? AND c.cert_der=? AND c.revoked_at IS NULL AND c.expires_at>?
-		AND h.status='active' AND h.generation=c.generation`, id.Serial, id.HostID, cert.Raw, time.Now().Unix()).Scan(&id.Generation)
+		AND (c.request_id IS NULL OR EXISTS (SELECT 1 FROM requests r WHERE r.id=c.request_id AND r.status='issued'))
+		AND h.status='active' AND h.generation=c.generation`, id.Serial, id.HostID, cert.Raw, reg.now().Unix()).Scan(&id.Generation, &supersedes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Identity{}, errInactive
 	}
@@ -270,6 +283,13 @@ func (reg *Registry) Active(ctx context.Context, cert *x509.Certificate) (Identi
 	}
 	if cert.Subject.SerialNumber != strconv.FormatUint(id.Generation, 10) {
 		return Identity{}, errInactive
+	}
+	if supersedes {
+		if _, err := reg.db.ExecContext(ctx, `UPDATE credentials SET revoked_at=?
+			WHERE host_id=? AND generation=? AND expires_at<? AND revoked_at IS NULL`,
+			reg.now().Unix(), id.HostID, id.Generation, cert.NotAfter.Unix()); err != nil {
+			return Identity{}, err
+		}
 	}
 	return id, nil
 }

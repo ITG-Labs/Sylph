@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/ITG-Labs/sylph/pkg/mtls"
 )
@@ -22,11 +24,73 @@ type API struct {
 	server      tls.Certificate
 	sylphCA     *x509.Certificate
 	collectorCA *x509.Certificate
+	issuer      *mtls.CA
 	revokedPath string
 	handlers    map[string]http.HandlerFunc
+	limits      enrollmentLimits
+	mu          sync.Mutex
+	channels    map[net.Conn]string
+	requests    map[*http.Request]context.CancelFunc
 }
 
 type identityKey struct{}
+type connKey struct{}
+
+func (api *API) ConnContext(ctx context.Context, conn net.Conn) context.Context {
+	return context.WithValue(ctx, connKey{}, conn)
+}
+
+func (api *API) ConnState(conn net.Conn, state http.ConnState) {
+	if state == http.StateClosed || state == http.StateHijacked {
+		api.mu.Lock()
+		delete(api.channels, conn)
+		api.mu.Unlock()
+	}
+}
+
+func (api *API) CloseCollectors() {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	api.disconnect("")
+}
+
+func (api *API) disconnect(host string) {
+	for conn, id := range api.channels {
+		if host == "" || id == host {
+			delete(api.channels, conn)
+			if tlsConn, ok := conn.(*tls.Conn); ok {
+				conn = tlsConn.NetConn()
+			}
+			conn.Close()
+		}
+	}
+	for r, cancel := range api.requests {
+		if host == "" || r.Context().Value(identityKey{}).(Identity).HostID == host {
+			cancel()
+		}
+	}
+}
+
+func (api *API) collectorRequest(r *http.Request) (*http.Request, func(), int) {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	id, status := api.authorize(r, collector)
+	if status != 0 {
+		return nil, nil, status
+	}
+	if conn, ok := r.Context().Value(connKey{}).(net.Conn); ok {
+		api.channels[conn] = id.HostID
+	}
+	ctx, cancel := context.WithCancel(context.WithValue(r.Context(), identityKey{}, id))
+	r = r.WithContext(ctx)
+	api.requests[r] = cancel
+	return r, func() {
+		cancel()
+		api.mu.Lock()
+		delete(api.requests, r)
+		api.mu.Unlock()
+	}, 0
+}
 
 func NewAPI(reg *Registry, cfg *Config) (*API, error) {
 	if cfg == nil || !cfg.Extended {
@@ -50,7 +114,8 @@ func NewAPI(reg *Registry, cfg *Config) (*API, error) {
 	}
 	api := &API{
 		reg: reg, server: server, sylphCA: ca, revokedPath: filepath.Join(dir, "revoked.json"),
-		handlers: make(map[string]http.HandlerFunc),
+		handlers: make(map[string]http.HandlerFunc), channels: make(map[net.Conn]string),
+		requests: make(map[*http.Request]context.CancelFunc),
 	}
 	list, err := api.revocations()
 	if err != nil {
@@ -59,9 +124,19 @@ func NewAPI(reg *Registry, cfg *Config) (*API, error) {
 	if list.IsRevoked(server.Leaf) {
 		return nil, errors.New("revoked Monitor server certificate")
 	}
+	api.issuer, err = loadIssuer(reg, ca)
+	if err != nil {
+		return nil, err
+	}
+	api.collectorCA = api.issuer.Cert
+	for pattern, route := range enrollmentRoutes {
+		api.handlers[pattern] = func(w http.ResponseWriter, r *http.Request) {
+			api.serveEnrollment(w, r, route.action)
+		}
+	}
 	api.handlers["GET /v1/ca"] = func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/x-pem-file")
-		w.Write(mtls.EncodeCertPEM(ca))
+		_, _ = w.Write(mtls.EncodeCertPEM(ca))
 	}
 	return api, nil
 }
@@ -105,39 +180,56 @@ const (
 	collector  = "collector"
 )
 
+var enrollmentRoutes = map[string]struct{ role, action string }{
+	"POST /v1/admin/hosts":                 {mtls.RolePanel, "create"},
+	"POST /v1/admin/hosts/{id}/enroll":     {mtls.RolePanel, "enroll"},
+	"POST /v1/admin/hosts/{id}/revoke":     {mtls.RolePanel, "revoke"},
+	"GET /v1/admin/requests/{id}":          {mtls.RolePanel, "request"},
+	"POST /v1/admin/requests/{id}/approve": {mtls.RolePanel, "approve"},
+	"POST /v1/admin/requests/{id}/reject":  {mtls.RolePanel, "reject"},
+	"POST /v1/enroll/claim":                {enrollment, "claim"},
+	"POST /v1/enroll/poll":                 {enrollment, "poll"},
+	"POST /v1/collector/renew":             {collector, "renew"},
+}
+
 func (api *API) Handler() http.Handler {
 	mux := http.NewServeMux()
 	routes := map[string]string{
-		"GET /v1/ca":                           publicCA,
-		"POST /v1/enroll/claim":                enrollment,
-		"POST /v1/enroll/poll":                 enrollment,
-		"GET /v1/watch/status":                 mtls.RoleCoreWatch,
-		"POST /v1/collector/renew":             collector,
-		"POST /v1/collector/metrics":           collector,
-		"POST /v1/collector/logs":              collector,
-		"GET /v1/admin/overview":               mtls.RolePanel,
-		"GET /v1/admin/hosts":                  mtls.RolePanel,
-		"POST /v1/admin/hosts":                 mtls.RolePanel,
-		"POST /v1/admin/hosts/{id}/enroll":     mtls.RolePanel,
-		"POST /v1/admin/hosts/{id}/revoke":     mtls.RolePanel,
-		"GET /v1/admin/requests/{id}":          mtls.RolePanel,
-		"POST /v1/admin/requests/{id}/approve": mtls.RolePanel,
-		"POST /v1/admin/requests/{id}/reject":  mtls.RolePanel,
+		"GET /v1/ca":                 publicCA,
+		"GET /v1/watch/status":       mtls.RoleCoreWatch,
+		"POST /v1/collector/metrics": collector,
+		"POST /v1/collector/logs":    collector,
+		"GET /v1/admin/overview":     mtls.RolePanel,
+		"GET /v1/admin/hosts":        mtls.RolePanel,
+	}
+	for pattern, route := range enrollmentRoutes {
+		routes[pattern] = route.role
 	}
 	for pattern, role := range routes {
 		handler := api.handlers[pattern]
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			id, status := api.authorize(r, role)
+			w.Header().Set("Cache-Control", "no-store")
+			var status int
+			if role == collector {
+				req, done, code := api.collectorRequest(r)
+				status = code
+				if code == 0 {
+					defer done()
+					r = req
+				}
+			} else {
+				_, status = api.authorize(r, role)
+			}
 			if status != 0 {
-				http.Error(w, http.StatusText(status), status)
+				if route, ok := enrollmentRoutes[pattern]; ok && status != http.StatusServiceUnavailable {
+					api.reg.auditDenial(r.Context(), "unknown", route.action)
+				}
+				writeAPIError(w, status, "")
 				return
 			}
 			if handler == nil {
 				http.NotFound(w, r)
 				return
-			}
-			if role == collector {
-				r = r.WithContext(context.WithValue(r.Context(), identityKey{}, id))
 			}
 			handler(w, r)
 		})
@@ -179,7 +271,11 @@ func (api *API) authorize(r *http.Request, role string) (Identity, int) {
 	if cert.IsCA || cert.SerialNumber.Sign() <= 0 || len(cert.ExtKeyUsage) != 1 || cert.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth {
 		return Identity{}, http.StatusForbidden
 	}
-	if _, err := cert.Verify(x509.VerifyOptions{Roots: rootPool(root), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+	opts := x509.VerifyOptions{Roots: rootPool(root), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	if role == collector {
+		opts.CurrentTime = api.reg.now()
+	}
+	if _, err := cert.Verify(opts); err != nil {
 		return Identity{}, http.StatusForbidden
 	}
 	if role == collector {

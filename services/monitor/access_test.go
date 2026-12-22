@@ -165,7 +165,7 @@ func TestMonitorTrust(t *testing.T) {
 	check("watch", watch, "GET", status, 204, false)
 	check("panel watch", panel, "GET", status, 403, false)
 	check("panel", panel, "GET", admin, 204, false)
-	check("unimplemented", panel, "POST", admin, 404, false)
+	check("unimplemented", panel, "GET", "/v1/admin/overview", 404, false)
 	check("panel collector", panel, "POST", metrics, 403, false)
 	check("unknown serial", testLeaf(t, collectors, testHostID, "collector", "3", client, now), "POST", metrics, 403, false)
 	check("active", collector, "POST", metrics, 204, false)
