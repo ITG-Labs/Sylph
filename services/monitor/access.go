@@ -27,6 +27,7 @@ type API struct {
 	issuer      *mtls.CA
 	revokedPath string
 	handlers    map[string]http.HandlerFunc
+	sink        Sink
 	limits      enrollmentLimits
 	mu          sync.Mutex
 	channels    map[net.Conn]string
@@ -129,6 +130,8 @@ func NewAPI(reg *Registry, cfg *Config) (*API, error) {
 		return nil, err
 	}
 	api.collectorCA = api.issuer.Cert
+	api.handlers["POST /v1/collector/metrics"] = api.serveIngest
+	api.handlers["POST /v1/collector/logs"] = api.serveIngest
 	for pattern, route := range enrollmentRoutes {
 		api.handlers[pattern] = func(w http.ResponseWriter, r *http.Request) {
 			api.serveEnrollment(w, r, route.action)

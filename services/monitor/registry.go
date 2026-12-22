@@ -26,12 +26,14 @@ type Identity struct {
 }
 
 type Registry struct {
-	db   *sql.DB
-	dir  string
-	file *os.File
-	lock *os.File
-	id   string
-	now  func() time.Time
+	db      *sql.DB
+	dir     string
+	file    *os.File
+	lock    *os.File
+	id      string
+	now     func() time.Time
+	metrics ingestLimits
+	logs    ingestLimits
 }
 
 const (
@@ -203,10 +205,10 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 		}
 		var tables int
 		if err := reg.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema
-			WHERE type='table' AND name IN ('hosts','bindings','requests','credentials','audit','recovery_events')`).Scan(&tables); err != nil {
+			WHERE type='table' AND name IN ('hosts','bindings','requests','credentials','audit','recovery_events','receipts','collector_live')`).Scan(&tables); err != nil {
 			return err
 		}
-		if tables != 6 {
+		if tables != 8 {
 			return errors.New("incomplete registry schema")
 		}
 		triggers := stateTriggers()
@@ -264,9 +266,10 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 
 func stateTriggers() map[string]string {
 	triggers := make(map[string]string)
-	for _, table := range []string{"hosts", "bindings", "requests", "credentials", "audit", "recovery_events"} {
+	for _, table := range []string{"hosts", "bindings", "requests", "credentials", "audit", "recovery_events", "receipts", "collector_live"} {
 		update := "state_version=state_version+1"
-		if table != "audit" && table != "recovery_events" {
+		switch table {
+		case "hosts", "bindings", "requests", "credentials":
 			update += ",trust_version=state_version+1"
 		}
 		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
@@ -314,6 +317,16 @@ CREATE TABLE audit (
 ) STRICT;
 CREATE TABLE recovery_events (
 	id TEXT PRIMARY KEY, at INTEGER NOT NULL, hosts INTEGER NOT NULL, delivered_at INTEGER
+) STRICT;
+CREATE TABLE receipts (
+	host_id TEXT NOT NULL REFERENCES hosts(id), generation INTEGER NOT NULL,
+	stream TEXT NOT NULL, id TEXT NOT NULL, digest BLOB NOT NULL,
+	expires_at INTEGER NOT NULL, committed_at INTEGER,
+	PRIMARY KEY(host_id,generation,stream,id)
+) STRICT;
+CREATE INDEX receipts_expiry ON receipts(expires_at);
+CREATE TABLE collector_live (
+	host_id TEXT PRIMARY KEY REFERENCES hosts(id), generation INTEGER NOT NULL, state BLOB NOT NULL
 ) STRICT;`
 
 func (reg *Registry) check(ctx context.Context) error {
