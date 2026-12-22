@@ -69,8 +69,10 @@ func (s *Store) ListServices(ctx context.Context) ([]model.ServiceInfo, error) {
 		if seen != nil {
 			si.LastSeen = seen.UTC()
 		}
-		if si.LastRequestAt != nil {
-			*si.LastRequestAt = si.LastRequestAt.UTC()
+		for _, at := range []*time.Time{si.CertNotAfter, si.TelegramConflictAt, si.LastRequestAt} {
+			if at != nil {
+				*at = at.UTC()
+			}
 		}
 		out = append(out, si)
 	}

@@ -111,6 +111,12 @@ func TestServiceHeartbeatUpsertListForget(t *testing.T) {
 	if a.Version != "1.1.0" || a.UptimeSec != 70 || a.TelegramConflictAt == nil || !a.TelegramConflictAt.Equal(conflict) || !a.CreatedAt.Equal(b.CreatedAt) || a.LastSeen.Before(b.LastSeen) {
 		t.Fatalf("again = %+v (was %+v)", a, b)
 	}
+	if a.CertNotAfter == nil || !a.CertNotAfter.Equal(exp) || a.CertNotAfter.Location() != time.UTC {
+		t.Errorf("cert_not_after = %v, want %v in UTC", a.CertNotAfter, exp)
+	}
+	if a.TelegramConflictAt.Location() != time.UTC {
+		t.Errorf("telegram_conflict_at = %v, want %v in UTC", a.TelegramConflictAt, conflict)
+	}
 	if err := s.DeleteService(ctx, "bot"); err != nil {
 		t.Fatal(err)
 	}
