@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
@@ -279,5 +280,92 @@ func TestQueryBoundsConcurrency(t *testing.T) {
 		if code := <-done; code != 200 {
 			t.Errorf("admitted read failed: %d", code)
 		}
+	}
+}
+
+func TestQueryBoundsSharedReadLimit(t *testing.T) {
+	for _, stream := range []string{"metrics", "logs"} {
+		t.Run(stream, func(t *testing.T) {
+			f := setupEnrollment(t)
+			_, id := f.enroll(t, "")
+			ctx, cancel := context.WithCancel(t.Context())
+			var inserted atomic.Bool
+			confirm := make(chan struct{}, 1)
+			start := make(chan struct{}, 4)
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/metrics":
+					stats := healthyStats
+					if inserted.Load() {
+						stats = strings.ReplaceAll(stats, `vm_rows_inserted_total{type="vmimport"} 0`, `vm_rows_inserted_total{type="vmimport"} 100`)
+						stats = strings.ReplaceAll(stats, `vl_rows_ingested_total{type="jsonline"} 0`, `vl_rows_ingested_total{type="jsonline"} 100`)
+					}
+					fmt.Fprint(w, stats)
+					return
+				case "/api/v1/import", "/insert/jsonline":
+					inserted.Store(true)
+					if r.URL.Path == "/api/v1/import" {
+						w.WriteHeader(204)
+					}
+					return
+				}
+				if r.URL.Path == "/api/v1/export" || strings.Contains(r.FormValue("query"), "id:in(") {
+					confirm <- struct{}{}
+					<-r.Context().Done()
+					return
+				}
+				start <- struct{}{}
+				<-release
+				if r.URL.Path == "/api/v1/query_range" {
+					fmt.Fprint(w, `{"status":"success","data":{"resultType":"matrix","result":[]}}`)
+				}
+			}))
+			defer server.Close()
+			var wg sync.WaitGroup
+			defer wg.Wait()
+			defer cancel()
+			defer close(release)
+			v, err := NewVictoria(f.api.reg, server.URL, server.URL)
+			recoveryOK(t, err)
+			f.api.SetSink(v)
+			b, path, other := testMetrics(f.now), "series?metric=cpu_percent", "logs"
+			if stream == "logs" {
+				b, path, other = testLogs(f.now), "logs?", "metrics"
+			}
+			write := make(chan error, 1)
+			wg.Go(func() { write <- v.Write(ctx, id, b) })
+			select {
+			case <-confirm:
+			case <-time.After(3 * time.Second):
+				t.Fatal("confirmation not started")
+			}
+			done := make(chan int, 4)
+			for i := range 4 {
+				wg.Go(func() { done <- historyRequest(f, f.panel, path, id.HostID).Code })
+				select {
+				case <-start:
+					if i == 3 {
+						t.Fatal("five simultaneous reads including confirmation")
+					}
+				case code := <-done:
+					if code != 429 || i != 3 {
+						t.Fatalf("request %d: unexpected %d", i, code)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("admin read blocked")
+				}
+			}
+			if _, err := v.Health(t.Context(), stream); err == nil {
+				t.Fatal("fifth health read")
+			}
+			if _, err := v.Health(t.Context(), other); err != nil {
+				t.Fatal("other store blocked", err)
+			}
+			cancel()
+			if <-write == nil {
+				t.Fatal("cancelled write acknowledged")
+			}
+		})
 	}
 }

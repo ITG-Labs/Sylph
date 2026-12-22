@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -9,9 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -320,7 +323,7 @@ func TestQueryBoundsStorageHealth(t *testing.T) {
 					stats := tc.stats
 					if tc.name == "ignored rows" && imports.Load() > 0 {
 						stats = strings.ReplaceAll(stats, `timestamp"} 0`, `timestamp"} 1`)
-						stats = strings.ReplaceAll(stats, `type="vmimport"} 0`, `type="vmimport"} 5`)
+						stats = strings.ReplaceAll(stats, `vm_rows_inserted_total{type="vmimport"} 0`, `vm_rows_inserted_total{type="vmimport"} 100`)
 					}
 					fmt.Fprint(w, stats)
 					return
@@ -464,4 +467,161 @@ func TestQueryBoundsConfirmationContents(t *testing.T) {
 	if ok {
 		t.Fatal("confirmed same ID with different content")
 	}
+}
+
+type storeTransport func(*http.Request) (*http.Response, error)
+
+func (fn storeTransport) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func TestVictoriaRoundTripEvents(t *testing.T) {
+	run := storageProject(t)
+	f := setupEnrollment(t)
+	_, id := f.enroll(t, "")
+	_, other := f.enroll(t, "")
+	v, err := NewVictoria(f.api.reg, storageAddress(t, run, "vm", "8428"), storageAddress(t, run, "vl", "9428"))
+	recoveryOK(t, err)
+	waitStorage(t, func() bool { _, err := v.Health(t.Context(), "metrics"); return err == nil })
+	at := f.now.Add(-4 * time.Hour)
+	b := testMetrics(at)
+	b.Samples = nil
+	b.Events = []telemetry.Event{{ID: "first", Kind: "start", Container: "prod.core.1", At: at}}
+	recoveryOK(t, v.Write(t.Context(), id, b))
+	t.Run("different_id_same_millisecond", func(t *testing.T) {
+		tr := v.metrics.client.Transport
+		defer func() { v.metrics.client.Transport = tr }()
+		var exports atomic.Int32
+		v.metrics.client.Transport = storeTransport(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/api/v1/import":
+				data, err := io.ReadAll(r.Body)
+				r.Body.Close()
+				if err != nil {
+					return nil, err
+				}
+				if bytes.Contains(data, []byte("second")) {
+					t.Error("event ID leaked into labels")
+				}
+				r = r.Clone(r.Context())
+				r.Body = io.NopCloser(bytes.NewReader(bytes.ReplaceAll(data, []byte(id.HostID), []byte(other.HostID))))
+			case "/api/v1/export":
+				exports.Add(1)
+			}
+			return tr.RoundTrip(r)
+		})
+		b.ID = "another-batch"
+		b.Events[0].ID = "second"
+		b.Events[0].At = at.Add(time.Microsecond)
+		ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
+		defer cancel()
+		if err := v.Write(ctx, id, b); err == nil {
+			t.Fatal("prior event confirmed the missing event")
+		}
+		if exports.Load() < 1 {
+			t.Fatal("did not verify stored event")
+		}
+	})
+	t.Run("historical_events_on_dense_host", func(t *testing.T) {
+		var seed bytes.Buffer
+		enc := json.NewEncoder(&seed)
+		times := make([]int64, 20)
+		values := make([]int, 20)
+		b.Events = nil
+		for i := range times {
+			ts := at.Add(time.Duration(i+1) * 10 * time.Second)
+			times[i] = ts.UnixMilli()
+			values[i] = i
+			b.Events = append(b.Events, telemetry.Event{ID: fmt.Sprint("delayed", i), Kind: "oom", Container: "prod.core.1", At: ts})
+		}
+		for i := range 4096 {
+			recoveryOK(t, enc.Encode(map[string]any{"metric": map[string]string{"__name__": "container_memory_bytes", "host_id": id.HostID, "container": fmt.Sprintf("prod.core.%d", i)}, "values": values, "timestamps": times}))
+		}
+		response, err := v.metrics.request(t.Context(), "/api/v1/import", &seed, 204)
+		recoveryOK(t, err)
+		response.Close()
+		waitStorage(t, func() bool {
+			params := url.Values{"match[]": {`container_memory_bytes{host_id="` + id.HostID + `",_read_slot!="` + lookupSlot() + `"}`}}
+			data, err := v.metrics.get(t.Context(), "/api/v1/export?"+params.Encode(), 4<<20)
+			recoveryOK(t, err)
+			return bytes.Count(data, []byte("container_memory_bytes")) >= 4096
+		})
+		b.ID = "delayed-events"
+		b.At = f.now
+		b.Events = append(b.Events, telemetry.Event{ID: "also-delayed", Kind: "oom", Container: "prod.core.1", At: b.Events[0].At})
+		recoveryOK(t, v.Write(t.Context(), id, b))
+	})
+	t.Run("full_sample_batch", func(t *testing.T) {
+		full := testMetrics(at.Add(-time.Hour))
+		full.Samples = nil
+		for i := range telemetry.MaxSamples {
+			full.Samples = append(full.Samples, telemetry.Sample{Metric: "container_memory_bytes", Container: fmt.Sprintf("prod.core.%04d", i), Value: float64(i)})
+		}
+		recoveryOK(t, v.Write(t.Context(), id, full))
+	})
+	t.Run("eight_writers_share_four_reads", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		tr := v.metrics.client.Transport
+		defer func() { v.metrics.client.Transport = tr }()
+		var active, peak atomic.Int32
+		start := make(chan struct{}, 8)
+		release := make(chan struct{})
+		resume := sync.OnceFunc(func() { close(release) })
+		v.metrics.client.Transport = storeTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/metrics" || r.URL.Path == "/api/v1/export" {
+				n := active.Add(1)
+				defer active.Add(-1)
+				for old := peak.Load(); n > old; old = peak.Load() {
+					if peak.CompareAndSwap(old, n) {
+						break
+					}
+				}
+			}
+			if r.URL.Path == "/api/v1/export" {
+				select {
+				case <-release:
+				default:
+					start <- struct{}{}
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+			}
+			return tr.RoundTrip(r)
+		})
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		defer cancel()
+		defer resume()
+		results := make(chan error, 8)
+		for i := range 8 {
+			wg.Go(func() {
+				b := testMetrics(at.Add(time.Duration(i+1) * -time.Minute))
+				b.Events = nil
+				results <- v.Write(ctx, id, b)
+			})
+		}
+		for range 4 {
+			select {
+			case err := <-results:
+				t.Fatalf("writer failed before readback: %v", err)
+			case <-start:
+			case <-ctx.Done():
+				t.Fatal("not enough concurrent reads")
+			}
+		}
+		if _, err := v.Health(ctx, "metrics"); err != errBusy {
+			t.Fatalf("fifth read: %v", err)
+		}
+		if _, err := v.Health(ctx, "logs"); err != nil {
+			t.Fatalf("other store: %v", err)
+		}
+		resume()
+		for range 8 {
+			recoveryOK(t, <-results)
+		}
+		if peak.Load() != 4 {
+			t.Fatalf("peak=%d", peak.Load())
+		}
+	})
 }

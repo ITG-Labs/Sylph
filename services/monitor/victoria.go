@@ -3,12 +3,17 @@ package monitor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,7 +54,7 @@ func NewVictoria(reg *Registry, metricsURL, logsURL string) (*Victoria, error) {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
 		return &victoriaStore{base: u.Scheme + "://" + u.Host, prefix: prefix, client: client,
-			reads: make(chan struct{}, 4), writes: make(chan struct{}, 4)}, nil
+			reads: make(chan struct{}, 4), writes: make(chan struct{}, 8)}, nil
 	}
 	vm, err := newStore(metricsURL, "vm")
 	if err != nil {
@@ -188,6 +193,17 @@ func (s *victoriaStore) health(ctx context.Context) (StorageHealth, error) {
 	return h, nil
 }
 
+func writeRead[T any](ctx context.Context, s *victoriaStore, read func(context.Context) (T, error)) (T, error) {
+	select {
+	case s.reads <- struct{}{}:
+		defer func() { <-s.reads }()
+		return read(ctx)
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
+}
+
 func insertRows[T metricRow | logRow](ctx context.Context, s *victoriaStore, rows []T, confirm func(context.Context, []T) (bool, error)) error {
 	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
 	defer cancel()
@@ -203,7 +219,7 @@ func insertRows[T metricRow | logRow](ctx context.Context, s *victoriaStore, row
 			return err
 		}
 	}
-	before, err := s.health(ctx)
+	before, err := writeRead(ctx, s, s.health)
 	if err != nil {
 		return err
 	}
@@ -226,7 +242,7 @@ func insertRows[T metricRow | logRow](ctx context.Context, s *victoriaStore, row
 		return ctx.Err()
 	case <-time.After(metricsCacheTTL + 50*time.Millisecond):
 	}
-	after, err := s.health(ctx)
+	after, err := writeRead(ctx, s, s.health)
 	if err != nil {
 		return err
 	}
@@ -234,7 +250,7 @@ func insertRows[T metricRow | logRow](ctx context.Context, s *victoriaStore, row
 		return errStorage
 	}
 	for {
-		ok, err := confirm(ctx, rows)
+		ok, err := writeRead(ctx, s, func(ctx context.Context) (bool, error) { return confirm(ctx, rows) })
 		if err != nil {
 			return err
 		}
@@ -266,15 +282,68 @@ func lookupSlot() string {
 type sampleKey struct {
 	labels string
 	at     int64
+	value  float64
 }
 
-type expectedSample struct {
-	value float64
-	count int
+func metricMatches(rows []metricRow) []string {
+	groups := make(map[string][]string)
+	slot := lookupSlot()
+	for _, row := range rows {
+		m := row.Metric
+		var selector strings.Builder
+		selector.WriteString(m["__name__"])
+		selector.WriteString(`{_read_slot!="` + slot + `"`)
+		dimension := "container"
+		if m["container"] == "" && m["device"] != "" {
+			dimension = "device"
+		}
+		for _, k := range []string{"host_id", "probe_id", "container", "device", "state", "health", "source", "status", "renewal"} {
+			if k != dimension && (m[k] != "" || strings.HasPrefix(m["__name__"], "event_") && k != "probe_id") {
+				selector.WriteString("," + k + "=" + strconv.Quote(m[k]))
+			}
+		}
+		selector.WriteString("," + dimension + "=~")
+		prefix := selector.String()
+		groups[prefix] = append(groups[prefix], regexp.QuoteMeta(m[dimension]))
+	}
+	var matches []string
+	for prefix, names := range groups {
+		slices.Sort(names)
+		for chunk := range slices.Chunk(slices.Compact(names), 64) {
+			matches = append(matches, prefix+strconv.Quote(strings.Join(chunk, "|"))+"}")
+		}
+	}
+	return matches
 }
 
-func sameMetricValue(got, want float64) bool {
-	return got == want || math.Trunc(want) != want && math.Abs(got-want) <= want*1e-11
+func matchExport(data []byte, want map[sampleKey]int, fractional map[sampleKey]float64) error {
+	for line := range bytes.Lines(data) {
+		var raw struct {
+			Metric     map[string]string `json:"metric"`
+			Values     []float64         `json:"values"`
+			Timestamps []int64           `json:"timestamps"`
+		}
+		if json.Unmarshal(line, &raw) != nil || len(raw.Values) != len(raw.Timestamps) {
+			return errStorage
+		}
+		labels, _ := json.Marshal(raw.Metric)
+		for i, t := range raw.Timestamps {
+			k := sampleKey{labels: string(labels), at: t}
+			got := raw.Values[i]
+			if value, ok := fractional[k]; ok && math.Abs(got-value) <= value*1e-11 {
+				got = value
+			}
+			k.value = got
+			switch want[k] {
+			case 0:
+			case 1:
+				delete(want, k)
+			default:
+				want[k]--
+			}
+		}
+	}
+	return nil
 }
 
 func (s *victoriaStore) confirmMetrics(ctx context.Context, rows []metricRow) (bool, error) {
@@ -283,49 +352,38 @@ func (s *victoriaStore) confirmMetrics(ctx context.Context, rows []metricRow) (b
 		second := row.Timestamps[0] / 1000
 		windows[second] = append(windows[second], row)
 	}
-	budget := int64(8 << 20)
 	for _, group := range windows {
 		from, to := group[0].Timestamps[0], group[0].Timestamps[0]
-		want := make(map[sampleKey]expectedSample, len(group))
+		want := make(map[sampleKey]int, len(group))
+		fractional := make(map[sampleKey]float64)
 		for _, row := range group {
 			t := row.Timestamps[0]
 			from, to = min(from, t), max(to, t)
 			key, _ := json.Marshal(row.Metric)
-			k := sampleKey{string(key), t}
-			want[k] = expectedSample{row.Values[0], want[k].count + 1}
-		}
-		scope := "host_id"
-		if group[0].Metric[scope] == "" {
-			scope = "probe_id"
-		}
-		match := "{" + scope + "=" + strconv.Quote(group[0].Metric[scope]) + `,_read_slot!="` + lookupSlot() + `"}`
-		params := url.Values{"match[]": {match}, "start": {time.UnixMilli(from).UTC().Format(time.RFC3339Nano)}, "end": {time.UnixMilli(to).UTC().Format(time.RFC3339Nano)}}
-		data, err := s.get(ctx, "/api/v1/export?"+params.Encode(), budget)
-		if err != nil {
-			return false, err
-		}
-		budget -= int64(len(data))
-		for line := range bytes.Lines(data) {
-			var raw struct {
-				Metric     map[string]string `json:"metric"`
-				Values     []float64         `json:"values"`
-				Timestamps []int64           `json:"timestamps"`
+			k := sampleKey{labels: string(key), at: t}
+			value := row.Values[0]
+			if math.Trunc(value) != value {
+				fractional[k] = value
 			}
-			if json.Unmarshal(line, &raw) != nil || len(raw.Values) != len(raw.Timestamps) {
-				return false, errStorage
+			k.value = value
+			want[k]++
+		}
+		matches := metricMatches(group)
+		for len(matches) > 0 {
+			n, size := 0, 0
+			for n < len(matches) && n < 64 && (n == 0 || size+len(matches[n]) <= 16<<10) {
+				size += len(matches[n])
+				n++
 			}
-			key, _ := json.Marshal(raw.Metric)
-			for i, t := range raw.Timestamps {
-				k := sampleKey{string(key), t}
-				if need, ok := want[k]; ok && sameMetricValue(raw.Values[i], need.value) {
-					need.count--
-					if need.count == 0 {
-						delete(want, k)
-					} else {
-						want[k] = need
-					}
-				}
+			params := url.Values{"match[]": matches[:n], "start": {time.UnixMilli(from).UTC().Format(time.RFC3339Nano)}, "end": {time.UnixMilli(to).UTC().Format(time.RFC3339Nano)}}
+			data, err := s.get(ctx, "/api/v1/export?"+params.Encode(), 8<<20)
+			if err != nil {
+				return false, err
 			}
+			if err := matchExport(data, want, fractional); err != nil {
+				return false, err
+			}
+			matches = matches[n:]
 		}
 		if len(want) != 0 {
 			return false, nil
@@ -396,7 +454,7 @@ func (v *Victoria) Write(ctx context.Context, id Identity, b telemetry.Batch) er
 		}
 		return insertRows(ctx, v.logs, rows, v.confirmLogs)
 	}
-	rows := make([]metricRow, 0, len(b.Samples)+len(b.Events))
+	rows := make([]metricRow, 0, len(b.Samples)+4*len(b.Events))
 	for _, sample := range b.Samples {
 		labels := map[string]string{"__name__": sample.Metric, "host_id": id.HostID}
 		if sample.Container != "" {
@@ -418,6 +476,13 @@ func (v *Victoria) Write(ctx context.Context, id Identity, b telemetry.Batch) er
 			}
 		}
 		rows = append(rows, newMetric(labels, e.At, 1))
+		identity := maps.Clone(labels)
+		identity["__name__"] += "_identity"
+		digest := sha256.Sum256([]byte(e.ID))
+		for part := range 3 {
+			value := uint64(part)<<48 | binary.BigEndian.Uint64(digest[part*8:])>>16
+			rows = append(rows, newMetric(identity, e.At, float64(value)))
+		}
 	}
 	return insertRows(ctx, v.metrics, rows, v.metrics.confirmMetrics)
 }
