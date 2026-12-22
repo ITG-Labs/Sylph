@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log/slog"
 	"os"
@@ -29,6 +30,23 @@ func main() {
 func run(logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if len(os.Args) > 1 {
+		cmd := os.Args[1]
+		flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		dir := flags.String("dir", monitor.DefaultRegistryDir, "dedicated Monitor registry directory")
+		if err := flags.Parse(os.Args[2:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 1 || cmd != "backup" && cmd != "restore" {
+			return fmt.Errorf("usage: /sylph backup|restore [-dir /data/registry] FILE")
+		}
+		if cmd == "backup" {
+			fmt.Fprintln(os.Stderr, "Keep the backup private. A full disk rollback cannot be detected locally. Isolate Monitor and run offline restore before reconnecting; all Collectors must re-enroll.")
+			return monitor.Backup(ctx, *dir, flags.Arg(0))
+		}
+		fmt.Fprintln(os.Stderr, "Restoring replaces the Collector CA. All Collectors must re-enroll.")
+		return monitor.Restore(ctx, *dir, flags.Arg(0))
+	}
 	cfg, err := monitor.LoadConfig()
 	if err != nil {
 		return err

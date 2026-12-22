@@ -198,6 +198,10 @@ func TestMonitorTrust(t *testing.T) {
 	if err := os.WriteFile(revoked, []byte(`{"serials":[]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := reg.db.Exec(`INSERT INTO audit(at,actor,action,target,outcome)
+		VALUES(1,'admin','test',hex(zeroblob(8192)),'ok')`); err != nil {
+		t.Fatal(err)
+	}
 	var pageSize, pages int64
 	if err := reg.db.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
 		t.Fatal(err)

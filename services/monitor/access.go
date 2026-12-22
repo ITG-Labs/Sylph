@@ -254,7 +254,7 @@ func (api *API) authorize(r *http.Request, role string) (Identity, int) {
 	case publicCA:
 		return Identity{}, 0
 	case enrollment:
-		if api.reg.check(r.Context()) != nil {
+		if api.reg.Ready(r.Context()) != nil {
 			return Identity{}, http.StatusServiceUnavailable
 		}
 		return Identity{}, 0
@@ -300,7 +300,7 @@ func (api *API) authorize(r *http.Request, role string) (Identity, int) {
 	if list.IsRevoked(cert) {
 		return Identity{}, http.StatusForbidden
 	}
-	if role == mtls.RolePanel && api.reg.check(r.Context()) != nil {
+	if role == mtls.RolePanel && api.reg.Ready(r.Context()) != nil {
 		return Identity{}, http.StatusServiceUnavailable
 	}
 	return Identity{}, 0

@@ -96,7 +96,7 @@ func (reg *Registry) auditDenial(ctx context.Context, actor, action string) erro
 }
 
 func (reg *Registry) transition(ctx context.Context, actor, action string, target *string, change func(*sql.Tx, time.Time) error) error {
-	if err := reg.check(ctx); err != nil {
+	if err := reg.Ready(ctx); err != nil {
 		return err
 	}
 	if !validText(actor, 64) || *target != "" && uuid.Validate(*target) != nil {
@@ -105,27 +105,22 @@ func (reg *Registry) transition(ctx context.Context, actor, action string, targe
 		}
 		return errInvalidData
 	}
-	tx, err := reg.db.BeginTx(ctx, nil)
+	var result error
+	err := reg.writeTrust(ctx, func(tx *sql.Tx) error {
+		now := reg.now().UTC().Truncate(time.Second)
+		result = change(tx, now)
+		outcome := "ok"
+		switch result {
+		case nil:
+		case errGone, errMismatch, errInactive, errInvalidData, errInvalidCSR:
+			outcome = "denied"
+		default:
+			return result
+		}
+		_, err := tx.ExecContext(ctx, insertAudit, now.Unix(), actor, action, *target, outcome)
+		return err
+	})
 	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	now := reg.now().UTC().Truncate(time.Second)
-	result := change(tx, now)
-	outcome := "ok"
-	switch result {
-	case nil:
-	case errWaiting:
-		return result
-	case errGone, errMismatch, errInactive, errInvalidData, errInvalidCSR:
-		outcome = "denied"
-	default:
-		return result
-	}
-	if _, err := tx.ExecContext(ctx, insertAudit, now.Unix(), actor, action, *target, outcome); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
 		return err
 	}
 	return result

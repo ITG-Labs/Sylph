@@ -48,7 +48,15 @@ func createIssuer(dir string, now time.Time) ([]byte, error) {
 }
 
 func loadIssuer(reg *Registry, sylph *x509.Certificate) (*mtls.CA, error) {
-	ctx := context.Background()
+	return reg.readIssuer(context.Background(), sylph)
+}
+
+func (reg *Registry) Ready(ctx context.Context) error {
+	_, err := reg.readIssuer(ctx, nil)
+	return err
+}
+
+func (reg *Registry) readIssuer(ctx context.Context, sylph *x509.Certificate) (*mtls.CA, error) {
 	if err := reg.check(ctx); err != nil {
 		return nil, err
 	}
@@ -56,6 +64,10 @@ func loadIssuer(reg *Registry, sylph *x509.Certificate) (*mtls.CA, error) {
 	if err := reg.db.QueryRowContext(ctx, "SELECT issuer_hash FROM schema_version").Scan(&hash); err != nil {
 		return nil, err
 	}
+	return reg.parseIssuer(hash, sylph)
+}
+
+func (reg *Registry) parseIssuer(hash []byte, sylph *x509.Certificate) (*mtls.CA, error) {
 	path := filepath.Join(reg.dir, issuerFile)
 	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 16384 {
 		return nil, errors.New("missing or insecure Collector CA")
@@ -72,7 +84,7 @@ func loadIssuer(reg *Registry, sylph *x509.Certificate) (*mtls.CA, error) {
 	key, err := mtls.ParseKeyPEM(rest)
 	sum := sha256.Sum256(cert.Raw)
 	if err != nil || !bytes.Equal(sum[:], hash) || !key.PublicKey.Equal(cert.PublicKey) || !cert.IsCA ||
-		cert.CheckSignatureFrom(cert) != nil || bytes.Equal(cert.RawSubjectPublicKeyInfo, sylph.RawSubjectPublicKeyInfo) ||
+		cert.CheckSignatureFrom(cert) != nil || sylph != nil && bytes.Equal(cert.RawSubjectPublicKeyInfo, sylph.RawSubjectPublicKeyInfo) ||
 		reg.now().Before(cert.NotBefore) || !reg.now().Before(cert.NotAfter) {
 		return nil, errors.New("invalid or mismatched Collector CA")
 	}

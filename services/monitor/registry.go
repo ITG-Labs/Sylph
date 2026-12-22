@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,18 +29,39 @@ type Registry struct {
 	db   *sql.DB
 	dir  string
 	file *os.File
+	lock *os.File
 	id   string
 	now  func() time.Time
 }
 
 const (
-	registryFile     = "registry.db"
-	sqliteHeaderSize = 100
+	DefaultRegistryDir = "/data/registry"
+	registryFile       = "registry.db"
+	sqliteHeaderSize   = 100
 )
 
 var errInactive = errors.New("inactive collector credential")
 
 func OpenRegistry(ctx context.Context, dir string) (*Registry, error) {
+	return openRegistry(ctx, dir, true)
+}
+
+func openRegistry(ctx context.Context, dir string, initialize bool) (*Registry, error) {
+	lock, err := lockRegistry(ctx, dir, initialize)
+	if err != nil {
+		return nil, err
+	}
+	dir = lock.Name()
+	reg, err := openLocked(ctx, dir, initialize)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	reg.lock = lock
+	return reg, nil
+}
+
+func lockRegistry(ctx context.Context, dir string, create bool) (*os.File, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -50,27 +72,67 @@ func OpenRegistry(ctx context.Context, dir string) (*Registry, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
+	if create {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
 	}
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() || dir == "/" {
 		return nil, errors.New("invalid registry directory")
 	}
-	if err := os.Chmod(dir, 0700); err != nil {
+	lock, err := os.Open(dir)
+	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, registryFile)
-	info, err := os.Lstat(path)
-	fresh := errors.Is(err, os.ErrNotExist)
-	flags := os.O_RDONLY
-	if fresh {
-		for _, file := range []string{path + "-wal", path + "-shm", path + "-journal", filepath.Join(dir, issuerFile)} {
-			if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
-				return nil, errors.New("missing registry with existing state")
-			}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		return nil, fmt.Errorf("lock registry (stop Monitor first): %w", err)
+	}
+	if err := lock.Chmod(0700); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
+func openLocked(ctx context.Context, dir string, initialize bool) (*Registry, error) {
+	if err := checkMarker(dir); err != nil {
+		return nil, err
+	}
+	if initialize {
+		if err := initializeRegistry(ctx, dir); err != nil {
+			return nil, err
 		}
+	}
+	reg, err := openDatabase(ctx, dir, liveDatabase)
+	if err != nil {
+		return nil, err
+	}
+	if err := reg.Ready(ctx); err != nil {
+		reg.Close()
+		return nil, err
+	}
+	if err := os.RemoveAll(filepath.Join(dir, initialStage)); err != nil {
+		reg.Close()
+		return nil, err
+	}
+	return reg, nil
+}
+
+type databaseMode uint8
+
+const (
+	liveDatabase databaseMode = iota
+	newDatabase
+	restoreSource
+)
+
+func openDatabase(ctx context.Context, dir string, mode databaseMode) (*Registry, error) {
+	path := filepath.Join(dir, registryFile)
+	flags := os.O_RDONLY
+	if mode == newDatabase {
 		flags |= os.O_CREATE | os.O_EXCL
-	} else if err != nil {
+	} else if info, err := os.Lstat(path); err != nil {
 		return nil, err
 	} else if !info.Mode().IsRegular() || info.Size() < sqliteHeaderSize {
 		return nil, errors.New("invalid registry file")
@@ -78,6 +140,16 @@ func OpenRegistry(ctx context.Context, dir string) (*Registry, error) {
 	file, err := os.OpenFile(path, flags, 0600)
 	if err != nil {
 		return nil, err
+	}
+	if mode != newDatabase {
+		info, err := file.Stat()
+		if err == nil {
+			err = checkPageLayout(file, info.Size(), mode)
+		}
+		if err != nil {
+			file.Close()
+			return nil, err
+		}
 	}
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_pragma=foreign_keys(1)&_pragma=busy_timeout(3000)&_txlock=immediate"}
 	db, err := sql.Open("sqlite", dsn.String())
@@ -87,7 +159,7 @@ func OpenRegistry(ctx context.Context, dir string) (*Registry, error) {
 	}
 	db.SetMaxOpenConns(1)
 	reg := &Registry{db: db, dir: dir, file: file, now: time.Now}
-	if err := reg.migrate(ctx, fresh); err != nil {
+	if err := reg.migrate(ctx, mode == newDatabase); err != nil {
 		reg.Close()
 		return nil, fmt.Errorf("open registry: %w", err)
 	}
@@ -98,9 +170,16 @@ func (reg *Registry) Close() error {
 	dbErr := reg.db.Close()
 	fileErr := reg.file.Close()
 	if errors.Is(fileErr, os.ErrClosed) {
-		return dbErr
+		fileErr = nil
 	}
-	return errors.Join(dbErr, fileErr)
+	var lockErr error
+	if reg.lock != nil {
+		lockErr = reg.lock.Close()
+		if errors.Is(lockErr, os.ErrClosed) {
+			lockErr = nil
+		}
+	}
+	return errors.Join(dbErr, fileErr, lockErr)
 }
 
 func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
@@ -121,13 +200,21 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 		}
 		var tables int
 		if err := reg.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema
-			WHERE type='table' AND name IN ('hosts','bindings','requests','credentials','audit')`).Scan(&tables); err != nil {
+			WHERE type='table' AND name IN ('hosts','bindings','requests','credentials','audit','recovery_events')`).Scan(&tables); err != nil {
 			return err
 		}
-		if tables != 5 {
+		if tables != 6 {
 			return errors.New("incomplete registry schema")
 		}
-		for name, want := range stateTriggers() {
+		triggers := stateTriggers()
+		var count int
+		if err := reg.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='trigger'`).Scan(&count); err != nil {
+			return err
+		}
+		if count != len(triggers) {
+			return errors.New("unexpected registry triggers")
+		}
+		for name, want := range triggers {
 			var sqlText string
 			if err := reg.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema
 				WHERE type='trigger' AND name=?`, name).Scan(&sqlText); err != nil {
@@ -146,7 +233,7 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 		return errors.New("registry requires WAL")
 	}
 	if !fresh {
-		return reg.check(ctx)
+		return nil
 	}
 	tx, err := reg.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -175,9 +262,13 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 func stateTriggers() map[string]string {
 	triggers := make(map[string]string)
 	for _, table := range []string{"hosts", "bindings", "requests", "credentials", "audit"} {
+		update := "state_version=state_version+1"
+		if table != "audit" {
+			update += ",trust_version=state_version+1"
+		}
 		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
 			name := table + "_" + op
-			triggers[name] = fmt.Sprintf("CREATE TRIGGER %s AFTER %s ON %s BEGIN UPDATE schema_version SET state_version=state_version+1; END", name, op, table)
+			triggers[name] = fmt.Sprintf("CREATE TRIGGER %s AFTER %s ON %s BEGIN UPDATE schema_version SET %s; END", name, op, table, update)
 		}
 	}
 	return triggers
@@ -186,7 +277,8 @@ func stateTriggers() map[string]string {
 const schemaV1 = `
 CREATE TABLE schema_version (
 	singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL,
-	version INTEGER NOT NULL, state_version INTEGER NOT NULL CHECK(state_version>=0), issuer_hash BLOB NOT NULL
+	version INTEGER NOT NULL, state_version INTEGER NOT NULL CHECK(state_version>=0), issuer_hash BLOB NOT NULL,
+	trust_version INTEGER NOT NULL DEFAULT 0 CHECK(trust_version BETWEEN 0 AND state_version)
 ) STRICT;
 CREATE TABLE hosts (
 	id TEXT PRIMARY KEY, name TEXT NOT NULL, location TEXT NOT NULL DEFAULT '',
@@ -194,6 +286,7 @@ CREATE TABLE hosts (
 	generation INTEGER NOT NULL DEFAULT 0 CHECK(generation>=0),
 	status TEXT NOT NULL DEFAULT 'pending'
 ) STRICT;
+CREATE INDEX hosts_generation ON hosts(generation);
 CREATE TABLE bindings (
 	host_id TEXT NOT NULL REFERENCES hosts(id), role TEXT NOT NULL, cn TEXT NOT NULL,
 	PRIMARY KEY(role,cn)
@@ -215,6 +308,9 @@ CREATE INDEX requests_expiring ON requests(expires_at) WHERE token_hash IS NOT N
 CREATE TABLE audit (
 	id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL,
 	action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL
+) STRICT;
+CREATE TABLE recovery_events (
+	id TEXT PRIMARY KEY, at INTEGER NOT NULL, hosts INTEGER NOT NULL, delivered_at INTEGER
 ) STRICT;`
 
 func (reg *Registry) check(ctx context.Context) error {
@@ -226,6 +322,25 @@ func (reg *Registry) check(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
+	if err := checkMarker(reg.dir); err != nil {
+		return err
+	}
+	if err := checkDatabaseFile(reg); err != nil {
+		return err
+	}
+	stamp, err := readStamp(reg.dir)
+	if err != nil {
+		return err
+	}
+	if stamp.ID != reg.id {
+		return errors.New("registry identity changed")
+	}
+	var state int64
+	return conn.QueryRowContext(ctx, `SELECT state_version FROM schema_version
+		WHERE version=1 AND id=? AND trust_version>=? AND issuer_hash=?`, reg.id, stamp.State, stamp.Issuer).Scan(&state)
+}
+
+func checkDatabaseFile(reg *Registry) error {
 	info, err := reg.file.Stat()
 	if err != nil {
 		return err
@@ -234,14 +349,10 @@ func (reg *Registry) check(ctx context.Context) error {
 	if err != nil || !os.SameFile(info, current) {
 		return errors.New("registry file changed")
 	}
-	if err := checkPageLayout(reg.file, current.Size()); err != nil {
-		return err
-	}
-	var state int64
-	return conn.QueryRowContext(ctx, "SELECT state_version FROM schema_version WHERE version=1 AND id=?", reg.id).Scan(&state)
+	return checkPageLayout(reg.file, current.Size(), liveDatabase)
 }
 
-func checkPageLayout(file *os.File, size int64) error {
+func checkPageLayout(file *os.File, size int64, mode databaseMode) error {
 	var header [sqliteHeaderSize]byte
 	if _, err := file.ReadAt(header[:], 0); err != nil {
 		return err
@@ -251,6 +362,10 @@ func checkPageLayout(file *os.File, size int64) error {
 		pageSize = 65536
 	}
 	pages := int64(binary.BigEndian.Uint32(header[28:32]))
+	appID := binary.BigEndian.Uint32(header[68:72])
+	if appID != 0 && (mode != restoreSource || appID != backupID) {
+		return errors.New("invalid live registry; use offline restore for backups")
+	}
 	if string(header[:16]) != "SQLite format 3\x00" || pageSize < 512 || pageSize&(pageSize-1) != 0 ||
 		pages == 0 || binary.BigEndian.Uint32(header[24:28]) != binary.BigEndian.Uint32(header[92:96]) ||
 		size%pageSize != 0 || size < pages*pageSize {
@@ -263,7 +378,7 @@ func (reg *Registry) Active(ctx context.Context, cert *x509.Certificate) (Identi
 	if cert == nil || cert.SerialNumber == nil || len(cert.Subject.OrganizationalUnit) != 1 || cert.Subject.OrganizationalUnit[0] != "collector" {
 		return Identity{}, errInactive
 	}
-	if err := reg.check(ctx); err != nil {
+	if err := reg.Ready(ctx); err != nil {
 		return Identity{}, err
 	}
 	id := Identity{HostID: cert.Subject.CommonName, Serial: cert.SerialNumber.String()}
@@ -285,9 +400,13 @@ func (reg *Registry) Active(ctx context.Context, cert *x509.Certificate) (Identi
 		return Identity{}, errInactive
 	}
 	if supersedes {
-		if _, err := reg.db.ExecContext(ctx, `UPDATE credentials SET revoked_at=?
-			WHERE host_id=? AND generation=? AND expires_at<? AND revoked_at IS NULL`,
-			reg.now().Unix(), id.HostID, id.Generation, cert.NotAfter.Unix()); err != nil {
+		err := reg.writeTrust(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE credentials SET revoked_at=?
+				WHERE host_id=? AND generation=? AND expires_at<? AND revoked_at IS NULL`,
+				reg.now().Unix(), id.HostID, id.Generation, cert.NotAfter.Unix())
+			return err
+		})
+		if err != nil {
 			return Identity{}, err
 		}
 	}
