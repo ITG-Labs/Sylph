@@ -93,6 +93,10 @@ func (s *Service) ForgetService(ctx context.Context, cn string) error {
 	return s.store.DeleteService(ctx, cn)
 }
 
+func (s *Service) RecordActivity(ctx context.Context, cn, role string, at time.Time) error {
+	return s.store.RecordActivity(ctx, cn, role, at)
+}
+
 func (s *Service) MarkCronExpire(ctx context.Context) error {
 	return s.store.MarkHealthOK(ctx, model.HealthCronExpire)
 }
@@ -102,13 +106,18 @@ func (s *Service) coreInfo() CoreInfo {
 }
 
 func (s *Service) serviceViews(ctx context.Context, now time.Time) ([]ServiceView, error) {
+	views, err := s.monitorServiceViews(ctx, now)
+	return slices.DeleteFunc(views, func(v ServiceView) bool { return v.LastSeen.IsZero() }), err
+}
+
+func (s *Service) monitorServiceViews(ctx context.Context, now time.Time) ([]ServiceView, error) {
 	list, err := s.store.ListServices(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]ServiceView, 0, len(list))
 	for _, si := range list {
-		out = append(out, ServiceView{ServiceInfo: si, Alive: now.Sub(si.LastSeen) <= serviceSilentAfter})
+		out = append(out, ServiceView{ServiceInfo: si, Alive: !si.LastSeen.IsZero() && now.Sub(si.LastSeen) <= serviceSilentAfter})
 	}
 	return out, nil
 }
@@ -122,7 +131,7 @@ func (s *Service) MonitorState(ctx context.Context) (*MonitorState, error) {
 	if err != nil {
 		return nil, err
 	}
-	services, err := s.serviceViews(ctx, now)
+	services, err := s.monitorServiceViews(ctx, now)
 	if err != nil {
 		return nil, err
 	}
@@ -167,6 +176,9 @@ func (s *Service) MonitorState(ctx context.Context) (*MonitorState, error) {
 	}
 	cronSilent := false
 	for _, sv := range services {
+		if sv.LastSeen.IsZero() {
+			continue
+		}
 		name := serviceName(sv.Role, sv.CertCN)
 		if !sv.Alive {
 			since := sv.LastSeen

@@ -87,7 +87,8 @@ type ServiceInfo struct {
 	UptimeSec          int64      `json:"uptime_sec"`
 	CertNotAfter       *time.Time `json:"cert_not_after"`
 	TelegramConflictAt *time.Time `json:"telegram_conflict_at"`
-	LastSeen           time.Time  `json:"last_seen"`
+	LastSeen           time.Time  `json:"last_seen,omitzero"`
+	LastRequestAt      *time.Time `json:"last_request_at"`
 	CreatedAt          time.Time  `json:"created_at"`
 }
 

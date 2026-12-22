@@ -33,8 +33,42 @@ func TestApplyMigrations(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name <> 'schema_migrations'`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 44 {
-		t.Fatalf("tables = %d, want 44", count)
+	if count != 45 {
+		t.Fatalf("tables = %d, want 45", count)
+	}
+}
+
+func TestMigration030ServiceActivity(t *testing.T) {
+	pool := testPool(t)
+	ctx := t.Context()
+	m, closeDB, err := newMigrator(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeDB()
+	if err := m.Migrate(29); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO services (cert_cn, role, version, last_seen) VALUES ('old','bot','v1',now())`); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []int{1, -1, 1} {
+		if err := m.Steps(step); err != nil {
+			t.Fatal(err)
+		}
+		if tableExists(t, pool, "service_activity") != (step == 1) {
+			t.Fatalf("unexpected service_activity after step %d", step)
+		}
+		var version string
+		if err := pool.QueryRow(ctx, `SELECT version FROM services WHERE cert_cn='old'`).Scan(&version); err != nil || version != "v1" {
+			t.Fatalf("legacy heartbeat: %q, %v", version, err)
+		}
+		if step == 1 {
+			var count int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM service_activity`).Scan(&count); err != nil || count != 0 {
+				t.Fatalf("migration invented activity: %d, %v", count, err)
+			}
+		}
 	}
 }
 

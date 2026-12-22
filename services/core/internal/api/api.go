@@ -11,14 +11,19 @@ import (
 )
 
 type Server struct {
-	svc     *service.Service
-	log     *slog.Logger
-	revoked *mtls.RevocationList
-	machine map[string]bool
+	svc      *service.Service
+	log      *slog.Logger
+	revoked  *mtls.RevocationList
+	machine  map[string]bool
+	activity activityQueue
 }
 
 func NewServer(svc *service.Service, log *slog.Logger, revoked *mtls.RevocationList) *Server {
-	return &Server{svc: svc, log: log, revoked: revoked, machine: map[string]bool{}}
+	s := &Server{svc: svc, log: log, revoked: revoked, machine: map[string]bool{}}
+	if svc != nil {
+		s.activity.record = svc.RecordActivity
+	}
+	return s
 }
 
 func (s *Server) Handler() http.Handler {

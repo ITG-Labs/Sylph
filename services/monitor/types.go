@@ -13,13 +13,14 @@ type Problem struct {
 }
 
 type Service struct {
-	CertCN       string     `json:"cert_cn"`
-	Role         string     `json:"role"`
-	Version      string     `json:"version"`
-	UptimeSec    int64      `json:"uptime_sec"`
-	CertNotAfter *time.Time `json:"cert_not_after"`
-	LastSeen     time.Time  `json:"last_seen"`
-	Alive        bool       `json:"alive"`
+	CertCN        string     `json:"cert_cn"`
+	Role          string     `json:"role"`
+	Version       string     `json:"version"`
+	UptimeSec     int64      `json:"uptime_sec"`
+	CertNotAfter  *time.Time `json:"cert_not_after"`
+	LastSeen      time.Time  `json:"last_seen,omitzero"`
+	LastRequestAt *time.Time `json:"last_request_at"`
+	Alive         bool       `json:"alive"`
 }
 
 type State struct {
