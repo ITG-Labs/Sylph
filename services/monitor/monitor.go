@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -95,6 +96,28 @@ func (m *Monitor) Tick(ctx context.Context) {
 		m.log.Info("alert_sent", slog.String("kind", a.Kind), slog.String("key", a.Problem.Key), slog.Int("level", a.Problem.Level))
 	}
 	m.save()
+}
+
+func (e *Engine) ObserveCore(ctx context.Context, at time.Time, st *State, cause error) error {
+	link := Snapshot{Source: "core-link", At: at, Complete: true}
+	core := Snapshot{Source: "core", At: at, Complete: st != nil && st.Problems != nil && cause == nil}
+	if cause != nil {
+		link.Problems = []Problem{{Key: CoreUnreachableKey, Category: "core", Level: 2, DelaySec: coreDownDelaySec,
+			Text: "Monitor: ядро недоступно: " + coreDownCause(cause)}}
+	} else if st == nil {
+		return errInvalidData
+	} else {
+		if !st.GeneratedAt.IsZero() {
+			core.At = st.GeneratedAt
+		}
+		core.Problems = st.Problems
+	}
+	return e.write(ctx, func(tx *sql.Tx) error {
+		if err := e.observeTx(ctx, tx, link, false); err != nil {
+			return err
+		}
+		return e.observeTx(ctx, tx, core, false)
+	})
 }
 
 func (m *Monitor) deliver(ctx context.Context, text string) bool {

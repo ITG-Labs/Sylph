@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,14 +27,15 @@ type Identity struct {
 }
 
 type Registry struct {
-	db      *sql.DB
-	dir     string
-	file    *os.File
-	lock    *os.File
-	id      string
-	now     func() time.Time
-	metrics ingestLimits
-	logs    ingestLimits
+	db         *sql.DB
+	dir        string
+	file       *os.File
+	lock       *os.File
+	id         string
+	now        func() time.Time
+	metrics    ingestLimits
+	logs       ingestLimits
+	delivering atomic.Bool
 }
 
 const (
@@ -211,7 +213,24 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 		if tables != 8 {
 			return errors.New("incomplete registry schema")
 		}
+		var revision int
+		if err := reg.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&revision); err != nil {
+			return err
+		}
 		triggers := stateTriggers()
+		switch revision {
+		case 0:
+			triggers = tableTriggers(baseTables)
+		case 1:
+			for _, name := range incidentTables {
+				var found bool
+				if err := reg.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)`, name).Scan(&found); err != nil || !found {
+					return errors.New("incomplete incident schema")
+				}
+			}
+		default:
+			return errors.New("unsupported registry revision")
+		}
 		var count int
 		if err := reg.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='trigger'`).Scan(&count); err != nil {
 			return err
@@ -227,6 +246,24 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 			}
 			if strings.Join(strings.Fields(sqlText), " ") != want {
 				return fmt.Errorf("invalid registry trigger %s", name)
+			}
+		}
+		if revision == 0 {
+			tx, err := reg.db.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback() }()
+			if _, err := tx.ExecContext(ctx, incidentSchema); err != nil {
+				return err
+			}
+			for _, stmt := range tableTriggers(incidentTables) {
+				if _, err := tx.ExecContext(ctx, stmt); err != nil {
+					return err
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				return err
 			}
 		}
 	}
@@ -245,7 +282,7 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, schemaV1); err != nil {
+	if _, err := tx.ExecContext(ctx, schemaV1+incidentSchema); err != nil {
 		return err
 	}
 	reg.id = uuid.NewString()
@@ -264,9 +301,16 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 	return tx.Commit()
 }
 
+var baseTables = []string{"hosts", "bindings", "requests", "credentials", "audit", "recovery_events", "receipts", "collector_live"}
+var incidentTables = []string{"incident_rules", "incident_snapshots", "incidents", "incident_history", "incident_comments", "outbox", "legacy_import", "incident_imports"}
+
 func stateTriggers() map[string]string {
+	return tableTriggers(append(baseTables, incidentTables...))
+}
+
+func tableTriggers(tables []string) map[string]string {
 	triggers := make(map[string]string)
-	for _, table := range []string{"hosts", "bindings", "requests", "credentials", "audit", "recovery_events", "receipts", "collector_live"} {
+	for _, table := range tables {
 		update := "state_version=state_version+1"
 		switch table {
 		case "hosts", "bindings", "requests", "credentials":
@@ -328,6 +372,53 @@ CREATE INDEX receipts_expiry ON receipts(expires_at);
 CREATE TABLE collector_live (
 	host_id TEXT PRIMARY KEY REFERENCES hosts(id), generation INTEGER NOT NULL, state BLOB NOT NULL
 ) STRICT;`
+
+const incidentSchema = `
+CREATE TABLE incident_rules (
+	id TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+	threshold INTEGER NOT NULL, delay_sec INTEGER NOT NULL
+) STRICT;
+INSERT INTO incident_rules VALUES
+	('cpu',1,90,300),('memory',1,90,180),('disk',1,85,60),
+	('silence',1,0,180),('certificate',1,336,0),('collector_cert',1,24,0),('renewal',1,0,0),
+	('exit',1,0,0),('oom',1,0,0),('unhealthy',1,0,120),('restarts',1,3,300),('third_party',0,0,0);
+CREATE TABLE incident_snapshots (
+	source TEXT PRIMARY KEY, at INTEGER NOT NULL, complete INTEGER NOT NULL, cursor INTEGER NOT NULL,
+	data BLOB NOT NULL
+) STRICT;
+CREATE TABLE incidents (
+	id TEXT PRIMARY KEY, source TEXT NOT NULL, object TEXT NOT NULL, rule TEXT NOT NULL,
+	opened_at INTEGER NOT NULL, closed_at INTEGER, reason TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL CHECK(status IN ('open','working','resolved')),
+	owner TEXT NOT NULL DEFAULT '', muted_until INTEGER NOT NULL DEFAULT 0,
+	level INTEGER NOT NULL, delivered_level INTEGER NOT NULL DEFAULT 0, problem BLOB NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX incident_open ON incidents(source,object,rule) WHERE closed_at IS NULL;
+CREATE INDEX incident_closed ON incidents(closed_at);
+CREATE TABLE incident_history (
+	id INTEGER PRIMARY KEY, incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+	at INTEGER NOT NULL, kind TEXT NOT NULL, level INTEGER NOT NULL, problem BLOB NOT NULL
+) STRICT;
+CREATE INDEX history_incident ON incident_history(incident_id);
+CREATE TABLE incident_comments (
+	id INTEGER PRIMARY KEY, incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+	at INTEGER NOT NULL, actor TEXT NOT NULL, body TEXT NOT NULL
+) STRICT;
+CREATE INDEX comment_incident ON incident_comments(incident_id);
+CREATE TABLE outbox (
+	id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, chat INTEGER NOT NULL,
+	incident_id TEXT REFERENCES incidents(id) ON DELETE CASCADE, level INTEGER NOT NULL,
+	text TEXT NOT NULL, sent_at INTEGER, UNIQUE(event,chat)
+) STRICT;
+CREATE INDEX outbox_pending ON outbox(chat,id) WHERE sent_at IS NULL;
+CREATE INDEX outbox_incident ON outbox(incident_id);
+CREATE TABLE legacy_import (singleton INTEGER PRIMARY KEY CHECK(singleton=1), at INTEGER NOT NULL) STRICT;
+CREATE TABLE incident_imports (
+	source TEXT NOT NULL, id INTEGER NOT NULL, at INTEGER NOT NULL, problems BLOB NOT NULL,
+	PRIMARY KEY(source,id)
+) STRICT;
+CREATE INDEX incident_import_time ON incident_imports(at);
+PRAGMA user_version=1;`
 
 func (reg *Registry) check(ctx context.Context) error {
 	if reg == nil {

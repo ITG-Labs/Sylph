@@ -454,6 +454,13 @@ func stageRestore(ctx context.Context, dir, src string, generation int64) error 
 			WHERE status IN ('pending','claimed','approved') OR token_hash IS NOT NULL OR secret_hash IS NOT NULL;
 		UPDATE hosts SET status='reenroll_required',generation=max(generation,?2);
 		UPDATE schema_version SET issuer_hash=?3;
+		DELETE FROM outbox WHERE sent_at IS NULL;
+		DELETE FROM incident_snapshots WHERE source GLOB 'host:*' OR source GLOB 'collector:*';
+		INSERT INTO incident_history(incident_id,at,kind,level,problem)
+			SELECT id,?1*1000000000,'restore',0,problem FROM incidents
+			WHERE closed_at IS NULL AND (source GLOB 'host:*' OR source GLOB 'collector:*');
+		UPDATE incidents SET closed_at=?1*1000000000,reason='restore',status='resolved'
+			WHERE closed_at IS NULL AND (source GLOB 'host:*' OR source GLOB 'collector:*');
 		DELETE FROM recovery_events WHERE delivered_at IS NULL`, now.Unix(), max(generation, now.UnixMilli()), hash); err != nil {
 		return err
 	}
@@ -492,6 +499,7 @@ func (reg *Registry) verifyRestore(ctx context.Context) error {
 	if err := reg.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM credentials WHERE revoked_at IS NULL)
 		OR EXISTS(SELECT 1 FROM requests WHERE token_hash IS NOT NULL OR secret_hash IS NOT NULL OR status IN ('pending','claimed','approved'))
 		OR EXISTS(SELECT 1 FROM hosts WHERE status!='reenroll_required') OR EXISTS(SELECT 1 FROM bindings)
+		OR EXISTS(SELECT 1 FROM outbox WHERE sent_at IS NULL)
 		OR (SELECT count(*) FROM recovery_events WHERE delivered_at IS NULL)!=1`).Scan(&unsafe); err != nil {
 		return err
 	}
