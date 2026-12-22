@@ -75,20 +75,29 @@ func TestRegistryReopen(t *testing.T) {
 		}
 		testRegistry(t, dir)
 	})
-	t.Run("missing table", func(t *testing.T) {
-		dir := t.TempDir()
-		reg := testRegistry(t, dir)
-		if _, err := reg.db.Exec("DROP TABLE credentials"); err != nil {
-			t.Fatal(err)
-		}
-		if err := reg.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if reg, err := OpenRegistry(t.Context(), dir); err == nil {
-			reg.Close()
-			t.Fatal("incomplete schema accepted")
-		}
-	})
+	for name, damage := range map[string]string{
+		"missing table":   "DROP TABLE credentials",
+		"missing trigger": "DROP TRIGGER credentials_UPDATE",
+		"replaced trigger": `DROP TRIGGER credentials_UPDATE;
+			CREATE TRIGGER unrelated AFTER UPDATE ON credentials BEGIN SELECT 1; END`,
+		"no-op trigger": `DROP TRIGGER credentials_UPDATE;
+			CREATE TRIGGER credentials_UPDATE AFTER UPDATE ON credentials BEGIN SELECT 1; END`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			reg := testRegistry(t, dir)
+			if _, err := reg.db.Exec(damage); err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if reg, err := OpenRegistry(t.Context(), dir); err == nil {
+				reg.Close()
+				t.Fatal("incomplete schema accepted")
+			}
+		})
+	}
 	for name, data := range map[string][]byte{"truncated": {}, "corrupt": bytes.Repeat([]byte("damaged registry"), 256)} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()

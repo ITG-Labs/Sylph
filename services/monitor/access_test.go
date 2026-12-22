@@ -198,6 +198,32 @@ func TestMonitorTrust(t *testing.T) {
 	if err := os.WriteFile(revoked, []byte(`{"serials":[]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	var pageSize, pages int64
+	if err := reg.db.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.db.QueryRow("PRAGMA page_count").Scan(&pages); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dbPath); err != nil || info.Size() >= pages*pageSize {
+		t.Fatalf("expected uncheckpointed pages: %v, %v", info, err)
+	}
+	check("WAL growth", collector, "POST", metrics, 204, true)
+	if _, err := reg.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dbPath); err != nil || info.Size() != pages*pageSize || pages < 2 {
+		t.Fatalf("expected checkpointed registry: %v, %v", info, err)
+	}
+	check("after checkpoint", collector, "POST", metrics, 204, true)
+	if err := os.Truncate(dbPath, (pages-1)*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	check("missing whole page", collector, "POST", metrics, 503, true)
+	if err := os.Truncate(dbPath, 100); err != nil {
+		t.Fatal(err)
+	}
+	check("header only", collector, "POST", metrics, 503, true)
 	if err := os.Truncate(dbPath, 0); err != nil {
 		t.Fatal(err)
 	}

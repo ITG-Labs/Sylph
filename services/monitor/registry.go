@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/x509"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,7 +27,7 @@ type Identity struct {
 type Registry struct {
 	db   *sql.DB
 	dir  string
-	file os.FileInfo
+	file *os.File
 	id   string
 }
 
@@ -59,44 +61,45 @@ func OpenRegistry(ctx context.Context, dir string) (*Registry, error) {
 	path := filepath.Join(dir, registryFile)
 	info, err := os.Lstat(path)
 	fresh := errors.Is(err, os.ErrNotExist)
+	flags := os.O_RDONLY
 	if fresh {
 		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 			if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
 				return nil, errors.New("missing registry with existing SQLite sidecar")
 			}
 		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
-		if err != nil {
-			return nil, err
-		}
-		if err := f.Close(); err != nil {
-			return nil, err
-		}
-		info, err = os.Lstat(path)
-		if err != nil {
-			return nil, err
-		}
+		flags |= os.O_CREATE | os.O_EXCL
 	} else if err != nil {
 		return nil, err
 	} else if !info.Mode().IsRegular() || info.Size() < sqliteHeaderSize {
 		return nil, errors.New("invalid registry file")
 	}
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_pragma=foreign_keys(1)&_pragma=busy_timeout(3000)&_txlock=immediate"}
-	db, err := sql.Open("sqlite", dsn.String())
+	file, err := os.OpenFile(path, flags, 0600)
 	if err != nil {
 		return nil, err
 	}
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_pragma=foreign_keys(1)&_pragma=busy_timeout(3000)&_txlock=immediate"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
 	db.SetMaxOpenConns(1)
-	reg := &Registry{db: db, dir: dir, file: info}
+	reg := &Registry{db: db, dir: dir, file: file}
 	if err := reg.migrate(ctx, fresh); err != nil {
-		db.Close()
+		reg.Close()
 		return nil, fmt.Errorf("open registry: %w", err)
 	}
 	return reg, nil
 }
 
 func (reg *Registry) Close() error {
-	return reg.db.Close()
+	dbErr := reg.db.Close()
+	fileErr := reg.file.Close()
+	if errors.Is(fileErr, os.ErrClosed) {
+		return dbErr
+	}
+	return errors.Join(dbErr, fileErr)
 }
 
 func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
@@ -123,6 +126,16 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 		if tables != 5 {
 			return errors.New("incomplete registry schema")
 		}
+		for name, want := range stateTriggers() {
+			var sqlText string
+			if err := reg.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema
+				WHERE type='trigger' AND name=?`, name).Scan(&sqlText); err != nil {
+				return fmt.Errorf("registry trigger %s: %w", name, err)
+			}
+			if strings.Join(strings.Fields(sqlText), " ") != want {
+				return fmt.Errorf("invalid registry trigger %s", name)
+			}
+		}
 	}
 	var journal string
 	if err := reg.db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journal); err != nil {
@@ -146,16 +159,23 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 	if _, err := tx.ExecContext(ctx, "INSERT INTO schema_version(id,version,state_version) VALUES (?,1,0)", reg.id); err != nil {
 		return err
 	}
-	for _, table := range []string{"hosts", "bindings", "requests", "credentials", "audit"} {
-		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
-			stmt := fmt.Sprintf(`CREATE TRIGGER %s_%s AFTER %s ON %s BEGIN
-				UPDATE schema_version SET state_version=state_version+1; END`, table, op, op, table)
-			if _, err := tx.ExecContext(ctx, stmt); err != nil {
-				return err
-			}
+	for _, stmt := range stateTriggers() {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
+}
+
+func stateTriggers() map[string]string {
+	triggers := make(map[string]string)
+	for _, table := range []string{"hosts", "bindings", "requests", "credentials", "audit"} {
+		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
+			name := table + "_" + op
+			triggers[name] = fmt.Sprintf("CREATE TRIGGER %s AFTER %s ON %s BEGIN UPDATE schema_version SET state_version=state_version+1; END", name, op, table)
+		}
+	}
+	return triggers
 }
 
 const schemaV1 = `
@@ -193,12 +213,42 @@ func (reg *Registry) check(ctx context.Context) error {
 	if reg == nil {
 		return errors.New("registry unavailable")
 	}
-	info, err := os.Lstat(filepath.Join(reg.dir, registryFile))
-	if err != nil || !os.SameFile(reg.file, info) || info.Size() < sqliteHeaderSize {
+	conn, err := reg.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	info, err := reg.file.Stat()
+	if err != nil {
+		return err
+	}
+	current, err := os.Lstat(filepath.Join(reg.dir, registryFile))
+	if err != nil || !os.SameFile(info, current) {
 		return errors.New("registry file changed")
 	}
+	if err := checkPageLayout(reg.file, current.Size()); err != nil {
+		return err
+	}
 	var state int64
-	return reg.db.QueryRowContext(ctx, "SELECT state_version FROM schema_version WHERE version=1 AND id=?", reg.id).Scan(&state)
+	return conn.QueryRowContext(ctx, "SELECT state_version FROM schema_version WHERE version=1 AND id=?", reg.id).Scan(&state)
+}
+
+func checkPageLayout(file *os.File, size int64) error {
+	var header [sqliteHeaderSize]byte
+	if _, err := file.ReadAt(header[:], 0); err != nil {
+		return err
+	}
+	pageSize := int64(binary.BigEndian.Uint16(header[16:18]))
+	if pageSize == 1 {
+		pageSize = 65536
+	}
+	pages := int64(binary.BigEndian.Uint32(header[28:32]))
+	if string(header[:16]) != "SQLite format 3\x00" || pageSize < 512 || pageSize&(pageSize-1) != 0 ||
+		pages == 0 || binary.BigEndian.Uint32(header[24:28]) != binary.BigEndian.Uint32(header[92:96]) ||
+		size%pageSize != 0 || size < pages*pageSize {
+		return errors.New("invalid registry page layout")
+	}
+	return nil
 }
 
 func (reg *Registry) Active(ctx context.Context, cert *x509.Certificate) (Identity, error) {
