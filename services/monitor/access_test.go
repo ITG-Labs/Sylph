@@ -92,13 +92,9 @@ func TestMonitorTrust(t *testing.T) {
 	watch := testLeaf(t, sylph, "core-watch", "core-watch", "", client, now)
 	collector := testLeaf(t, collectors, testHostID, "collector", "3", client, now)
 	serial := collector.Cert.SerialNumber.String()
-	if _, err := reg.db.Exec(`INSERT INTO hosts(id,name,generation,status) VALUES (?, 'alpha',3,'active')`, testHostID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reg.db.Exec(`INSERT INTO credentials(serial,host_id,generation,cert_der,expires_at) VALUES (?,?,3,?,?)`,
-		serial, testHostID, collector.Cert.Raw, collector.Cert.NotAfter.Unix()); err != nil {
-		t.Fatal(err)
-	}
+	registryExec(t, reg, `INSERT INTO hosts(id,name,generation,status) VALUES (?, 'alpha',3,'active')`, testHostID)
+	registryExec(t, reg, `INSERT INTO credentials(serial,host_id,generation,cert_der,expires_at) VALUES (?,?,3,?,?)`,
+		serial, testHostID, collector.Cert.Raw, collector.Cert.NotAfter.Unix())
 	api.handlers["POST /v1/collector/metrics"] = func(w http.ResponseWriter, r *http.Request) {
 		if got, _ := r.Context().Value(identityKey{}).(Identity); got != (Identity{testHostID, 3, serial}) {
 			t.Errorf("collector identity = %+v", got)
@@ -169,17 +165,11 @@ func TestMonitorTrust(t *testing.T) {
 	check("panel collector", panel, "POST", metrics, 403, false)
 	check("unknown serial", testLeaf(t, collectors, testHostID, "collector", "3", client, now), "POST", metrics, 403, false)
 	check("active", collector, "POST", metrics, 204, false)
-	if _, err := reg.db.Exec("UPDATE hosts SET generation=4"); err != nil {
-		t.Fatal(err)
-	}
+	registryExec(t, reg, "UPDATE hosts SET generation=4")
 	check("old generation", collector, "POST", metrics, 403, true)
-	if _, err := reg.db.Exec("UPDATE hosts SET generation=3; UPDATE credentials SET revoked_at=1"); err != nil {
-		t.Fatal(err)
-	}
+	registryExec(t, reg, "UPDATE hosts SET generation=3; UPDATE credentials SET revoked_at=1")
 	check("revoked collector", collector, "POST", metrics, 403, true)
-	if _, err := reg.db.Exec("UPDATE credentials SET revoked_at=NULL"); err != nil {
-		t.Fatal(err)
-	}
+	registryExec(t, reg, "UPDATE credentials SET revoked_at=NULL")
 	check("active before outage", collector, "POST", metrics, 204, true)
 	dbPath := filepath.Join(reg.dir, "registry.db")
 	if err := os.Rename(dbPath, dbPath+".offline"); err != nil {
@@ -198,10 +188,8 @@ func TestMonitorTrust(t *testing.T) {
 	if err := os.WriteFile(revoked, []byte(`{"serials":[]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.db.Exec(`INSERT INTO audit(at,actor,action,target,outcome)
-		VALUES(1,'admin','test',hex(zeroblob(8192)),'ok')`); err != nil {
-		t.Fatal(err)
-	}
+	registryExec(t, reg, `INSERT INTO audit(at,actor,action,target,outcome)
+		VALUES(1,'admin','test',hex(zeroblob(8192)),'ok')`)
 	var pageSize, pages int64
 	if err := reg.db.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
 		t.Fatal(err)

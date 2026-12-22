@@ -3,6 +3,7 @@ package monitor
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
@@ -18,6 +19,17 @@ func testRegistry(t *testing.T, dir string) *Registry {
 	}
 	t.Cleanup(func() { reg.Close() })
 	return reg
+}
+
+func registryExec(t *testing.T, reg *Registry, query string, args ...any) {
+	t.Helper()
+	err := reg.writeTrust(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), query, args...)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRegistryReopen(t *testing.T) {
@@ -37,12 +49,8 @@ func TestRegistryReopen(t *testing.T) {
 	if _, err := reg.db.Exec("INSERT INTO bindings(host_id, role, cn) VALUES ('missing','panel','panel')"); err == nil {
 		t.Fatal("orphaned binding accepted")
 	}
-	if _, err := reg.db.Exec("INSERT INTO hosts(id, name) VALUES (?, 'alpha')", testHostID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reg.db.Exec("INSERT INTO bindings(host_id, role, cn) VALUES (?, 'panel','panel')", testHostID); err != nil {
-		t.Fatal(err)
-	}
+	registryExec(t, reg, "INSERT INTO hosts(id, name) VALUES (?, 'alpha')", testHostID)
+	registryExec(t, reg, "INSERT INTO bindings(host_id, role, cn) VALUES (?, 'panel','panel')", testHostID)
 	if err := reg.Close(); err != nil {
 		t.Fatal(err)
 	}

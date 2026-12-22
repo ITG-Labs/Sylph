@@ -91,8 +91,10 @@ func (reg *Registry) auditDenial(ctx context.Context, actor, action string) erro
 	if err := reg.check(ctx); err != nil {
 		return err
 	}
-	_, err := reg.db.ExecContext(ctx, insertAudit, reg.now().Unix(), actor, action, "", "denied")
-	return err
+	return reg.writeTrust(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, insertAudit, reg.now().Unix(), actor, action, "", "denied")
+		return err
+	})
 }
 
 func (reg *Registry) transition(ctx context.Context, actor, action string, target *string, change func(*sql.Tx, time.Time) error) error {

@@ -18,13 +18,14 @@ import (
 
 const (
 	stampFile     = "registry.trust"
+	identityFile  = "registry.db.identity"
 	restoreMarker = ".restoring"
 	initialStage  = ".initializing"
 	restoreStage  = ".restore"
 	backupID      = 0x53594c42
 )
 
-var registryFiles = []string{registryFile, issuerFile, stampFile}
+var registryFiles = []string{registryFile, issuerFile, stampFile, identityFile}
 var sidecars = []string{"-wal", "-shm", "-journal"}
 
 type trustStamp struct {
@@ -43,7 +44,7 @@ func syncPath(path string) error {
 }
 
 func readStamp(dir string) (trustStamp, error) {
-	var stamp trustStamp
+	stamp := trustStamp{State: -1, Generation: -1}
 	path := filepath.Join(dir, stampFile)
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -87,7 +88,7 @@ func writeStamp(dir string, stamp trustStamp) error {
 	return syncPath(dir)
 }
 
-const stampQuery = `SELECT id,issuer_hash,trust_version,coalesce((SELECT max(generation) FROM hosts),0) FROM schema_version`
+const stampQuery = `SELECT id,issuer_hash,state_version,coalesce((SELECT max(generation) FROM hosts),0) FROM schema_version`
 
 func scanStamp(row *sql.Row) (trustStamp, error) {
 	var stamp trustStamp
@@ -114,7 +115,7 @@ func (reg *Registry) writeTrust(ctx context.Context, change func(*sql.Tx) error)
 	if err != nil {
 		return err
 	}
-	if prev.ID != reg.id || current.ID != reg.id || current.State < prev.State || !bytes.Equal(current.Issuer, prev.Issuer) {
+	if prev.ID != reg.id || current.ID != reg.id || current.State != prev.State || !bytes.Equal(current.Issuer, prev.Issuer) {
 		return errors.New("registry trust rolled back")
 	}
 	if err := change(tx); err != nil {
@@ -159,7 +160,7 @@ func initializeRegistry(ctx context.Context, dir string) error {
 		return err
 	}
 	for _, entry := range entries {
-		if entry.Name() != initialStage && entry.Name() != issuerFile && entry.Name() != stampFile {
+		if entry.Name() != initialStage && entry.Name() != issuerFile && entry.Name() != stampFile && entry.Name() != identityFile {
 			return errors.New("refusing to initialize a nonempty registry directory")
 		}
 	}
@@ -168,7 +169,7 @@ func initializeRegistry(ctx context.Context, dir string) error {
 		return errors.New("invalid registry staging directory")
 	}
 	var partial []string
-	for _, name := range []string{issuerFile, stampFile} {
+	for _, name := range registryFiles[1:] {
 		live := filepath.Join(dir, name)
 		info, err := os.Lstat(live)
 		if errors.Is(err, os.ErrNotExist) {
@@ -204,7 +205,7 @@ func initializeRegistry(ctx context.Context, dir string) error {
 	if err := syncPath(dir); err != nil {
 		return err
 	}
-	for _, name := range []string{issuerFile, stampFile} {
+	for _, name := range registryFiles[1:] {
 		if err := os.Link(filepath.Join(stage, name), filepath.Join(dir, name)); err != nil {
 			return err
 		}
@@ -228,6 +229,9 @@ func (reg *Registry) finishStage(ctx context.Context) error {
 		return err
 	}
 	if err := syncPath(path); err != nil {
+		return err
+	}
+	if err := os.Link(path, filepath.Join(reg.dir, identityFile)); err != nil {
 		return err
 	}
 	return writeStamp(reg.dir, stamp)
@@ -293,7 +297,13 @@ func Backup(ctx context.Context, dir, dst string) error {
 	if err := os.Link(path, dst); err != nil {
 		return err
 	}
-	return syncPath(parent)
+	if err := syncPath(parent); err != nil {
+		return err
+	}
+	return reg.writeTrust(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, insertAudit, reg.now().Unix(), "offline", "backup", reg.id, "ok")
+		return err
+	})
 }
 
 func (reg *Registry) integrity(ctx context.Context) error {
@@ -325,13 +335,6 @@ func restore(ctx context.Context, dir, src string, checkpoint func(string) error
 	}
 	defer lock.Close()
 	dir = lock.Name()
-	src, err = externalPath(dir, src)
-	if err != nil {
-		return err
-	}
-	if info, err := os.Lstat(src); err != nil || !info.Mode().IsRegular() || info.Size() < sqliteHeaderSize {
-		return errors.New("invalid registry backup")
-	}
 	marker := filepath.Join(dir, restoreMarker)
 	f, err := os.OpenFile(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err == nil {
@@ -346,6 +349,13 @@ func restore(ctx context.Context, dir, src string, checkpoint func(string) error
 	}
 	if err := checkpoint("marked"); err != nil {
 		return err
+	}
+	src, err = externalPath(dir, src)
+	if err != nil {
+		return err
+	}
+	if info, err := os.Lstat(src); err != nil || !info.Mode().IsRegular() || info.Size() < sqliteHeaderSize {
+		return errors.New("invalid registry backup")
 	}
 	stage := filepath.Join(dir, restoreStage)
 	if err := os.RemoveAll(stage); err != nil {
@@ -373,7 +383,7 @@ func restore(ctx context.Context, dir, src string, checkpoint func(string) error
 		if err := os.Rename(filepath.Join(stage, name), filepath.Join(dir, name)); err != nil {
 			return err
 		}
-		if err := checkpoint([]string{"database", "issuer", "stamp"}[i]); err != nil {
+		if err := checkpoint([]string{"database", "issuer", "stamp", "identity"}[i]); err != nil {
 			return err
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -65,8 +66,7 @@ func TestRestoreRequiresAll(t *testing.T) {
 	inv := f.invite(t, "")
 	reg := f.api.reg
 	dir := reg.dir
-	_, err := reg.db.Exec("INSERT INTO bindings(host_id,role,cn) VALUES (?, 'panel','panel')", bid.HostID)
-	recoveryOK(t, err)
+	registryExec(t, reg, "INSERT INTO bindings(host_id,role,cn) VALUES (?, 'panel','panel')", bid.HostID)
 	history := func() string {
 		t.Helper()
 		var got string
@@ -156,7 +156,7 @@ func TestRestoreInterrupted(t *testing.T) {
 	recoveryOK(t, f.api.reg.Close())
 	src := filepath.Join(t.TempDir(), "backup.db")
 	recoveryOK(t, Backup(ctx, dir, src))
-	for _, step := range []string{"marked", "staged", "sidecars", "database", "issuer", "stamp", "verified"} {
+	for _, step := range []string{"marked", "staged", "sidecars", "database", "issuer", "stamp", "identity", "verified"} {
 		t.Run(step, func(t *testing.T) {
 			err := restore(ctx, dir, src, func(phase string) error {
 				if phase == step {
@@ -207,9 +207,6 @@ func TestRestartKeepsTrust(t *testing.T) {
 	recoveryOK(t, Backup(ctx, dir, dst))
 	backup, err := os.ReadFile(dst)
 	recoveryOK(t, err)
-	recoveryOK(t, os.WriteFile(path, backup, 0600))
-	assertBlocked(t, dir)
-	recoveryOK(t, os.WriteFile(path, snapshot, 0600))
 	reg = f.reopen(t)
 	_, newer := f.enroll(t, bid.HostID)
 	recoveryOK(t, reg.Close())
@@ -229,6 +226,149 @@ func TestRestartKeepsTrust(t *testing.T) {
 	}
 	if _, got := f.enroll(t, bid.HostID); got.Generation <= newer.Generation {
 		t.Fatal("reused a post-snapshot generation")
+	}
+}
+
+func TestRestartKeepsTrustFreshness(t *testing.T) {
+	for _, action := range []string{"audit-denial", "audit-transition", "backup", "backup-header", "physical-replacement", "same-database"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := t.Context()
+			f := setupEnrollment(t)
+			cert, id := f.enroll(t, "")
+			reg := f.api.reg
+			dir := reg.dir
+			path := filepath.Join(dir, registryFile)
+			_, err := reg.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+			recoveryOK(t, err)
+			recoveryOK(t, reg.Close())
+			snapshot, err := os.ReadFile(path)
+			recoveryOK(t, err)
+			info, err := os.Stat(path)
+			recoveryOK(t, err)
+			switch action {
+			case "audit-denial", "audit-transition":
+				reg = f.reopen(t)
+				if action == "audit-denial" {
+					recoveryOK(t, reg.auditDenial(ctx, "unknown", "approve"))
+				} else {
+					var request string
+					recoveryOK(t, reg.db.QueryRow("SELECT request_id FROM credentials WHERE serial=?", id.Serial).Scan(&request))
+					_, err := f.api.request(ctx, "admin", request)
+					recoveryOK(t, err)
+				}
+				recoveryOK(t, reg.Close())
+				recoveryOK(t, os.WriteFile(path, snapshot, 0600))
+			case "backup":
+				recoveryOK(t, Backup(ctx, dir, filepath.Join(t.TempDir(), "snapshot")))
+				recoveryOK(t, os.WriteFile(path, snapshot, 0600))
+			case "backup-header":
+				db, err := sql.Open("sqlite", path)
+				recoveryOK(t, err)
+				_, err = db.Exec("PRAGMA application_id=0x53594c42")
+				recoveryOK(t, err)
+				recoveryOK(t, db.Close())
+			case "physical-replacement":
+				recoveryOK(t, os.WriteFile(path+".copy", snapshot, 0600))
+				recoveryOK(t, os.Rename(path+".copy", path))
+			case "same-database":
+				recoveryOK(t, os.Rename(path, path+".offline"))
+				assertBlocked(t, dir)
+				recoveryOK(t, os.Rename(path+".offline", path))
+				changed := info.ModTime().Add(-time.Hour)
+				recoveryOK(t, os.Chtimes(path, changed, changed))
+				reg = f.reopen(t)
+				got, err := reg.Active(ctx, cert)
+				if err != nil || got != id {
+					t.Fatalf("same database lost trust: %+v %v", got, err)
+				}
+				return
+			}
+			recoveryOK(t, os.Chtimes(path, info.ModTime(), info.ModTime()))
+			assertBlocked(t, dir)
+		})
+	}
+}
+
+func TestRestartKeepsTrustIncompleteStamp(t *testing.T) {
+	t.Run("zero state", func(t *testing.T) {
+		dir := t.TempDir()
+		reg := testRegistry(t, dir)
+		recoveryOK(t, reg.Close())
+		path := filepath.Join(dir, stampFile)
+		full, err := os.ReadFile(path)
+		recoveryOK(t, err)
+		var fields map[string]json.RawMessage
+		recoveryOK(t, json.Unmarshal(full, &fields))
+		delete(fields, "State")
+		partial, err := json.Marshal(fields)
+		recoveryOK(t, err)
+		recoveryOK(t, os.WriteFile(path, partial, 0600))
+		assertBlocked(t, dir)
+	})
+	f := setupEnrollment(t)
+	_, id := f.enroll(t, "")
+	dir := f.api.reg.dir
+	path := filepath.Join(dir, registryFile)
+	stamp := filepath.Join(dir, stampFile)
+	recoveryOK(t, f.api.reg.Close())
+	before, err := os.ReadFile(path)
+	recoveryOK(t, err)
+	reg := f.reopen(t)
+	recoveryOK(t, f.api.Revoke(t.Context(), id.HostID, "admin"))
+	recoveryOK(t, reg.Close())
+	full, err := os.ReadFile(stamp)
+	recoveryOK(t, err)
+	for _, field := range []string{"Generation", "State"} {
+		t.Run(field, func(t *testing.T) {
+			if field == "State" {
+				recoveryOK(t, os.WriteFile(path, before, 0600))
+			}
+			var fields map[string]json.RawMessage
+			recoveryOK(t, json.Unmarshal(full, &fields))
+			delete(fields, field)
+			for _, null := range []bool{false, true} {
+				if null {
+					fields[field] = json.RawMessage("null")
+				}
+				partial, err := json.Marshal(fields)
+				recoveryOK(t, err)
+				recoveryOK(t, os.WriteFile(stamp, partial, 0600))
+				assertBlocked(t, dir)
+			}
+		})
+	}
+}
+
+func TestRestoreInterruptedEarlySource(t *testing.T) {
+	for _, kind := range []string{"missing", "short", "wal", "inside-registry"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := t.Context()
+			f := setupEnrollment(t)
+			cert, _ := f.enroll(t, "")
+			dir := f.api.reg.dir
+			recoveryOK(t, f.api.reg.Close())
+			good := filepath.Join(t.TempDir(), "snapshot")
+			recoveryOK(t, Backup(ctx, dir, good))
+			src := good + ".bad"
+			switch kind {
+			case "short":
+				recoveryOK(t, os.WriteFile(src, []byte("SQLite"), 0600))
+			case "wal":
+				recoveryOK(t, os.Link(good, src))
+				recoveryOK(t, os.WriteFile(src+"-wal", []byte("WAL"), 0600))
+			case "inside-registry":
+				src = filepath.Join(dir, registryFile)
+			}
+			if Restore(ctx, dir, src) == nil {
+				t.Fatal("invalid source accepted")
+			}
+			assertBlocked(t, dir)
+			recoveryOK(t, Restore(ctx, dir, good))
+			reg := f.reopen(t)
+			if _, err := reg.Active(ctx, cert); !errors.Is(err, errInactive) {
+				t.Fatalf("old certificate accepted after retry: %v", err)
+			}
+		})
 	}
 }
 
@@ -297,7 +437,7 @@ func TestRestartKeepsTrustGuardedCreation(t *testing.T) {
 			}
 		})
 	}
-	for n := 0; n <= 3; n++ {
+	for n := 0; n <= 4; n++ {
 		t.Run(fmt.Sprintf("partially published %d", n), func(t *testing.T) {
 			dir := t.TempDir()
 			stage := filepath.Join(dir, ".initializing")
@@ -307,7 +447,7 @@ func TestRestartKeepsTrustGuardedCreation(t *testing.T) {
 			} else {
 				staged := testRegistry(t, stage)
 				recoveryOK(t, staged.Close())
-				for _, name := range []string{"collector-ca.pem", "registry.trust", "registry.db"}[:n] {
+				for _, name := range []string{"collector-ca.pem", "registry.trust", "registry.db.identity", "registry.db"}[:n] {
 					recoveryOK(t, os.Link(filepath.Join(stage, name), filepath.Join(dir, name)))
 				}
 			}
@@ -326,12 +466,19 @@ func TestRestartKeepsTrustGuardedCreation(t *testing.T) {
 func TestRestoreRequiresAllWAL(t *testing.T) {
 	ctx := t.Context()
 	f := setupEnrollment(t)
+	dir := f.api.reg.dir
+	reader, err := sql.Open("sqlite", filepath.Join(dir, registryFile))
+	recoveryOK(t, err)
+	defer reader.Close()
+	tx, err := reader.BeginTx(ctx, nil)
+	recoveryOK(t, err)
+	defer func() { _ = tx.Rollback() }()
+	var n int
+	recoveryOK(t, tx.QueryRow("SELECT count(*) FROM hosts").Scan(&n))
 	_, id := f.enroll(t, "")
-	dir := t.TempDir()
-	for _, name := range []string{registryFile, registryFile + "-wal", issuerFile, stampFile} {
-		b, err := os.ReadFile(filepath.Join(f.api.reg.dir, name))
-		recoveryOK(t, err)
-		recoveryOK(t, os.WriteFile(filepath.Join(dir, name), b, 0600))
+	recoveryOK(t, f.api.reg.Close())
+	if info, err := os.Stat(filepath.Join(dir, registryFile+"-wal")); err != nil || info.Size() == 0 {
+		t.Fatal("expected uncheckpointed WAL")
 	}
 	src := filepath.Join(t.TempDir(), "standalone")
 	recoveryOK(t, Backup(ctx, dir, src))
@@ -357,7 +504,7 @@ func TestRestartKeepsTrustOutage(t *testing.T) {
 	f.call(t, "/collector/metrics", nil, c, 503, nil)
 	f.call(t, "/enroll/claim", nil, nil, 503, nil)
 	recoveryOK(t, os.Remove(marker))
-	for _, name := range []string{stampFile, issuerFile} {
+	for _, name := range []string{stampFile, issuerFile, identityFile} {
 		path := filepath.Join(reg.dir, name)
 		recoveryOK(t, os.Rename(path, path+".offline"))
 		if reg.Ready(t.Context()) == nil {

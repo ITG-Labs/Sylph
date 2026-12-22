@@ -104,6 +104,9 @@ func openLocked(ctx context.Context, dir string, initialize bool) (*Registry, er
 			return nil, err
 		}
 	}
+	if _, err := liveRegistryFile(dir); err != nil {
+		return nil, err
+	}
 	reg, err := openDatabase(ctx, dir, liveDatabase)
 	if err != nil {
 		return nil, err
@@ -261,9 +264,9 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 
 func stateTriggers() map[string]string {
 	triggers := make(map[string]string)
-	for _, table := range []string{"hosts", "bindings", "requests", "credentials", "audit"} {
+	for _, table := range []string{"hosts", "bindings", "requests", "credentials", "audit", "recovery_events"} {
 		update := "state_version=state_version+1"
-		if table != "audit" {
+		if table != "audit" && table != "recovery_events" {
 			update += ",trust_version=state_version+1"
 		}
 		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
@@ -337,7 +340,19 @@ func (reg *Registry) check(ctx context.Context) error {
 	}
 	var state int64
 	return conn.QueryRowContext(ctx, `SELECT state_version FROM schema_version
-		WHERE version=1 AND id=? AND trust_version>=? AND issuer_hash=?`, reg.id, stamp.State, stamp.Issuer).Scan(&state)
+		WHERE version=1 AND id=? AND state_version=? AND issuer_hash=?`, reg.id, stamp.State, stamp.Issuer).Scan(&state)
+}
+
+func liveRegistryFile(dir string) (os.FileInfo, error) {
+	current, err := os.Lstat(filepath.Join(dir, registryFile))
+	if err != nil {
+		return nil, err
+	}
+	identity, err := os.Lstat(filepath.Join(dir, identityFile))
+	if err != nil || !current.Mode().IsRegular() || !os.SameFile(identity, current) {
+		return nil, errors.New("registry file replaced; use offline restore")
+	}
+	return current, nil
 }
 
 func checkDatabaseFile(reg *Registry) error {
@@ -345,7 +360,7 @@ func checkDatabaseFile(reg *Registry) error {
 	if err != nil {
 		return err
 	}
-	current, err := os.Lstat(filepath.Join(reg.dir, registryFile))
+	current, err := liveRegistryFile(reg.dir)
 	if err != nil || !os.SameFile(info, current) {
 		return errors.New("registry file changed")
 	}
