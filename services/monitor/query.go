@@ -85,18 +85,32 @@ type rangeResponse struct {
 }
 
 func (v *Victoria) Range(ctx context.Context, q RangeQuery) ([]Series, error) {
+	items, _, err := v.RangePage(ctx, q, "")
+	return items, err
+}
+
+const seriesPageSize = 64
+
+func (v *Victoria) RangePage(ctx context.Context, q RangeQuery, cursor string) ([]Series, string, error) {
 	if !validUUID(q.HostID) || !telemetry.ValidMetric(q.Metric) || q.Container != "" && !labelName.MatchString(q.Container) ||
 		!validWindow(q.From, q.To, 30*24*time.Hour) {
-		return nil, errInvalidData
+		return nil, "", errInvalidData
 	}
 	ctx, done, err := startStorage(ctx, v.metrics.reads)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer done()
-	from, end := q.From.UnixMilli(), q.To.UnixMilli()
-	if end == from {
-		return nil, errInvalidData
+	from, end := q.From.Add(time.Millisecond-time.Nanosecond).UnixMilli(), q.To.Add(time.Millisecond-time.Nanosecond).UnixMilli()
+	if end <= from {
+		return nil, "", errInvalidData
+	}
+	selector, next, err := v.pageSelector(ctx, q, from, end, cursor)
+	if err != nil {
+		return nil, "", err
+	}
+	if selector == "" {
+		return []Series{}, "", nil
 	}
 	step := max(int64(10_000), (end-from+719)/720)
 	count := int((end - from + step - 1) / step)
@@ -104,8 +118,8 @@ func (v *Victoria) Range(ctx context.Context, q RangeQuery) ([]Series, error) {
 	for start := from; start < end; {
 		width := min(step, end-start)
 		stop := start + (end-start)/width*width
-		if err := v.readWindow(ctx, q, start+width-1, stop-1, width, from, step, count, series); err != nil {
-			return nil, err
+		if err := v.readWindow(ctx, q, selector, start+width-1, stop-1, width, from, step, count, series); err != nil {
+			return nil, "", err
 		}
 		start = stop
 	}
@@ -114,24 +128,77 @@ func (v *Victoria) Range(ctx context.Context, q RangeQuery) ([]Series, error) {
 		out = append(out, Series{label, points})
 	}
 	slices.SortFunc(out, func(a, b Series) int { return strings.Compare(a.Label, b.Label) })
-	return out, nil
+	return out, next, nil
 }
 
-func (v *Victoria) readWindow(ctx context.Context, q RangeQuery, start, end, width, from, step int64, count int, series map[string][]Point) error {
-	selector := fmt.Sprintf(`%s{host_id=%q`, q.Metric, q.HostID)
+func (v *Victoria) pageSelector(ctx context.Context, q RangeQuery, from, end int64, cursor string) (string, string, error) {
+	selector := fmt.Sprintf(`%s{host_id=%q,_read_slot!=%q`, q.Metric, q.HostID, lookupSlot())
+	dimension := ""
 	if q.Container != "" {
 		selector += fmt.Sprintf(`,container=%q`, q.Container)
+	} else if strings.HasPrefix(q.Metric, "container_") {
+		dimension = "container"
+	} else if strings.HasPrefix(q.Metric, "disk_") || strings.HasPrefix(q.Metric, "net_") {
+		dimension = "device"
 	}
-	query := fmt.Sprintf(`aggr_over_time(("min_over_time","avg_over_time","max_over_time"),%s}[%dms])`, selector, width)
+	offset := 0
+	if cursor != "" {
+		n, err := strconv.ParseUint(cursor, 10, 31)
+		if err != nil || n == 0 || n%seriesPageSize != 0 || dimension == "" || strconv.FormatUint(n, 10) != cursor {
+			return "", "", errInvalidData
+		}
+		offset = int(n)
+	}
+	if dimension == "" {
+		return selector + "}", "", nil
+	}
+	query := fmt.Sprintf(`limit_offset(%d,%d,sort_by_label(count_over_time(%s}[%dms]),%q))`, seriesPageSize+1, offset, selector, end-from, dimension)
+	page, err := v.matrix(ctx, query, end-1, end-1, 61_000)
+	if err != nil {
+		return "", "", err
+	}
+	var names []string
+	next := ""
+	for _, r := range page.Data.Result {
+		name := r.Metric[dimension]
+		if r.Metric["host_id"] != q.HostID || !labelName.MatchString(name) {
+			return "", "", errStorage
+		}
+		if len(names) == seriesPageSize {
+			next = strconv.Itoa(offset + seriesPageSize)
+			break
+		}
+		names = append(names, regexp.QuoteMeta(name))
+	}
+	if len(names) == 0 {
+		return "", "", nil
+	}
+	return fmt.Sprintf(`%s,%s=~%q}`, selector, dimension, strings.Join(names, "|")), next, nil
+}
+
+func (v *Victoria) matrix(ctx context.Context, query string, start, end, width int64) (rangeResponse, error) {
 	params := url.Values{"query": {query}, "start": {time.UnixMilli(start).UTC().Format(time.RFC3339Nano)},
-		"end": {time.UnixMilli(end).UTC().Format(time.RFC3339Nano)}, "step": {fmt.Sprintf("%dms", width)}, "nocache": {"1"}, "deny_partial_response": {"1"}}
+		"end": {time.UnixMilli(end).UTC().Format(time.RFC3339Nano)}, "step": {fmt.Sprintf("%dms", width)}, "nocache": {"1"}, "deny_partial_response": {"1"}, "latency_offset": {"1ms"}}
 	data, err := v.metrics.get(ctx, "/api/v1/query_range?"+params.Encode(), 8<<20)
 	if err != nil {
-		return err
+		return rangeResponse{}, err
 	}
 	var resp rangeResponse
-	if json.Unmarshal(data, &resp) != nil || resp.Status != "success" || resp.Partial || resp.Data.ResultType != "matrix" || resp.Data.Result == nil || len(resp.Data.Result) > 192 {
-		return errStorage
+	if json.Unmarshal(data, &resp) != nil || resp.Status != "success" || resp.Partial || resp.Data.ResultType != "matrix" || resp.Data.Result == nil || len(resp.Data.Result) > seriesPageSize*3 {
+		return rangeResponse{}, errStorage
+	}
+	return resp, nil
+}
+
+func (v *Victoria) readWindow(ctx context.Context, q RangeQuery, selector string, start, end, width, from, step int64, count int, series map[string][]Point) error {
+	query := fmt.Sprintf(`aggr_over_time(("min_over_time","avg_over_time","max_over_time"),%s[%dms])`, selector, width)
+	stride := width
+	if start == end {
+		stride = max(stride, 61_000)
+	}
+	resp, err := v.matrix(ctx, query, start, end, stride)
+	if err != nil {
+		return err
 	}
 	for _, row := range resp.Data.Result {
 		m := row.Metric
@@ -150,7 +217,7 @@ func (v *Victoria) readWindow(ctx context.Context, q RangeQuery, start, end, wid
 		}
 		points := series[label]
 		if points == nil {
-			if len(series) >= 64 {
+			if len(series) >= seriesPageSize {
 				return errStorage
 			}
 			points = make([]Point, count)
@@ -366,13 +433,13 @@ func (api *API) serveHistory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch k {
-		case "host_id", "from", "to":
+		case "host_id", "from", "to", "cursor":
 		case "metric", "container":
 			if r.URL.Path != "/v1/admin/series" {
 				writeAPIError(w, 400, k)
 				return
 			}
-		case "service", "level", "text", "request_id", "cursor":
+		case "service", "level", "text", "request_id":
 			if r.URL.Path == "/v1/admin/series" {
 				writeAPIError(w, 400, k)
 				return
@@ -391,7 +458,7 @@ func (api *API) serveHistory(w http.ResponseWriter, r *http.Request) {
 	ctx, host := r.Context(), values.Get("host_id")
 	result := map[string]any{"next_cursor": "", "observed_at": api.reg.now().UTC(), "stale": false}
 	if r.URL.Path == "/v1/admin/series" {
-		result["items"], err = api.history.Range(ctx, RangeQuery{host, values.Get("container"), values.Get("metric"), from, to})
+		result["items"], result["next_cursor"], err = api.history.RangePage(ctx, RangeQuery{host, values.Get("container"), values.Get("metric"), from, to}, values.Get("cursor"))
 	} else {
 		q := LogQuery{host, values.Get("service"), values.Get("level"), values.Get("text"), values.Get("request_id"), values.Get("cursor"), from, to}
 		if r.URL.Path == "/v1/admin/logs/export" {

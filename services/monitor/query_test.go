@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ITG-Labs/sylph/pkg/telemetry"
 )
 
 func historyRequest(f *enrollmentFixture, cert *x509.Certificate, path, host string) *httptest.ResponseRecorder {
@@ -23,6 +25,95 @@ func historyRequest(f *enrollmentFixture, cert *x509.Certificate, path, host str
 	w := httptest.NewRecorder()
 	f.api.Handler().ServeHTTP(w, r)
 	return w
+}
+
+func TestVictoriaRoundTripCharts(t *testing.T) {
+	run := storageProject(t)
+	f := setupEnrollment(t)
+	_, id := f.enroll(t, "")
+	v, err := NewVictoria(f.api.reg, storageAddress(t, run, "vm", "8428"), storageAddress(t, run, "vl", "9428"))
+	recoveryOK(t, err)
+	f.api.SetSink(v)
+	waitStorage(t, func() bool { _, err := v.Health(t.Context(), "metrics"); return err == nil })
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	b := testMetrics(at)
+	b.Samples = []telemetry.Sample{{Metric: "cpu_percent", Value: 94}}
+	for i := range 65 {
+		b.Samples = append(b.Samples, telemetry.Sample{Metric: "disk_read_bytes_per_second", Device: fmt.Sprintf("dev%02d", i), Value: float64(i) + 0.123456789012345})
+	}
+	past := testMetrics(at.Add(-11 * time.Second))
+	past.Events = nil
+	past.Samples = []telemetry.Sample{{Metric: "load1", Value: 44}}
+	previous := make(chan error, 1)
+	go func() { previous <- v.Write(t.Context(), id, past) }()
+	recoveryOK(t, v.Write(t.Context(), id, b))
+	recoveryOK(t, <-previous)
+	t.Run("fresh", func(t *testing.T) {
+		end := time.Now().UTC().Truncate(time.Millisecond)
+		q := RangeQuery{HostID: id.HostID, Metric: "cpu_percent", From: at.Add(-time.Minute), To: end}
+		got, err := v.Range(t.Context(), q)
+		recoveryOK(t, err)
+		if len(got) != 1 || len(got[0].Points) != 7 || got[0].Points[6].Max == nil || *got[0].Points[6].Max != 94 {
+			t.Fatalf("fresh point missing after %s: %+v", end.Sub(at), got)
+		}
+		for _, p := range got[0].Points[:6] {
+			if p.Min != nil || p.Avg != nil || p.Max != nil {
+				t.Fatal("invented samples")
+			}
+		}
+		q.To = at
+		got, err = v.Range(t.Context(), q)
+		recoveryOK(t, err)
+		if len(got) != 0 {
+			t.Fatal("included exclusive endpoint")
+		}
+		q.To = at.Add(time.Millisecond)
+		got, err = v.Range(t.Context(), q)
+		recoveryOK(t, err)
+		if len(got) != 1 || got[0].Points[6].Max == nil || *got[0].Points[6].Max != 94 {
+			t.Fatal("lost 1ms tail")
+		}
+		q.To = end
+		q.From = end.Add(-time.Minute)
+		q.Metric = "load1"
+		got, err = v.Range(t.Context(), q)
+		recoveryOK(t, err)
+		if len(got) != 1 || len(got[0].Points) != 6 || got[0].Points[4].Max == nil || *got[0].Points[4].Max != 44 || got[0].Points[5].Max != nil {
+			t.Fatalf("recent gap: %+v", got)
+		}
+	})
+	t.Run("65_devices", func(t *testing.T) {
+		f.now = time.Now().UTC().Truncate(time.Second)
+		seen := map[string]bool{}
+		cursor := ""
+		for range 2 {
+			w := historyRequest(f, f.panel, "series?metric=disk_read_bytes_per_second&cursor="+url.QueryEscape(cursor), id.HostID)
+			if w.Code != 200 {
+				t.Fatalf("many devices: HTTP %d", w.Code)
+			}
+			var page struct {
+				Items []Series `json:"items"`
+				Next  string   `json:"next_cursor"`
+			}
+			recoveryOK(t, json.Unmarshal(w.Body.Bytes(), &page))
+			if len(page.Items) == 0 || len(page.Items) > 64 {
+				t.Fatal("page size", len(page.Items))
+			}
+			for _, series := range page.Items {
+				if seen[series.Label] || len(series.Points) != 360 || series.Points[359].Max == nil {
+					t.Fatal("duplicate or empty", series.Label)
+				}
+				seen[series.Label] = true
+			}
+			cursor = page.Next
+			if cursor == "" {
+				break
+			}
+		}
+		if len(seen) != 65 || cursor != "" {
+			t.Fatalf("devices=%d next=%q", len(seen), cursor)
+		}
+	})
 }
 
 func TestQueryBounds(t *testing.T) {

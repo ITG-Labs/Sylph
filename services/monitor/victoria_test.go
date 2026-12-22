@@ -337,3 +337,131 @@ func TestQueryBoundsStorageHealth(t *testing.T) {
 		})
 	}
 }
+
+func TestQueryBoundsBatchConfirmation(t *testing.T) {
+	for _, stream := range []string{"metrics", "logs"} {
+		t.Run(stream, func(t *testing.T) {
+			f := setupEnrollment(t)
+			_, good := f.enroll(t, "")
+			_, lost := f.enroll(t, "")
+			at := f.now.Add(-time.Minute)
+			b := testMetrics(at)
+			b.Events = nil
+			b.Samples = []telemetry.Sample{{Metric: "cpu_percent", Value: 94}}
+			if stream == "logs" {
+				b = testLogs(at)
+			}
+			var imports atomic.Int32
+			both := make(chan struct{})
+			stored := make(chan []byte, 1)
+			readback := make(chan struct{}, 8)
+			var lostReads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/metrics":
+					stats := healthyStats
+					if imports.Load() == 2 {
+						stats = strings.Replace(stats, `vm_rows_inserted_total{type="vmimport"} 0`, `vm_rows_inserted_total{type="vmimport"} 1`, 1)
+						stats = strings.Replace(stats, `vl_rows_ingested_total{type="jsonline"} 0`, `vl_rows_ingested_total{type="jsonline"} 1`, 1)
+					}
+					fmt.Fprint(w, stats)
+				case "/api/v1/import", "/insert/jsonline":
+					data, _ := io.ReadAll(r.Body)
+					if strings.Contains(string(data), good.HostID) {
+						stored <- data
+					}
+					if imports.Add(1) == 2 {
+						close(both)
+					}
+					select {
+					case <-both:
+					case <-r.Context().Done():
+						return
+					}
+					if stream == "metrics" {
+						w.WriteHeader(204)
+					}
+				case "/api/v1/export", "/select/logsql/query":
+					if strings.Contains(r.FormValue("match[]")+r.FormValue("query"), good.HostID) {
+						select {
+						case data := <-stored:
+							w.Write(data)
+						case <-r.Context().Done():
+						}
+						return
+					}
+					if lostReads.Add(1) == 1 {
+						return
+					}
+					readback <- struct{}{}
+					<-r.Context().Done()
+				default:
+					t.Errorf("unexpected request %s", r.URL)
+				}
+			}))
+			defer server.Close()
+			v, err := NewVictoria(f.api.reg, server.URL, server.URL)
+			recoveryOK(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- v.Write(ctx, lost, b) }()
+			recoveryOK(t, v.Write(ctx, good, b))
+			select {
+			case err := <-done:
+				t.Fatalf("unconfirmed import returned before readback: %v", err)
+			case <-readback:
+			case <-ctx.Done():
+				t.Fatal("no confirmation read")
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("false ACK")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("confirmation HTTP was not cancelled")
+			}
+		})
+	}
+}
+
+func TestQueryBoundsConfirmationContents(t *testing.T) {
+	f := setupEnrollment(t)
+	_, id := f.enroll(t, "")
+	at := f.now.Add(-time.Hour)
+	metric := newMetric(map[string]string{"__name__": "disk_total_bytes", "host_id": id.HostID, "device": "root"}, at, 1000000000000)
+	event := newMetric(map[string]string{"__name__": "event_start", "host_id": id.HostID, "container": "one"}, at, 1)
+	log := logRow{HostID: id.HostID, At: at, ID: strings.Repeat("a", 64), Key: logKey(at, strings.Repeat("a", 64)), Message: "starting", Service: "core", Level: "INFO"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/export":
+			stale := metric
+			stale.Values[0]--
+			json.NewEncoder(w).Encode(stale)
+			json.NewEncoder(w).Encode(event)
+		case "/select/logsql/query":
+			stale := log
+			stale.Level = "ERROR"
+			json.NewEncoder(w).Encode(stale)
+		default:
+			t.Error("unexpected request")
+		}
+	}))
+	defer server.Close()
+	v, err := NewVictoria(f.api.reg, server.URL, server.URL)
+	recoveryOK(t, err)
+	for _, rows := range [][]metricRow{{metric}, {event, event}} {
+		ok, err := v.metrics.confirmMetrics(t.Context(), rows)
+		recoveryOK(t, err)
+		if ok {
+			t.Errorf("confirmed missing or different row: %v", rows)
+		}
+	}
+	ok, err := v.confirmLogs(t.Context(), []logRow{log})
+	recoveryOK(t, err)
+	if ok {
+		t.Fatal("confirmed same ID with different content")
+	}
+}
