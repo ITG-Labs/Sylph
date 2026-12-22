@@ -222,7 +222,9 @@ func (api *API) Handler() http.Handler {
 			}
 			if status != 0 {
 				if route, ok := enrollmentRoutes[pattern]; ok && status != http.StatusServiceUnavailable {
-					api.reg.auditDenial(r.Context(), "unknown", route.action)
+					if err := api.reg.auditDenial(r.Context(), "unknown", route.action); err != nil {
+						status = http.StatusServiceUnavailable
+					}
 				}
 				writeAPIError(w, status, "")
 				return

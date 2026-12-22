@@ -87,10 +87,12 @@ func validText(s string, maxRunes int) bool {
 
 const insertAudit = `INSERT INTO audit(at,actor,action,target,outcome) VALUES(?,?,?,?,?)`
 
-func (reg *Registry) auditDenial(ctx context.Context, actor, action string) {
-	if reg.check(ctx) == nil {
-		_, _ = reg.db.ExecContext(ctx, insertAudit, reg.now().Unix(), actor, action, "", "denied")
+func (reg *Registry) auditDenial(ctx context.Context, actor, action string) error {
+	if err := reg.check(ctx); err != nil {
+		return err
 	}
+	_, err := reg.db.ExecContext(ctx, insertAudit, reg.now().Unix(), actor, action, "", "denied")
+	return err
 }
 
 func (reg *Registry) transition(ctx context.Context, actor, action string, target *string, change func(*sql.Tx, time.Time) error) error {
@@ -98,7 +100,9 @@ func (reg *Registry) transition(ctx context.Context, actor, action string, targe
 		return err
 	}
 	if !validText(actor, 64) || *target != "" && uuid.Validate(*target) != nil {
-		reg.auditDenial(ctx, "unknown", action)
+		if err := reg.auditDenial(ctx, "unknown", action); err != nil {
+			return err
+		}
 		return errInvalidData
 	}
 	tx, err := reg.db.BeginTx(ctx, nil)
@@ -387,10 +391,10 @@ type enrollmentLimits struct {
 	counts map[string]int
 }
 
-func (l *enrollmentLimits) allow(now time.Time, key string, max int) bool {
+func (l *enrollmentLimits) allow(now func() time.Time, key string, max int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if minute := now.Unix() / 60; l.counts == nil || minute != l.minute {
+	if minute := now().Unix() / 60; l.counts == nil || minute > l.minute {
 		l.minute = minute
 		l.counts = make(map[string]int)
 	}
@@ -423,10 +427,12 @@ func (api *API) serveEnrollment(w http.ResponseWriter, r *http.Request, action s
 	ctx, id := r.Context(), r.PathValue("id")
 	actor := collector
 	deny := func(code int) {
-		api.reg.auditDenial(ctx, actor, action)
+		if err := api.reg.auditDenial(ctx, actor, action); err != nil {
+			code = http.StatusServiceUnavailable
+		}
 		writeAPIError(w, code, "")
 	}
-	now := api.reg.now()
+	now := api.reg.now
 	if action == "claim" || action == "poll" {
 		ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 		max := 60

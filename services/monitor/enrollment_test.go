@@ -227,6 +227,57 @@ func TestClaimRaceLimits(t *testing.T) {
 	}
 }
 
+type delayedClaimBody struct {
+	io.Reader
+	beforeRead func()
+}
+
+func (b *delayedClaimBody) Read(p []byte) (int, error) {
+	if b.beforeRead != nil {
+		b.beforeRead()
+		b.beforeRead = nil
+	}
+	return b.Reader.Read(p)
+}
+
+func TestClaimRaceMinuteBoundary(t *testing.T) {
+	f := setupEnrollment(t)
+	inv := f.invite(t, "")
+	claim := map[string]string{"token": inv.Token, "csr": "AQ=="}
+	data, err := json.Marshal(claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = "/enroll/claim"
+	f.now = f.now.Truncate(time.Minute).Add(59 * time.Second)
+	body := &delayedClaimBody{Reader: bytes.NewReader(data), beforeRead: func() {
+		f.now = f.now.Add(time.Second)
+		for range 10 {
+			f.call(t, path, claim, nil, 400, nil)
+		}
+	}}
+	req := httptest.NewRequest("POST", "https://example.invalid/v1"+path, body)
+	rec := httptest.NewRecorder()
+	f.api.Handler().ServeHTTP(rec, req)
+	if rec.Code != 429 {
+		t.Errorf("delayed body reset current quota: status=%d", rec.Code)
+	}
+	f.call(t, path, claim, nil, 429, nil)
+	f.now = f.now.Add(-time.Second)
+	f.call(t, path, claim, nil, 429, nil)
+	f.now = f.now.Add(time.Second)
+	body = &delayedClaimBody{Reader: bytes.NewReader(data), beforeRead: func() {
+		f.now = f.now.Add(time.Minute)
+	}}
+	req = httptest.NewRequest("POST", "https://example.invalid/v1"+path, body)
+	rec = httptest.NewRecorder()
+	f.api.Handler().ServeHTTP(rec, req)
+	if rec.Code != 400 {
+		t.Errorf("delayed body charged to previous minute: status=%d", rec.Code)
+	}
+	f.call(t, path, claim, nil, 400, nil)
+}
+
 func TestApprovalBinding(t *testing.T) {
 	f := setupEnrollment(t)
 	key, csr := collectorCSR(t)
@@ -334,6 +385,50 @@ func TestApprovalBindingDeniedAudit(t *testing.T) {
 	if rec.Code != 401 || err != nil || actor == inv.Token || outcome != "denied" {
 		t.Fatal("unauthenticated admin denial missing or caller-controlled actor trusted")
 	}
+}
+
+func TestApprovalBindingAuditFailure(t *testing.T) {
+	f := setupEnrollment(t)
+	inv := f.invite(t, "")
+	_, csr := collectorCSR(t)
+	reg := f.api.reg
+	if _, err := reg.db.Exec(`CREATE TRIGGER reject_audit BEFORE INSERT ON audit
+		BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	h := f.api.Handler()
+	check := func(t *testing.T, path string, panel bool, actor string) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "https://example.invalid/v1"+path, nil)
+		if panel {
+			req.TLS.PeerCertificates = []*x509.Certificate{f.panel}
+			req.Header.Set("X-Sylph-Actor", actor)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 503 || strings.Contains(rec.Body.String(), "audit unavailable") {
+			t.Fatalf("audit failure: status=%d, want sanitized 503", rec.Code)
+		}
+	}
+	revoke := "/admin/hosts/" + inv.HostID + "/revoke"
+	t.Run("authorization", func(t *testing.T) { check(t, revoke, false, "") })
+	t.Run("invalid actor header", func(t *testing.T) { check(t, revoke, true, " ") })
+	t.Run("invalid target", func(t *testing.T) { check(t, "/admin/hosts/invalid/revoke", true, "admin") })
+	t.Run("public validation", func(t *testing.T) { check(t, "/enroll/claim", false, "") })
+	t.Run("invalid actor transition", func(t *testing.T) {
+		if err := f.api.Revoke(t.Context(), inv.HostID, ""); err == nil || errors.Is(err, errInvalidData) {
+			t.Fatalf("audit failure lost: %v", err)
+		}
+	})
+	f.call(t, "/enroll/claim", map[string]any{"token": inv.Token, "csr": csr}, nil, 503, nil)
+	if _, err := reg.db.Exec("DROP TRIGGER reject_audit"); err != nil {
+		t.Fatal(err)
+	}
+	f.claim(t, inv, csr)
+	if err := reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("registry unavailable", func(t *testing.T) { check(t, revoke, false, "") })
 }
 
 func TestClaimRaceRevoke(t *testing.T) {
