@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -143,7 +144,9 @@ func activeCollector(t *testing.T, e *Engine, now time.Time) {
 func measure(t *testing.T, e *Engine, at time.Time, samples []telemetry.Sample, events ...telemetry.Event) {
 	t.Helper()
 	for i := range events {
-		events[i].At = at
+		if events[i].At.IsZero() {
+			events[i].At = at
+		}
 	}
 	b := telemetry.Batch{Stream: "metrics", At: at, Seq: uint64(at.UnixNano()), Samples: samples, Events: events}
 	recoveryOK(t, e.reg.writeTrust(t.Context(), func(tx *sql.Tx) error {
@@ -294,6 +297,196 @@ func TestRulesAtBoundaryRenewal(t *testing.T) {
 	recoveryOK(t, e.EvaluateCollector(ctx, testHostID))
 	if incidentCount(t, e, "closed_at IS NULL") != 1 {
 		t.Fatal("renewal not recovered")
+	}
+}
+
+func TestRulesRenewalRetry(t *testing.T) {
+	e, msg, now := incidentFixture(t)
+	activeCollector(t, e, *now)
+	for _, state := range []string{"failed", "pending", "failed", "unknown", "ok"} {
+		*now = now.Add(10 * time.Second)
+		measure(t, e, *now, nil, telemetry.Event{Kind: "collector", Fields: map[string]string{"renewal": state}})
+		recoveryOK(t, e.Deliver(t.Context()))
+		if state != "ok" && (incidentCount(t, e, "rule='renewal' AND closed_at IS NULL") != 1 || len(msg.sent) != 1) {
+			t.Fatalf("%s changed the failed renewal: %v", state, msg.sent)
+		}
+	}
+	if incidentCount(t, e, "rule='renewal' AND reason='recovered'") != 1 || len(msg.sent) != 2 {
+		t.Fatal(msg.sent)
+	}
+}
+
+func TestRulesCoreCertificates(t *testing.T) {
+	e, msg, now := incidentFixture(t)
+	ctx := t.Context()
+	start := *now
+	warn := []Problem{
+		{Key: "cert:core", Category: "cert", Level: 1, Text: "Серт ядра"},
+		{Key: "cert:ca", Category: "cert", Level: 1, Text: "Серт CA"},
+		{Key: "cert:service:bot", Category: "cert", Level: 1, Text: "Серт бота"},
+		{Key: "cert:node:edge", Category: "cert", Level: 1, Text: "Серт ноды"},
+		{Key: "cert:node:missing", Category: "cert", Level: 3, Text: "истёк 2020-01-01"},
+		{Key: "money:pending", Category: "money", Level: 1, Text: "платёж"},
+	}
+	observe := func(problems []Problem, deadline time.Time) {
+		t.Helper()
+		wire := map[string]any{"generated_at": *now, "problems": problems}
+		if !deadline.IsZero() {
+			wire["core"] = map[string]any{"cert_not_after": deadline, "ca_not_after": deadline}
+			wire["services"] = []map[string]any{{"cert_cn": "bot", "cert_not_after": deadline}}
+			wire["certificate_expiries"] = map[string]time.Time{"cert:node:edge": deadline}
+		}
+		data, err := json.Marshal(wire)
+		recoveryOK(t, err)
+		var st State
+		recoveryOK(t, json.Unmarshal(data, &st))
+		recoveryOK(t, e.ObserveCore(ctx, *now, &st, nil))
+		recoveryOK(t, e.Deliver(ctx))
+	}
+	observe(warn, start.Add(20*24*time.Hour))
+	if incidentCount(t, e, "rule='cert'") != 0 || len(msg.take()) != 1 {
+		t.Fatal("untyped or early Core warning bypassed rule")
+	}
+	*now = now.Add(30 * time.Second)
+	deadline := now.Add(14 * 24 * time.Hour)
+	observe(warn, deadline)
+	if incidentCount(t, e, "rule='cert'") != 0 {
+		t.Fatal("inclusive 14d threshold")
+	}
+	*now = now.Add(time.Nanosecond)
+	observe(warn, deadline)
+	if incidentCount(t, e, "source='core' AND rule='cert' AND level=1") != 4 || len(msg.take()) != 4 {
+		t.Fatal("missing typed warnings")
+	}
+	*now = now.Add(30 * time.Second)
+	observe(warn[5:], time.Time{})
+	if incidentCount(t, e, "rule='cert' AND closed_at IS NULL") != 4 || len(msg.take()) != 0 {
+		t.Fatal("missing deadlines are unknown")
+	}
+	*now = now.Add(30 * time.Second)
+	observe(warn[5:], now.Add(50*24*time.Hour))
+	if incidentCount(t, e, "rule='cert' AND reason='recovered'") != 4 || len(msg.take()) != 4 {
+		t.Fatal("typed renewal didn't recover")
+	}
+	recoveryOK(t, e.SetRule(ctx, "ivan", Rule{ID: "certificate", Threshold: 45 * 24, Enabled: true}))
+	*now = now.Add(30 * time.Second)
+	observe(warn[5:], now.Add(40*24*time.Hour))
+	if incidentCount(t, e, "rule='cert' AND closed_at IS NULL") != 4 || len(msg.take()) != 4 {
+		t.Fatal("edited threshold needs full inventory")
+	}
+	recoveryOK(t, e.SetRule(ctx, "ivan", Rule{ID: "certificate", Threshold: 45 * 24}))
+	*now = now.Add(30 * time.Second)
+	observe(warn, now.Add(time.Hour))
+	if incidentCount(t, e, "rule='cert' AND reason='disabled'") != 4 || incidentCount(t, e, "closed_at IS NULL") != 1 || len(msg.take()) != 0 {
+		t.Fatal("disable ignored or closed unrelated problem")
+	}
+}
+
+func TestLegacyCoreCertificateLevels(t *testing.T) {
+	e, msg, now := incidentFixture(t)
+	ctx := t.Context()
+	p := Problem{Key: "cert:service:bot", Category: "cert", Level: 1, Text: "Серт бота"}
+	st := &State{Problems: []Problem{p}}
+	path := filepath.Join(t.TempDir(), "state.json")
+	legacy := newTestMonitor(t, &fakeSource{state: st}, msg, path, now)
+	legacy.Tick(ctx)
+	if len(msg.take()) != 2 {
+		t.Fatal("legacy no longer accepts upstream alerts")
+	}
+	recoveryOK(t, e.ImportLegacy(ctx, path))
+	*now = now.Add(time.Second)
+	recoveryOK(t, e.ObserveCore(ctx, *now, st, nil))
+	if incidentCount(t, e, "rule='cert' AND closed_at IS NULL") != 1 {
+		t.Fatal("unknown legacy certificate lost")
+	}
+	until := now.Add(10 * 24 * time.Hour)
+	st.Services = []Service{{CertCN: "bot", CertNotAfter: &until}}
+	*now = now.Add(time.Second)
+	recoveryOK(t, e.ObserveCore(ctx, *now, st, nil))
+	recoveryOK(t, e.Deliver(ctx))
+	if len(msg.take()) != 0 {
+		t.Fatal("legacy certificate duplicated")
+	}
+	*now = now.Add(time.Second)
+	until = now.Add(-time.Hour)
+	st.Problems[0].Level = 3
+	recoveryOK(t, e.ObserveCore(ctx, *now, st, nil))
+	recoveryOK(t, e.Deliver(ctx))
+	if incidentCount(t, e, "object='cert:service:bot' AND rule='cert' AND level=3") != 1 || len(msg.take()) != 1 {
+		t.Fatal("lost expiry escalation")
+	}
+	recoveryOK(t, e.ExportLegacy(ctx, path))
+	out, err := os.ReadFile(path)
+	recoveryOK(t, err)
+	tr := NewTracker()
+	recoveryOK(t, tr.UnmarshalJSON(out))
+	if item := tr.entries[p.Key]; item == nil || item.SentLevel != 3 || len(tr.entries) != 1 {
+		t.Fatal(string(out))
+	}
+	recoveryOK(t, e.SetRule(ctx, "ivan", Rule{ID: "certificate", Threshold: 336}))
+	if incidentCount(t, e, "reason='disabled'") != 1 {
+		t.Fatal("disable left imported certificate open")
+	}
+}
+
+func TestRulesDockerExitOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		actions   []string
+		state     string
+		exit, oom int
+	}{
+		{"die before stop", []string{"exit", "stop", "start", "restart"}, "running", 0, 0},
+		{"stop before die", []string{"stop", "exit", "start"}, "running", 0, 0},
+		{"explicit restart", []string{"exit", "start", "restart"}, "running", 0, 0},
+		{"stays stopped", []string{"exit", "stop"}, "exited", 0, 0},
+		{"crash", []string{"exit"}, "exited", 1, 0},
+		{"auto start", []string{"exit", "start"}, "running", 1, 0},
+		{"unrelated stop", []string{"exit", "other-stop", "start"}, "running", 1, 0},
+		{"crash then planned", []string{"exit", "start", "exit", "stop", "start", "restart"}, "running", 1, 0},
+		{"planned then crash", []string{"exit", "stop", "start", "exit", "start"}, "running", 1, 0},
+		{"oom then stop", []string{"oom", "exit", "stop", "start"}, "running", 1, 1},
+		{"crash then restart", []string{"crash", "start", "restart"}, "running", 1, 0},
+		{"crash then stop", []string{"crash", "stop"}, "exited", 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, msg, now := incidentFixture(t)
+			activeCollector(t, e, *now)
+			docker := telemetry.Event{Kind: "docker_snapshot", Fields: map[string]string{"status": "complete"}}
+			container := telemetry.Event{Kind: "container", Container: "api", Fields: map[string]string{"state": tc.state, "trusted": "true", "instance": "a", "oom": "false"}}
+			events := []telemetry.Event{docker, container}
+			for i := len(tc.actions) - 1; i >= 0; i-- {
+				action, instance := tc.actions[i], "a"
+				if action == "other-stop" {
+					action, instance = "stop", "b"
+				}
+				fields := map[string]string{"instance": instance}
+				if action == "crash" {
+					action = "exit"
+					fields["exit_code"] = "1"
+				}
+				events = append(events, telemetry.Event{At: now.Add(time.Duration(i-len(tc.actions)) * time.Millisecond), Container: "api", Kind: action, Fields: fields})
+			}
+			measure(t, e, *now, nil, events...)
+			recoveryOK(t, e.Deliver(t.Context()))
+			if incidentCount(t, e, "rule='exit'") != tc.exit || incidentCount(t, e, "rule='oom'") != tc.oom || len(msg.sent) != tc.exit+tc.oom {
+				t.Fatal(msg.sent)
+			}
+			if tc.state == "exited" {
+				*now = now.Add(10 * time.Second)
+				measure(t, e, *now, nil, docker, container)
+				if incidentCount(t, e, "rule='exit' AND closed_at IS NULL") != tc.exit {
+					t.Fatal("lost exit status on next tick")
+				}
+			}
+			if tc.name == "stays stopped" {
+				*now = now.Add(10 * time.Second)
+				measure(t, e, *now, nil, docker, container, telemetry.Event{Kind: "start", Container: "api"}, telemetry.Event{Kind: "exit", Container: "api"})
+				if incidentCount(t, e, "rule='exit'") != 1 {
+					t.Fatal("stale stop hid later failure")
+				}
+			}
+		})
 	}
 }
 

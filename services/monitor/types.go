@@ -23,12 +23,15 @@ type Service struct {
 }
 
 type State struct {
-	GeneratedAt time.Time      `json:"generated_at"`
-	Problems    []Problem      `json:"problems"`
-	Nodes       map[string]int `json:"nodes"`
-	Services    []Service      `json:"services"`
-	Core        struct {
-		Version string `json:"version"`
+	GeneratedAt         time.Time            `json:"generated_at"`
+	Problems            []Problem            `json:"problems"`
+	Nodes               map[string]int       `json:"nodes"`
+	Services            []Service            `json:"services"`
+	CertificateExpiries map[string]time.Time `json:"certificate_expiries,omitempty"`
+	Core                struct {
+		Version      string     `json:"version"`
+		CertNotAfter *time.Time `json:"cert_not_after,omitempty"`
+		CANotAfter   *time.Time `json:"ca_not_after,omitempty"`
 	} `json:"core"`
 }
 

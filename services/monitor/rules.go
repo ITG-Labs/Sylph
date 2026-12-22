@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -116,7 +117,7 @@ func (e *Engine) SetRule(ctx context.Context, actor string, r Rule) error {
 
 func (e *Engine) resetRule(ctx context.Context, tx *sql.Tx, r Rule) error {
 	rows, err := tx.QueryContext(ctx, `SELECT source FROM incident_snapshots WHERE source GLOB 'host:*'
-		OR source GLOB 'collector:*' OR source GLOB 'certificate:*'`)
+		OR source GLOB 'collector:*' OR source GLOB 'certificate:*' OR (source='core' AND ?='certificate')`, r.ID)
 	if err != nil {
 		return err
 	}
@@ -139,7 +140,8 @@ func (e *Engine) resetRule(ctx context.Context, tx *sql.Tx, r Rule) error {
 		}
 		for key, item := range st.Tracker.entries {
 			external := r.ID == "third_party" && isContainerRule(item.Problem.Category) && st.Containers[item.Problem.Key].External
-			if item.Problem.Category != r.ID && !external {
+			coreCert := source == "core" && item.Problem.Category == "cert"
+			if item.Problem.Category != r.ID && !external && !coreCert {
 				continue
 			}
 			if r.Enabled && item.SentLevel > 0 {
@@ -192,6 +194,87 @@ func (e *Engine) ObserveCertificate(ctx context.Context, id string, expires time
 		now := e.reg.now().UTC()
 		return e.observeTx(ctx, tx, Snapshot{"certificate:" + id, now, !expires.IsZero(), certificateProblem(all["certificate"], id, id, now, expires)}, false)
 	})
+}
+
+func coreDeadlines(state *State) map[string]time.Time {
+	out := map[string]time.Time{}
+	if state == nil {
+		return out
+	}
+	add := func(key string, expiry *time.Time) {
+		if expiry != nil && !expiry.IsZero() {
+			out[key] = *expiry
+		}
+	}
+	add("cert:core", state.Core.CertNotAfter)
+	add("cert:ca", state.Core.CANotAfter)
+	for _, service := range state.Services {
+		if service.CertCN != "" {
+			add("cert:service:"+service.CertCN, service.CertNotAfter)
+		}
+	}
+	for key, expiry := range state.CertificateExpiries {
+		if strings.HasPrefix(key, "cert:") {
+			add(key, &expiry)
+		}
+	}
+	return out
+}
+
+func (e *Engine) observeCoreTx(ctx context.Context, tx *sql.Tx, s Snapshot, silent bool, state *State) error {
+	st, err := loadSource(ctx, tx, s.Source)
+	if err != nil || s.At.UnixNano() <= st.at && st.at != 0 {
+		return err
+	}
+	if !s.Complete {
+		return e.apply(ctx, tx, &st, s, silent, nil)
+	}
+	all, err := readRules(ctx, tx)
+	if err != nil {
+		return err
+	}
+	r := all["certificate"]
+	deadlines := coreDeadlines(state)
+	absent := map[string]string{}
+	for key, item := range st.Tracker.entries {
+		if item.Problem.Category != "cert" {
+			continue
+		}
+		if !r.Enabled {
+			absent[key] = "disabled"
+		} else if deadlines[item.Problem.Key].IsZero() {
+			absent[key] = "unknown"
+		}
+	}
+	upstream := map[string]Problem{}
+	problems := make([]Problem, 0, len(s.Problems))
+	for _, p := range s.Problems {
+		if p.Category == "cert" {
+			upstream[p.Key] = p
+		} else {
+			problems = append(problems, p)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(deadlines)) {
+		expiry := deadlines[key]
+		warning := certificateProblem(r, key, key, s.At, expiry)
+		if len(warning) == 0 {
+			continue
+		}
+		p, ok := upstream[key]
+		if !ok {
+			p = warning[0]
+			p.Category = "cert"
+			if !expiry.After(s.At) {
+				p.Level = 3
+			} else if expiry.Sub(s.At) <= 7*24*time.Hour {
+				p.Level = 2
+			}
+		}
+		problems = append(problems, p)
+	}
+	s.Problems = problems
+	return e.apply(ctx, tx, &st, s, silent, absent)
 }
 
 func (e *Engine) EvaluateCollector(ctx context.Context, host string) error {
@@ -348,7 +431,7 @@ func (f *evaluation) metrics(host string, b telemetry.Batch) {
 	for _, ev := range b.Events {
 		if ev.Kind == "collector" {
 			state := ev.Fields["renewal"]
-			if state == "failed" || state == "ok" || state == "pending" {
+			if state == "failed" || state == "ok" {
 				f.check("renewal", host, state == "failed", "не удалось продлить сертификат Collector")
 			}
 		}
@@ -356,10 +439,65 @@ func (f *evaluation) metrics(host string, b telemetry.Batch) {
 }
 
 type containerWindow struct {
-	External bool
-	Instance string
-	Counter  *uint64
-	Restarts []time.Time
+	External  bool
+	Instance  string
+	Stopped   bool   `json:",omitempty"`
+	StartedAt string `json:",omitempty"`
+	Counter   *uint64
+	Restarts  []time.Time
+}
+
+func (w *containerWindow) transitions(fields map[string]string, events []telemetry.Event) (bool, bool, []time.Time) {
+	slices.SortStableFunc(events, func(a, b telemetry.Event) int { return a.At.Compare(b.At) })
+	if started := fields["started_at"]; started != "" {
+		if started != w.StartedAt {
+			w.Stopped = false
+		}
+		w.StartedAt = started
+	}
+	oom := fields["oom"] == "true"
+	var unexpected, exited, beforeStart, sawExit, crashed bool
+	var restarts []time.Time
+	for _, ev := range events {
+		if instance := ev.Fields["instance"]; instance != "" && instance != w.Instance {
+			continue
+		}
+		switch ev.Kind {
+		case "stop":
+			w.Stopped = true
+		case "exit":
+			unexpected = unexpected || exited && (!w.Stopped || crashed)
+			switch ev.Fields["exit_code"] {
+			case "", "0", "137", "143":
+				crashed = false
+			default:
+				crashed = true
+			}
+			exited, sawExit = true, true
+		case "start":
+			unexpected = unexpected || beforeStart || crashed
+			beforeStart = exited && !w.Stopped
+			w.Stopped, exited, crashed = false, false, false
+		case "restart":
+			restarts = append(restarts, ev.At)
+			if exited {
+				w.Stopped = true
+			} else {
+				beforeStart = false
+			}
+		case "oom":
+			oom = true
+		}
+	}
+	state := fields["state"]
+	if crashed || oom || state == "dead" {
+		w.Stopped = false
+	}
+	exit := unexpected || beforeStart || state == "dead" || (exited || state == "exited") && !w.Stopped || oom && sawExit
+	if state == "running" {
+		w.Stopped = false
+	}
+	return exit, oom, restarts
 }
 
 func isContainerRule(id string) bool {
@@ -379,7 +517,7 @@ func (f *evaluation) docker(st *sourceState, live CollectorState) {
 	events := map[string][]telemetry.Event{}
 	for _, ev := range b.Events {
 		switch ev.Kind {
-		case "exit", "oom", "restart":
+		case "exit", "oom", "restart", "start", "stop":
 			events[ev.Container] = append(events[ev.Container], ev)
 		}
 	}
@@ -394,22 +532,7 @@ func (f *evaluation) docker(st *sourceState, live CollectorState) {
 		if w.Instance != fields["instance"] || w.External != external {
 			w = containerWindow{External: external, Instance: fields["instance"]}
 		}
-		exit := fields["state"] == "exited" || fields["state"] == "dead"
-		oom := fields["oom"] == "true"
-		var restarts []time.Time
-		for _, ev := range events[id] {
-			if instance := ev.Fields["instance"]; instance != "" && instance != w.Instance {
-				continue
-			}
-			switch ev.Kind {
-			case "exit":
-				exit = true
-			case "oom":
-				oom = true
-			case "restart":
-				restarts = append(restarts, ev.At)
-			}
-		}
+		exit, oom, restarts := w.transitions(fields, events[id])
 		if exit || fields["state"] != "unknown" {
 			f.check("exit", id, exit, id+": неожиданный выход")
 		}

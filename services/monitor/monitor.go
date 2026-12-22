@@ -116,7 +116,7 @@ func (e *Engine) ObserveCore(ctx context.Context, at time.Time, st *State, cause
 		if err := e.observeTx(ctx, tx, link, false); err != nil {
 			return err
 		}
-		return e.observeTx(ctx, tx, core, false)
+		return e.observeCoreTx(ctx, tx, core, false, st)
 	})
 }
 

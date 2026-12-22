@@ -107,6 +107,9 @@ func (e *Engine) Reconcile(ctx context.Context, s Snapshot, confirmed []int64) e
 }
 
 func (e *Engine) observeTx(ctx context.Context, tx *sql.Tx, s Snapshot, silent bool) error {
+	if s.Source == "core" {
+		return e.observeCoreTx(ctx, tx, s, silent, nil)
+	}
 	st, err := loadSource(ctx, tx, s.Source)
 	if err != nil {
 		return err
