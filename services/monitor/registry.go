@@ -1,0 +1,225 @@
+package monitor
+
+import (
+	"context"
+	"crypto/x509"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
+)
+
+type Identity struct {
+	HostID     string
+	Generation uint64
+	Serial     string
+}
+
+type Registry struct {
+	db   *sql.DB
+	dir  string
+	file os.FileInfo
+	id   string
+}
+
+const (
+	registryFile     = "registry.db"
+	sqliteHeaderSize = 100
+)
+
+var errInactive = errors.New("inactive collector credential")
+
+func OpenRegistry(ctx context.Context, dir string) (*Registry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if dir == "" {
+		return nil, errors.New("registry directory required")
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() || dir == "/" {
+		return nil, errors.New("invalid registry directory")
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, registryFile)
+	info, err := os.Lstat(path)
+	fresh := errors.Is(err, os.ErrNotExist)
+	if fresh {
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+				return nil, errors.New("missing registry with existing SQLite sidecar")
+			}
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, err
+		}
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+		info, err = os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
+	} else if !info.Mode().IsRegular() || info.Size() < sqliteHeaderSize {
+		return nil, errors.New("invalid registry file")
+	}
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_pragma=foreign_keys(1)&_pragma=busy_timeout(3000)&_txlock=immediate"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	reg := &Registry{db: db, dir: dir, file: info}
+	if err := reg.migrate(ctx, fresh); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open registry: %w", err)
+	}
+	return reg, nil
+}
+
+func (reg *Registry) Close() error {
+	return reg.db.Close()
+}
+
+func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
+	if !fresh {
+		var result string
+		if err := reg.db.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&result); err != nil {
+			return err
+		}
+		if result != "ok" {
+			return errors.New("registry integrity check failed")
+		}
+		var version int
+		if err := reg.db.QueryRowContext(ctx, "SELECT version, id FROM schema_version").Scan(&version, &reg.id); err != nil {
+			return err
+		}
+		if version != 1 || uuid.Validate(reg.id) != nil {
+			return fmt.Errorf("unsupported registry schema or identity (version %d)", version)
+		}
+		var tables int
+		if err := reg.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema
+			WHERE type='table' AND name IN ('hosts','bindings','requests','credentials','audit')`).Scan(&tables); err != nil {
+			return err
+		}
+		if tables != 5 {
+			return errors.New("incomplete registry schema")
+		}
+	}
+	var journal string
+	if err := reg.db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journal); err != nil {
+		return err
+	}
+	if journal != "wal" {
+		return errors.New("registry requires WAL")
+	}
+	if !fresh {
+		return reg.check(ctx)
+	}
+	tx, err := reg.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, schemaV1); err != nil {
+		return err
+	}
+	reg.id = uuid.NewString()
+	if _, err := tx.ExecContext(ctx, "INSERT INTO schema_version(id,version,state_version) VALUES (?,1,0)", reg.id); err != nil {
+		return err
+	}
+	for _, table := range []string{"hosts", "bindings", "requests", "credentials", "audit"} {
+		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
+			stmt := fmt.Sprintf(`CREATE TRIGGER %s_%s AFTER %s ON %s BEGIN
+				UPDATE schema_version SET state_version=state_version+1; END`, table, op, op, table)
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+const schemaV1 = `
+CREATE TABLE schema_version (
+	singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL,
+	version INTEGER NOT NULL, state_version INTEGER NOT NULL CHECK(state_version>=0)
+) STRICT;
+CREATE TABLE hosts (
+	id TEXT PRIMARY KEY, name TEXT NOT NULL, location TEXT NOT NULL DEFAULT '',
+	logs_allowed INTEGER NOT NULL DEFAULT 0 CHECK(logs_allowed IN (0,1)),
+	generation INTEGER NOT NULL DEFAULT 0 CHECK(generation>=0),
+	status TEXT NOT NULL DEFAULT 'pending'
+) STRICT;
+CREATE TABLE bindings (
+	host_id TEXT NOT NULL REFERENCES hosts(id), role TEXT NOT NULL, cn TEXT NOT NULL,
+	PRIMARY KEY(role,cn)
+) STRICT;
+CREATE TABLE requests (
+	id TEXT PRIMARY KEY, host_id TEXT NOT NULL REFERENCES hosts(id),
+	token_hash BLOB UNIQUE, secret_hash BLOB UNIQUE, csr BLOB, fingerprint TEXT,
+	actor TEXT NOT NULL, status TEXT NOT NULL, expires_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE credentials (
+	serial TEXT PRIMARY KEY, host_id TEXT NOT NULL REFERENCES hosts(id),
+	generation INTEGER NOT NULL CHECK(generation>0), cert_der BLOB NOT NULL,
+	request_id TEXT REFERENCES requests(id), expires_at INTEGER NOT NULL, revoked_at INTEGER
+) STRICT;
+CREATE INDEX credentials_host ON credentials(host_id, generation);
+CREATE TABLE audit (
+	id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL,
+	action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL
+) STRICT;`
+
+func (reg *Registry) check(ctx context.Context) error {
+	if reg == nil {
+		return errors.New("registry unavailable")
+	}
+	info, err := os.Lstat(filepath.Join(reg.dir, registryFile))
+	if err != nil || !os.SameFile(reg.file, info) || info.Size() < sqliteHeaderSize {
+		return errors.New("registry file changed")
+	}
+	var state int64
+	return reg.db.QueryRowContext(ctx, "SELECT state_version FROM schema_version WHERE version=1 AND id=?", reg.id).Scan(&state)
+}
+
+func (reg *Registry) Active(ctx context.Context, cert *x509.Certificate) (Identity, error) {
+	if cert == nil || cert.SerialNumber == nil || len(cert.Subject.OrganizationalUnit) != 1 || cert.Subject.OrganizationalUnit[0] != "collector" {
+		return Identity{}, errInactive
+	}
+	if err := reg.check(ctx); err != nil {
+		return Identity{}, err
+	}
+	id := Identity{HostID: cert.Subject.CommonName, Serial: cert.SerialNumber.String()}
+	err := reg.db.QueryRowContext(ctx, `SELECT c.generation FROM credentials c JOIN hosts h ON h.id=c.host_id
+		WHERE c.serial=? AND c.host_id=? AND c.cert_der=? AND c.revoked_at IS NULL AND c.expires_at>?
+		AND h.status='active' AND h.generation=c.generation`, id.Serial, id.HostID, cert.Raw, time.Now().Unix()).Scan(&id.Generation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Identity{}, errInactive
+	}
+	if err != nil {
+		return Identity{}, err
+	}
+	if cert.Subject.SerialNumber != strconv.FormatUint(id.Generation, 10) {
+		return Identity{}, errInactive
+	}
+	return id, nil
+}

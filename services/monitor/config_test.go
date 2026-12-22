@@ -8,12 +8,38 @@ import (
 
 func setBase(t *testing.T) {
 	t.Helper()
+	t.Setenv("SYLPH_MONITOR_EXTENDED", "")
+	t.Setenv("SYLPH_MONITOR_LISTEN", "")
 	t.Setenv("SYLPH_CORE_URL", "https://core.example:443")
 	t.Setenv("SYLPH_TLS_CERT", "/certs/cert.pem")
 	t.Setenv("SYLPH_TLS_KEY", "/certs/key.pem")
 	t.Setenv("SYLPH_CA_CERT", "/certs/ca.pem")
 	t.Setenv("SYLPH_MONITOR_BOT_TOKEN", "123:secret")
 	t.Setenv("SYLPH_MONITOR_CHAT_IDS", "111, 222")
+}
+
+func TestLegacyMonitor(t *testing.T) {
+	setBase(t)
+	for _, v := range []string{"", "false"} {
+		t.Setenv("SYLPH_MONITOR_EXTENDED", v)
+		t.Setenv("SYLPH_MONITOR_LISTEN", ":8443")
+		legacy, err := LoadConfig()
+		if err != nil || legacy.Extended || legacy.Listen != "" {
+			t.Fatalf("legacy config enabled API or failed: %v", err)
+		}
+	}
+	t.Setenv("SYLPH_MONITOR_EXTENDED", "true")
+	for addr, want := range map[string]string{"": ":9443", "127.0.0.1:8443": "127.0.0.1:8443"} {
+		t.Setenv("SYLPH_MONITOR_LISTEN", addr)
+		cfg, err := LoadConfig()
+		if err != nil || !cfg.Extended || cfg.Listen != want {
+			t.Fatalf("extended listen %q: want %q, err=%v", addr, want, err)
+		}
+	}
+	t.Setenv("SYLPH_MONITOR_EXTENDED", "typo")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("invalid opt-in accepted")
+	}
 }
 
 func TestLoadConfigDefaults(t *testing.T) {

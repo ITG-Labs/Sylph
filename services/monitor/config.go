@@ -11,6 +11,8 @@ import (
 )
 
 type Config struct {
+	Extended    bool
+	Listen      string
 	CoreURL     string
 	TLSCert     string
 	TLSKey      string
@@ -35,6 +37,14 @@ func LoadConfig() (*Config, error) {
 		BotToken:    os.Getenv("SYLPH_MONITOR_BOT_TOKEN"),
 		StatePath:   envOr("SYLPH_MONITOR_STATE_PATH", "state.json"),
 		TelegramAPI: strings.TrimRight(envOr("SYLPH_TELEGRAM_API", "https://api.telegram.org"), "/"),
+	}
+	extended, err := strconv.ParseBool(envOr("SYLPH_MONITOR_EXTENDED", "false"))
+	if err != nil {
+		return nil, errors.New("SYLPH_MONITOR_EXTENDED must be a boolean")
+	}
+	if extended {
+		cfg.Extended = true
+		cfg.Listen = envOr("SYLPH_MONITOR_LISTEN", ":9443")
 	}
 	if cfg.CoreURL == "" {
 		return nil, errors.New("SYLPH_CORE_URL is required")
