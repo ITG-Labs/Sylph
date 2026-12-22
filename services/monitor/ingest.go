@@ -265,7 +265,7 @@ func (reg *Registry) receipt(ctx context.Context, id Identity, b telemetry.Batch
 		}
 		var committed sql.NullInt64
 		if !commit {
-			committed, err = reserveReceipt(ctx, tx, id, b, digest, now)
+			committed, err = reg.reserveReceipt(ctx, tx, id, b, digest, now)
 			if err != nil || !committed.Valid {
 				return err
 			}
@@ -287,17 +287,16 @@ func (reg *Registry) receipt(ctx context.Context, id Identity, b telemetry.Batch
 	return ack, err
 }
 
-func reserveReceipt(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.Batch, digest []byte, now time.Time) (sql.NullInt64, error) {
+func (reg *Registry) reserveReceipt(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.Batch, digest []byte, now time.Time) (sql.NullInt64, error) {
 	var committed sql.NullInt64
 	retention := telemetry.MetricRetention
 	if b.Stream == "logs" {
 		retention = telemetry.LogRetention
 	}
-	expires := b.At.Add(retention)
-	if expires.Before(now) {
+	if b.At.Add(retention).Before(now) {
 		return committed, errBatchExpired
 	}
-	if _, err := pruneReceipts(ctx, tx, now); err != nil {
+	if _, err := reg.pruneReceipts(ctx, tx, now); err != nil {
 		return committed, err
 	}
 	var stored []byte
@@ -305,17 +304,37 @@ func reserveReceipt(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.Ba
 		WHERE host_id=? AND generation=? AND stream=? AND id=?`,
 		id.HostID, id.Generation, b.Stream, b.ID).Scan(&stored, &committed)
 	if errors.Is(err, sql.ErrNoRows) {
+		latest := b.At
+		for _, record := range b.Logs {
+			if record.At.After(latest) {
+				latest = record.At
+			}
+		}
+		for _, event := range b.Events {
+			if event.At.After(latest) {
+				latest = event.At
+			}
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO receipts(host_id,generation,stream,id,digest,expires_at)
-			VALUES(?,?,?,?,?,?)`, id.HostID, id.Generation, b.Stream, b.ID, digest, expires.UnixNano())
+			VALUES(?,?,?,?,?,?)`, id.HostID, id.Generation, b.Stream, b.ID, digest, latest.Add(retention).UnixNano())
 	} else if err == nil && !bytes.Equal(stored, digest) {
 		err = errBatchConflict
 	}
 	return committed, err
 }
 
-func pruneReceipts(ctx context.Context, tx *sql.Tx, now time.Time) (int64, error) {
+func (reg *Registry) pruneReceipts(ctx context.Context, tx *sql.Tx, now time.Time) (int64, error) {
+	args := []any{now.UnixNano()}
+	for _, limits := range []*ingestLimits{&reg.metrics, &reg.logs} {
+		limits.mu.Lock()
+		for host, key := range limits.writing {
+			args = append(args, host, key.digest[:])
+		}
+		limits.mu.Unlock()
+	}
+	exclude := strings.Repeat(" AND (host_id,digest) != (?,?)", (len(args)-1)/2)
 	res, err := tx.ExecContext(ctx, `DELETE FROM receipts WHERE rowid IN (
-		SELECT rowid FROM receipts WHERE expires_at<? ORDER BY expires_at LIMIT 256)`, now.UnixNano())
+		SELECT rowid FROM receipts WHERE expires_at<?`+exclude+` ORDER BY expires_at LIMIT 256)`, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -329,7 +348,7 @@ func (reg *Registry) PruneReceipts(ctx context.Context) (int64, error) {
 	var n int64
 	err := reg.writeTrust(ctx, func(tx *sql.Tx) error {
 		var err error
-		n, err = pruneReceipts(ctx, tx, reg.now())
+		n, err = reg.pruneReceipts(ctx, tx, reg.now())
 		return err
 	})
 	return n, err

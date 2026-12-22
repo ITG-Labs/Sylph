@@ -367,6 +367,45 @@ func TestIngestReplay(t *testing.T) {
 		}
 		f.sendBatch(t, cert, testMetrics(f.now), 200)
 	})
+	t.Run("retain through newest record and event", func(t *testing.T) {
+		f := setupEnrollment(t)
+		cert, _ := f.enroll(t, "")
+		writes := 0
+		f.api.SetSink(ingestWriter(func(context.Context, Identity, telemetry.Batch) error {
+			writes++
+			return nil
+		}))
+		logs := testLogs(f.now.Add(-14 * 24 * time.Hour))
+		logs.Logs[0].At = logs.At
+		logs.Logs = append(logs.Logs, testLogs(f.now.Add(time.Second)).Logs[0])
+		logs.Logs[1].ID = strings.Repeat("c", 64)
+		metrics := testMetrics(f.now.Add(-90 * 24 * time.Hour))
+		metrics.Events = append(metrics.Events, telemetry.Event{Kind: "restart", ID: "latest", Container: "prod.core.1", At: f.now})
+		f.sendBatch(t, cert, logs, 200)
+		f.sendBatch(t, cert, metrics, 200)
+		f.now = f.now.Add(time.Second)
+		prune := func(want int64) {
+			t.Helper()
+			n, err := f.api.reg.PruneReceipts(t.Context())
+			if err != nil || n != want {
+				t.Errorf("pruned=%d, want %d: %v", n, want, err)
+			}
+		}
+		prune(0)
+		f.sendBatch(t, cert, testLogs(f.now), 409)
+		f.sendBatch(t, cert, testMetrics(f.now), 409)
+		if writes != 2 {
+			t.Fatalf("changed content reached sink: %d writes", writes)
+		}
+		f.now = logs.Logs[1].At.Add(14 * 24 * time.Hour)
+		prune(0)
+		f.now = f.now.Add(time.Nanosecond)
+		prune(1)
+		f.now = metrics.Events[2].At.Add(90 * 24 * time.Hour)
+		prune(0)
+		f.now = f.now.Add(time.Nanosecond)
+		prune(1)
+	})
 	t.Run("automatic cleanup and delayed sink", func(t *testing.T) {
 		f := setupEnrollment(t)
 		cert, id := f.enroll(t, "")
@@ -380,6 +419,76 @@ func TestIngestReplay(t *testing.T) {
 			t.Fatalf("delayed commit changed live state: %v", err)
 		}
 	})
+	for _, mode := range []string{"scheduled", "admission", "restart"} {
+		t.Run("reservation during "+mode, func(t *testing.T) {
+			f := setupEnrollment(t)
+			cert, id := f.enroll(t, "")
+			other, _ := f.enroll(t, "")
+			start, release := make(chan struct{}), make(chan struct{})
+			api := f.api
+			api.SetSink(ingestWriter(func(_ context.Context, got Identity, _ telemetry.Batch) error {
+				if got == id {
+					close(start)
+					select {
+					case <-release:
+					case <-time.After(5 * time.Second):
+						t.Error("cleanup stalled while sink was blocked")
+					}
+				}
+				return nil
+			}))
+			b := testMetrics(f.now.Add(-90 * 24 * time.Hour))
+			if mode == "admission" {
+				b = testLogs(f.now.Add(-14 * 24 * time.Hour))
+				b.Logs[0].At = b.At
+			}
+			body, err := json.Marshal(b)
+			recoveryOK(t, err)
+			body = packed(t, body)
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() { done <- postTelemetry(api, cert, b.Stream, body) }()
+			select {
+			case <-start:
+			case w := <-done:
+				t.Fatalf("sink skipped: %d", w.Code)
+			}
+			prune := func(want int64) {
+				t.Helper()
+				n, err := f.api.reg.PruneReceipts(t.Context())
+				if err != nil || n != want {
+					t.Errorf("pruned=%d, want %d: %v", n, want, err)
+				}
+			}
+			func() {
+				defer close(release)
+				f.now = f.now.Add(time.Hour)
+				switch mode {
+				case "scheduled":
+					prune(0)
+				case "admission":
+					f.sendBatch(t, other, testMetrics(f.now), 200)
+				case "restart":
+					recoveryOK(t, api.reg.Close())
+					f.reopen(t)
+					prune(1)
+				}
+			}()
+			w := <-done
+			if mode == "restart" {
+				if w.Code != 503 {
+					t.Fatalf("closed registry returned %d", w.Code)
+				}
+				f.api.SetSink(ingestWriter(func(context.Context, Identity, telemetry.Batch) error { return nil }))
+				f.sendBatch(t, cert, testMetrics(f.now), 200)
+				return
+			}
+			var ack telemetry.Ack
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &ack) != nil || ack.ID != b.ID {
+				t.Fatalf("blocked writer: %d %s", w.Code, w.Body)
+			}
+			prune(1)
+		})
+	}
 	t.Run("expiry between validation and reservation", func(t *testing.T) {
 		f := setupEnrollment(t)
 		cert, id := f.enroll(t, "")
@@ -389,6 +498,7 @@ func TestIngestReplay(t *testing.T) {
 			return nil
 		}))
 		b := testMetrics(f.now.Add(-90 * 24 * time.Hour))
+		b.Events = append(b.Events, telemetry.Event{Kind: "oom", ID: "fresh", Container: "prod.core.1", At: f.now})
 		f.sendBatch(t, cert, b, 200)
 		recoveryOK(t, telemetry.Validate(b, f.now))
 		f.now = f.now.Add(time.Nanosecond)
