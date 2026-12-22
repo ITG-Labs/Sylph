@@ -1,0 +1,339 @@
+package monitor
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ITG-Labs/sylph/pkg/telemetry"
+)
+
+func storageProject(t *testing.T) func(...string) string {
+	t.Helper()
+	if os.Getenv("SYLPH_TEST_VICTORIA") != "1" {
+		t.Skip("set SYLPH_TEST_VICTORIA=1 for disposable Docker Compose storage")
+	}
+	project := "sylph-victoria-" + strings.ToLower(rand.Text())
+	run := func(args ...string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		cmd := []string{"compose", "-p", project, "-f", "../../deploy/test/monitor/storage.yml"}
+		out, err := exec.CommandContext(ctx, "docker", append(cmd, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %v: %v: %s", project, args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	t.Cleanup(func() {
+		run("down", "-v")
+		t.Log("removed", project)
+	})
+	run("up", "--pull", "never", "-d", "--wait")
+	return run
+}
+
+func storageAddress(t *testing.T, run func(...string) string, name, port string) string {
+	t.Helper()
+	addr := run("port", name, port)
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host != "127.0.0.1" {
+		t.Fatalf("unsafe bind %q", addr)
+	}
+	t.Log(name, addr)
+	return "http://" + addr
+}
+
+func waitStorage(t *testing.T, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(25 * time.Second)
+	for !check() {
+		if time.Now().After(deadline) {
+			t.Fatal("storage did not become ready")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+func TestVictoriaRoundTrip(t *testing.T) {
+	run := storageProject(t)
+	f := setupEnrollment(t)
+	cert, id := f.enroll(t, "")
+	other, _ := f.enroll(t, "")
+	ctx := t.Context()
+	connect := func() *Victoria {
+		vm := storageAddress(t, run, "vm", "8428")
+		vl := storageAddress(t, run, "vl", "9428")
+		v, err := NewVictoria(f.api.reg, vm, vl)
+		recoveryOK(t, err)
+		f.api.SetSink(v)
+		for _, stream := range []string{"metrics", "logs"} {
+			waitStorage(t, func() bool {
+				h, err := v.Health(ctx, stream)
+				return err == nil && h.FreeBytes > 0 && !h.ReadOnly
+			})
+		}
+		return v
+	}
+	v := connect()
+	start := f.now.Add(-4 * time.Hour).Add(123 * time.Millisecond)
+	end := start.Add(4 * time.Hour)
+	for i, value := range []float64{10, 94, 20} {
+		at := start.Add([]time.Duration{0, 10 * time.Second, 40 * time.Second}[i])
+		b := testMetrics(at)
+		b.ID = fmt.Sprint("batch", i)
+		b.Samples = []telemetry.Sample{{Metric: "cpu_percent", Value: value}, {Metric: "container_cpu_percent", Container: "prod.core.1", Value: value}}
+		f.sendBatch(t, cert, b, 200)
+		if i == 0 {
+			b.Samples[0].Value = 100
+			f.sendBatch(t, other, b, 200)
+		}
+	}
+	q := RangeQuery{HostID: id.HostID, Metric: "cpu_percent", From: start, To: end}
+	at := start.Add(54321 * time.Nanosecond)
+	b := testLogs(at)
+	b.Logs = nil
+	for i := 0; i < 202; i++ {
+		record := telemetry.Record{ID: fmt.Sprintf("%064x", i), Service: "panel", Level: "INFO", Message: "starting", At: at}
+		if i < 2 {
+			record.Service = "core"
+			record.Message = "http_request"
+			record.RequestID = testHostID
+			record.Fields = map[string]string{"method": "GET", "status": "200"}
+		}
+		b.Logs = append(b.Logs, record)
+	}
+	f.sendBatch(t, cert, b, 200)
+	b.ID = "retry"
+	f.sendBatch(t, cert, b, 200)
+	foreign := testLogs(at.Add(time.Second))
+	foreign.Logs[0].Service = "bot"
+	f.sendBatch(t, other, foreign, 200)
+	lq := LogQuery{HostID: id.HostID, From: start, To: end, Service: "core", Level: "INFO", Text: "request", RequestID: testHostID}
+	check := func() {
+		t.Helper()
+		waitStorage(t, func() bool {
+			got, err := v.Range(ctx, q)
+			recoveryOK(t, err)
+			if len(got) == 0 {
+				return false
+			}
+			p := got[0].Points
+			if len(got) != 1 || len(p) != 720 || p[0].Max == nil || p[2].Avg == nil {
+				return false
+			}
+			if *p[0].Max != 94 || *p[0].Min != 10 || *p[0].Avg != 52 || p[1].Min != nil || p[1].Avg != nil || p[1].Max != nil || *p[2].Avg != 20 {
+				t.Fatalf("peak/gap: %+v, %v %v %v", p[:3], *p[0].Max, *p[0].Min, *p[0].Avg)
+			}
+			return true
+		})
+		waitStorage(t, func() bool {
+			page, err := v.Logs(ctx, lq)
+			recoveryOK(t, err)
+			if len(page.Items) == 0 {
+				return false
+			}
+			if len(page.Items) != 2 || page.Items[0].ID == page.Items[1].ID || page.Items[0].Fields["method"] != "GET" || !page.Items[1].At.Equal(at) {
+				t.Fatalf("same timestamp: %+v", page)
+			}
+			return true
+		})
+	}
+	check()
+	short := q
+	short.To = start.Add(10500 * time.Millisecond)
+	shortSeries, err := v.Range(ctx, short)
+	recoveryOK(t, err)
+	if len(shortSeries) != 1 || len(shortSeries[0].Points) != 2 || shortSeries[0].Points[1].Max == nil || *shortSeries[0].Points[1].Max != 94 {
+		t.Fatal("lost partial last interval", shortSeries)
+	}
+	excluded := lq
+	excluded.To = at
+	empty, err := v.Logs(ctx, excluded)
+	recoveryOK(t, err)
+	if len(empty.Items) != 0 {
+		t.Fatal("end of window is exclusive")
+	}
+	included := lq
+	included.From, included.To = at, at.Add(time.Nanosecond)
+	tiny, err := v.Logs(ctx, included)
+	recoveryOK(t, err)
+	if len(tiny.Items) != 2 {
+		t.Fatal("lost timestamp precision")
+	}
+	run("restart")
+	v = connect()
+	check()
+	container := q
+	container.Container = "prod.core.1"
+	container.Metric = "container_cpu_percent"
+	got, err := v.Range(ctx, container)
+	recoveryOK(t, err)
+	if len(got) != 1 || got[0].Label != "prod.core.1" {
+		t.Fatalf("container: %v", got)
+	}
+	all := LogQuery{HostID: id.HostID, From: start, To: end}
+	ids := map[string]bool{}
+	for n := 0; n < 5; n++ {
+		page, err := v.Logs(ctx, all)
+		recoveryOK(t, err)
+		if len(page.Items) > 200 {
+			t.Fatal("oversized page")
+		}
+		for _, r := range page.Items {
+			if ids[r.ID] {
+				t.Fatal("duplicate across pages", r.ID)
+			}
+			ids[r.ID] = true
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		all.Cursor = page.NextCursor
+	}
+	if len(ids) != 202 || all.Cursor == "" {
+		t.Fatalf("pagination: got %d", len(ids))
+	}
+	for _, text := range []string{`" or * | limit 100`, `.*`, `\`, "a\nb"} {
+		special := lq
+		special.Text = text
+		page, err := v.Logs(ctx, special)
+		recoveryOK(t, err)
+		if len(page.Items) != 0 {
+			t.Fatal("literal filter matched", text)
+		}
+	}
+	page, err := v.Logs(ctx, LogQuery{HostID: id.HostID, Service: "bot", From: start, To: end})
+	recoveryOK(t, err)
+	if len(page.Items) != 0 {
+		t.Fatal("foreign host returned")
+	}
+	run("stop", "vl")
+	if err := v.Write(ctx, id, b); err == nil {
+		t.Fatal("logs accepted during outage")
+	}
+	recoveryOK(t, v.Write(ctx, id, testMetrics(start)))
+	run("start", "vl")
+	v = connect()
+	run("stop", "vm")
+	if err := v.Write(ctx, id, testMetrics(start)); err == nil {
+		t.Fatal("metrics accepted during outage")
+	}
+	recoveryOK(t, v.Write(ctx, id, b))
+}
+
+func TestQueryBoundsRevokeStorage(t *testing.T) {
+	for _, stream := range []string{"metrics", "logs"} {
+		t.Run(stream, func(t *testing.T) {
+			f := setupEnrollment(t)
+			cert, id := f.enroll(t, "")
+			started, stopped := make(chan struct{}), make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/metrics" {
+					fmt.Fprint(w, healthyStats)
+					return
+				}
+				io.Copy(io.Discard, r.Body)
+				close(started)
+				select {
+				case <-r.Context().Done():
+					close(stopped)
+				case <-time.After(4 * time.Second):
+					t.Error("uncancelled HTTP import")
+				}
+			}))
+			defer server.Close()
+			v, err := NewVictoria(f.api.reg, server.URL, server.URL)
+			recoveryOK(t, err)
+			f.api.SetSink(v)
+			b := testMetrics(f.now)
+			if stream == "logs" {
+				b = testLogs(f.now)
+			}
+			data, err := json.Marshal(b)
+			recoveryOK(t, err)
+			data = packed(t, data)
+			done := make(chan int, 1)
+			go func() { done <- postTelemetry(f.api, cert, stream, data).Code }()
+			select {
+			case <-started:
+			case code := <-done:
+				t.Fatal("never started", code)
+			case <-time.After(3 * time.Second):
+				t.Fatal("no import")
+			}
+			recoveryOK(t, f.api.Revoke(t.Context(), id.HostID, "admin"))
+			select {
+			case <-stopped:
+			case <-time.After(2 * time.Second):
+				t.Fatal("storage HTTP still active")
+			}
+			if code := <-done; code == 200 {
+				t.Fatal("revoked import acknowledged")
+			}
+		})
+	}
+}
+
+const healthyStats = `vm_free_disk_space_bytes{path="/data"} 900000000
+vm_storage_is_read_only{path="/data"} 0
+vm_rows_ignored_total{reason="small_timestamp"} 0
+vm_rows_invalid_total{type="vmimport"} 0
+vm_rows_inserted_total{type="vmimport"} 0
+vl_free_disk_space_bytes{path="/data"} 900000000
+vl_storage_is_read_only{path="/data"} 0
+vl_rows_dropped_total{reason="too_small_timestamp"} 0
+vl_http_errors_total{path="/insert/jsonline"} 0
+vl_rows_ingested_total{type="jsonline"} 0
+`
+
+func TestQueryBoundsStorageHealth(t *testing.T) {
+	f := setupEnrollment(t)
+	_, id := f.enroll(t, "")
+	for _, tc := range []struct {
+		name, stats    string
+		status, writes int
+	}{
+		{"disk full", strings.ReplaceAll(healthyStats, "900000000", "1000"), 204, 0},
+		{"configured reserve", healthyStats + "vm_free_disk_space_limit_bytes 999000000\n", 204, 0},
+		{"readonly", strings.ReplaceAll(healthyStats, `only{path="/data"} 0`, `only{path="/data"} 1`), 204, 0},
+		{"missing", "", 204, 0},
+		{"backend error", healthyStats, 500, 1},
+		{"ignored rows", healthyStats, 204, 1},
+		{"silent drop", healthyStats, 204, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var imports atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/metrics" {
+					stats := tc.stats
+					if tc.name == "ignored rows" && imports.Load() > 0 {
+						stats = strings.ReplaceAll(stats, `timestamp"} 0`, `timestamp"} 1`)
+						stats = strings.ReplaceAll(stats, `type="vmimport"} 0`, `type="vmimport"} 5`)
+					}
+					fmt.Fprint(w, stats)
+					return
+				}
+				imports.Add(1)
+				w.WriteHeader(tc.status)
+			}))
+			defer server.Close()
+			v, err := NewVictoria(f.api.reg, server.URL, server.URL)
+			recoveryOK(t, err)
+			if v.Write(t.Context(), id, testMetrics(f.now)) == nil || int(imports.Load()) != tc.writes {
+				t.Fatal("unsafe storage ACK", imports.Load())
+			}
+		})
+	}
+}

@@ -1,0 +1,24 @@
+x-store: &store
+  cpus: 1
+  mem_limit: 512m
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  tmpfs: [/tmp:size=16m]
+  stop_grace_period: 30s
+services:
+  vm:
+    <<: *store
+    image: victoriametrics/victoria-metrics:v1.159.0
+    command: ["-storageDataPath=/data", "-retentionPeriod=90d", "-search.disableCache", "-loggerLevel=WARN"]
+    ports: ["127.0.0.1::8428"]
+    volumes: [vm:/data]
+  vl:
+    <<: *store
+    image: victoriametrics/victoria-logs:v1.56.0
+    command: ["-storageDataPath=/data", "-retentionPeriod=14d", "-loggerLevel=WARN"]
+    ports: ["127.0.0.1::9428"]
+    volumes: [vl:/data]
+volumes:
+  vm:
+  vl:

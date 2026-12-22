@@ -25,6 +25,10 @@ type Sink interface {
 
 func (api *API) SetSink(sink Sink) {
 	api.sink = sink
+	api.history = nil
+	if v, ok := sink.(*Victoria); ok && v != nil && v.reg == api.reg {
+		api.history = v
+	}
 }
 
 type ingestLimits struct {

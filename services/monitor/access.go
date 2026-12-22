@@ -28,6 +28,7 @@ type API struct {
 	revokedPath string
 	handlers    map[string]http.HandlerFunc
 	sink        Sink
+	history     *Victoria
 	limits      enrollmentLimits
 	mu          sync.Mutex
 	channels    map[net.Conn]string
@@ -132,6 +133,9 @@ func NewAPI(reg *Registry, cfg *Config) (*API, error) {
 	api.collectorCA = api.issuer.Cert
 	api.handlers["POST /v1/collector/metrics"] = api.serveIngest
 	api.handlers["POST /v1/collector/logs"] = api.serveIngest
+	for _, pattern := range historyRoutes {
+		api.handlers[pattern] = api.serveHistory
+	}
 	for pattern, route := range enrollmentRoutes {
 		api.handlers[pattern] = func(w http.ResponseWriter, r *http.Request) {
 			api.serveEnrollment(w, r, route.action)
@@ -195,6 +199,8 @@ var enrollmentRoutes = map[string]struct{ role, action string }{
 	"POST /v1/collector/renew":             {collector, "renew"},
 }
 
+var historyRoutes = []string{"GET /v1/admin/series", "GET /v1/admin/logs", "GET /v1/admin/logs/export"}
+
 func (api *API) Handler() http.Handler {
 	mux := http.NewServeMux()
 	routes := map[string]string{
@@ -207,6 +213,9 @@ func (api *API) Handler() http.Handler {
 	}
 	for pattern, route := range enrollmentRoutes {
 		routes[pattern] = route.role
+	}
+	for _, pattern := range historyRoutes {
+		routes[pattern] = mtls.RolePanel
 	}
 	for pattern, role := range routes {
 		handler := api.handlers[pattern]
