@@ -1,0 +1,308 @@
+package telemetry
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
+	"log"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const clientHost = "01234567-1234-4567-89ab-000000000001"
+
+func testSecret(b byte) string {
+	return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32))
+}
+
+func testCA(t *testing.T, name string) (*x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ca := &x509.Certificate{
+		Subject: pkix.Name{CommonName: name}, SerialNumber: big.NewInt(1),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+		NotBefore: time.Now().Add(-240 * time.Hour), NotAfter: time.Now().Add(240 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, ca, ca, k.Public(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert, k
+}
+
+func certBlock(der []byte) []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+type enrollmentFixture struct {
+	claims, polls, renewals, uploads atomic.Int32
+	mode                             atomic.Value
+	firstExpiry                      time.Time
+}
+
+func enrollServer(t *testing.T) (Enrollment, *enrollmentFixture) {
+	t.Helper()
+	root, signer := testCA(t, "server")
+	issuer, issuerKey := testCA(t, "collector")
+	f := &enrollmentFixture{firstExpiry: time.Now().UTC().Truncate(time.Second).Add(47 * time.Hour)}
+	f.mode.Store("")
+	serverKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leaf, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(2), DNSNames: []string{"monitor.sylph.internal"},
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: root.NotBefore, NotAfter: root.NotAfter,
+	}, root, serverKey.Public(), signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clientKey atomic.Value
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mode := f.mode.Load().(string)
+		switch r.URL.Path {
+		case "/v1/ca":
+			if r.Method != "GET" || r.ContentLength != 0 {
+				t.Error("secret in bootstrap")
+			}
+			_, _ = w.Write(certBlock(root.Raw))
+			return
+		case "/v1/enroll/claim":
+			f.claims.Add(1)
+			if mode == "redirect" {
+				http.Redirect(w, r, "/leak", http.StatusTemporaryRedirect)
+				return
+			}
+			var body struct {
+				Token string
+				CSR   []byte
+			}
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body.Token != testSecret(1) {
+				t.Error("bad claim")
+				return
+			}
+			csr, err := x509.ParseCertificateRequest(body.CSR)
+			if err != nil || csr.CheckSignature() != nil {
+				t.Error("bad CSR")
+				return
+			}
+			clientKey.Store(csr.PublicKey)
+			fp, _ := Fingerprint(csr.PublicKey)
+			end := time.Now().UTC().Add(time.Minute)
+			if mode == "expired" {
+				end = time.Now().Add(-time.Second)
+			}
+			if mode == "waiting" {
+				end = time.Now().Add(300 * time.Millisecond)
+			}
+			_ = json.NewEncoder(w).Encode(Pending{ID: clientHost, Secret: testSecret(2), Fingerprint: fp, ExpiresAt: end})
+			return
+		case "/v1/enroll/poll":
+			f.polls.Add(1)
+			var poll struct{ ID, Secret string }
+			if json.NewDecoder(r.Body).Decode(&poll) != nil || poll.ID != clientHost || poll.Secret != testSecret(2) {
+				t.Error("bad poll")
+				return
+			}
+			if mode == "waiting" {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+		case "/v1/collector/renew", "/v1/collector/metrics":
+			if len(r.TLS.PeerCertificates) != 1 || r.TLS.PeerCertificates[0].CheckSignatureFrom(issuer) != nil {
+				t.Error("missing mTLS")
+				return
+			}
+			if r.URL.Path == "/v1/collector/metrics" {
+				f.uploads.Add(1)
+				if r.TLS.PeerCertificates[0].SerialNumber.Int64() != 4 || r.Header.Get("Content-Encoding") != "gzip" || r.Header.Get("Content-Type") != "application/json" {
+					t.Error("wrong credential or encoding")
+				}
+				if mode == "accepted" {
+					_ = json.NewEncoder(w).Encode(Ack{ID: "first", LogsAllowed: true, PolicyUntil: time.Now().UTC().Add(24 * time.Hour)})
+				} else {
+					w.WriteHeader(http.StatusForbidden)
+				}
+				return
+			}
+			f.renewals.Add(1)
+			if mode == "down" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		default:
+			t.Error("redirect followed")
+			return
+		}
+		expiry, serial := f.firstExpiry, int64(3)
+		if r.URL.Path == "/v1/collector/renew" {
+			expiry = time.Now().UTC().Truncate(time.Second).Add(7 * 24 * time.Hour)
+			serial = 4
+		}
+		cert := &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: clientHost, OrganizationalUnit: []string{"collector"}, SerialNumber: "5"},
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, NotBefore: expiry.Add(-7 * 24 * time.Hour), NotAfter: expiry}
+		pub := clientKey.Load()
+		switch mode {
+		case "key":
+			pub = serverKey.Public()
+		case "role":
+			cert.Subject.OrganizationalUnit = []string{"panel"}
+		case "usage":
+			cert.ExtKeyUsage = append(cert.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
+		case "generation":
+			cert.Subject.SerialNumber = "4"
+		case "host":
+			cert.Subject.CommonName = "other"
+		}
+		der, err := x509.CreateCertificate(rand.Reader, cert, issuer, pub, issuerKey)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		c := Credential{HostID: clientHost, Generation: 5, CertPEM: certBlock(der), IssuerPEM: certBlock(issuer.Raw), ExpiresAt: expiry}
+		if mode == "issuer" {
+			c.IssuerPEM = certBlock(root.Raw)
+		}
+		_ = json.NewEncoder(w).Encode(c)
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{leaf}, PrivateKey: serverKey}}, ClientAuth: tls.RequestClientCert}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	pin, _ := Fingerprint(root.PublicKey)
+	return Enrollment{URL: srv.URL, ServerName: "monitor.sylph.internal", RootFingerprint: pin, KeyDir: filepath.Join(t.TempDir(), "keys")}, f
+}
+
+func TestPinnedEnrollment(t *testing.T) {
+	cfg, f := enrollServer(t)
+	var shown string
+	enroll := func(c Enrollment) error {
+		_, err := Enroll(t.Context(), c, testSecret(1), func(fp string) { shown = fp })
+		return err
+	}
+	bad := cfg
+	bad.RootFingerprint = "00" + cfg.RootFingerprint[2:]
+	if bad.RootFingerprint == cfg.RootFingerprint {
+		bad.RootFingerprint = "01" + cfg.RootFingerprint[2:]
+	}
+	if enroll(bad) == nil || f.claims.Load() != 0 {
+		t.Fatal("wrongPinTokenSent")
+	}
+	bad = cfg
+	bad.ServerName = "other.invalid"
+	if enroll(bad) == nil || f.claims.Load() != 0 {
+		t.Fatal("wrong name accepted")
+	}
+	for _, mode := range []string{"redirect", "expired", "waiting", "key", "issuer", "role", "usage", "generation", "host"} {
+		f.mode.Store(mode)
+		if enroll(cfg) == nil {
+			t.Fatalf("%s accepted", mode)
+		}
+		if mode == "expired" && f.polls.Load() != 0 {
+			t.Error("polled beyond original deadline")
+		}
+		if mode == "waiting" && f.polls.Load() != 1 {
+			t.Fatal("poll deadline ignored")
+		}
+		if _, err := LoadClient(cfg.KeyDir); err == nil {
+			t.Fatal("published rejected bundle")
+		}
+	}
+	f.mode.Store("")
+	if err := enroll(cfg); err != nil {
+		t.Fatal(err)
+	}
+	client, err := LoadClient(cfg.KeyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := client.Credential()
+	block, _ := pem.Decode(c.CertPEM)
+	leaf, _ := x509.ParseCertificate(block.Bytes)
+	fp, _ := Fingerprint(leaf.PublicKey)
+	if shown != fp || c.HostID != clientHost || c.Generation != 5 {
+		t.Fatal("identity mismatch")
+	}
+	if err := filepath.Walk(cfg.KeyDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.Mode().Perm()&0077 != 0 {
+			t.Error("public credentials")
+		}
+		if !info.IsDir() {
+			data, _ := os.ReadFile(path)
+			if bytes.Contains(data, []byte(testSecret(1))) || bytes.Contains(data, []byte(testSecret(2))) {
+				t.Error("secret persisted")
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRenewWindow(t *testing.T) {
+	cfg, f := enrollServer(t)
+	initial, err := Enroll(t.Context(), cfg, testSecret(1), func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !initial.RenewAt().Equal(f.firstExpiry.Add(-48 * time.Hour)) {
+		t.Fatal(initial.RenewAt())
+	}
+	client, err := LoadClient(cfg.KeyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"down", "key"} {
+		f.mode.Store(mode)
+		if client.Renew(t.Context()) == nil {
+			t.Fatal("bad renewal accepted")
+		}
+		reopened, err := LoadClient(cfg.KeyDir)
+		if err != nil || !reopened.Credential().ExpiresAt.Equal(f.firstExpiry) {
+			t.Fatal("lost original", err)
+		}
+	}
+	f.mode.Store("")
+	if err := client.Renew(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	next, err := LoadClient(cfg.KeyDir)
+	if err != nil || !next.Credential().ExpiresAt.After(f.firstExpiry) {
+		t.Fatal("no durable replacement", err)
+	}
+	if next.Renew(t.Context()) == nil || f.renewals.Load() != 3 {
+		t.Error("renewed outside window")
+	}
+	f.mode.Store("accepted")
+	if ack, status, err := client.Upload(t.Context(), "metrics", []byte("body")); err != nil || status != http.StatusOK || ack.ID != "first" || !ack.LogsAllowed {
+		t.Fatal(ack, status, err)
+	}
+	f.mode.Store("")
+	for _, c := range []*Client{client, next} {
+		if _, _, err := c.Upload(t.Context(), "metrics", []byte("body")); !errors.Is(err, ErrReenroll) {
+			t.Fatal(err)
+		}
+	}
+	if _, err := LoadClient(cfg.KeyDir); !errors.Is(err, ErrReenroll) || f.uploads.Load() != 2 {
+		t.Fatal("fallback after revocation", err)
+	}
+}

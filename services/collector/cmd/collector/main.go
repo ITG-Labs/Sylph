@@ -23,19 +23,56 @@ func main() {
 	switch {
 	case len(os.Args) >= 2 && os.Args[1] == "sample":
 		err = sample(os.Args[2:])
+	case len(os.Args) >= 2 && os.Args[1] == "run":
+		err = run(os.Args[2:])
 	case len(os.Args) == 2 && os.Args[1] == "adapter":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		a := collector.Adapter{EngineSocket: "/var/run/docker.sock", ManifestPath: "/etc/sylph/installed.json"}
 		err = a.Serve(ctx, "/run/sylph/adapter.sock")
 		stop()
 	default:
-		fmt.Fprintln(os.Stderr, "usage: collector adapter | sample [-interfaces eth0,eth1] [-filesystems root,data] [-interval 10s]")
+		fmt.Fprintln(os.Stderr, "usage: collector adapter | run [-keys dir] [-spool dir] [-interfaces eth0,eth1] [-filesystems root,data] | sample [-interfaces eth0,eth1] [-filesystems root,data] [-interval 10s]")
 		os.Exit(2)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func run(args []string) error {
+	flags := flag.NewFlagSet("run", flag.ExitOnError)
+	keys := flags.String("keys", "/var/lib/sylph/keys", "private enrollment directory")
+	spool := flags.String("spool", "/var/lib/sylph/spool", "private queue directory")
+	interfaces := flags.String("interfaces", "", "comma-separated host interfaces")
+	filesystems := flags.String("filesystems", "root", "comma-separated filesystem aliases")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("run accepts no positional arguments")
+	}
+	client, err := telemetry.LoadClient(*keys)
+	if err != nil {
+		return err
+	}
+	c := client.Credential()
+	q, err := collector.OpenSpool(*spool, c.HostID, c.Generation)
+	if err != nil {
+		return err
+	}
+	defer q.Close()
+	sender := collector.Sender{
+		Client: client, Spool: q, ManifestPath: "/etc/sylph/installed.json",
+		Docker: &collector.DockerSource{Socket: "/run/sylph/adapter.sock"},
+		Sampler: &collector.Sampler{
+			Proc: os.DirFS("/host/proc"), Sys: os.DirFS("/host/sys"),
+			Interfaces: names(*interfaces), Filesystems: names(*filesystems), Disk: diskUsage,
+		},
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return sender.Run(ctx)
 }
 
 func sample(args []string) error {

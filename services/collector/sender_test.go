@@ -1,0 +1,417 @@
+package collector
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ITG-Labs/sylph/pkg/telemetry"
+)
+
+type testSession struct {
+	c      telemetry.Credential
+	upload func(context.Context, string, []byte) (telemetry.Ack, int, error)
+}
+
+func (c testSession) Credential() telemetry.Credential { return c.c }
+func (c testSession) Check() error                     { return nil }
+func (c testSession) Renew(context.Context) error      { return errors.New("unexpected renewal") }
+func (c testSession) Upload(ctx context.Context, stream string, data []byte) (telemetry.Ack, int, error) {
+	return c.upload(ctx, stream, data)
+}
+
+func allowLogs(t *testing.T, s *Spool, now time.Time) {
+	t.Helper()
+	if err := s.Put(metricPacket("grant", now)); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.next("metrics", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.confirm(p, telemetry.Ack{ID: p.id, LogsAllowed: true, PolicyUntil: now.Add(24 * time.Hour)}, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func logPacket(at time.Time) telemetry.Batch {
+	return telemetry.Batch{Version: 1, Generation: 7, Stream: "logs", ID: "log1", At: at, Logs: []telemetry.Record{{
+		ID: strings.Repeat("a", 64), At: at, Service: "core", Level: "INFO", Message: "starting",
+	}}}
+}
+
+func localManifest(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "manifest")
+	if err := os.WriteFile(path, []byte(`{"version":1,"logs_allowed":true}`), 0444); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestSenderIsolation(t *testing.T) {
+	now := time.Now().UTC()
+	s := testSpool(t, filepath.Join(t.TempDir(), "queue"), 0, time.Now)
+	allowLogs(t, s, now)
+	if err := s.Put(logPacket(now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(metricPacket("new", now)); err != nil {
+		t.Fatal(err)
+	}
+	var sent atomic.Int32
+	client := testSession{c: telemetry.Credential{HostID: "host", Generation: 8, ExpiresAt: now.Add(7 * 24 * time.Hour)}}
+	client.upload = func(context.Context, string, []byte) (telemetry.Ack, int, error) {
+		sent.Add(1)
+		return telemetry.Ack{}, http.StatusForbidden, nil
+	}
+	sender := Sender{Client: client, Spool: s, ManifestPath: localManifest(t)}
+	if err := sender.Run(t.Context()); err == nil || sent.Load() != 0 {
+		t.Fatal("oldGenerationSends", sent.Load())
+	}
+	client.c.Generation = 7
+	client.c.HostID = "other"
+	sender.Client = client
+	if err := sender.Run(t.Context()); err == nil || sent.Load() != 0 {
+		t.Fatal("old host sent")
+	}
+	client.c.HostID = "host"
+	logsDown := make(chan struct{})
+	metricsAck := make(chan struct{})
+	client.upload = func(ctx context.Context, stream string, data []byte) (telemetry.Ack, int, error) {
+		if stream == "logs" {
+			close(logsDown)
+			<-ctx.Done()
+			return telemetry.Ack{}, 0, ctx.Err()
+		}
+		select {
+		case <-logsDown:
+		case <-ctx.Done():
+			return telemetry.Ack{}, 0, ctx.Err()
+		}
+		b := decodePacket(t, data)
+		if b.ID == "new" {
+			close(metricsAck)
+		}
+		return telemetry.Ack{ID: b.ID, LogsAllowed: true, PolicyUntil: time.Now().UTC().Add(24 * time.Hour)}, http.StatusOK, nil
+	}
+	sender.Client = client
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- sender.Run(ctx) }()
+	select {
+	case <-metricsAck:
+		cancel()
+	case <-ctx.Done():
+		t.Fatal("metrics blocked by logs")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := s.next("metrics", true); p.id != "" {
+		t.Fatal("metricsAckWhileLogsDown", p.id)
+	}
+	if p, _ := s.next("logs", true); p.id != "log1" {
+		t.Fatal("lost logs on transient error")
+	}
+}
+
+func TestSenderIsolationPolicy(t *testing.T) {
+	now := dockerTime
+	clock := func() time.Time { return now }
+	dir := filepath.Join(t.TempDir(), "queue")
+	s := testSpool(t, dir, 0, clock)
+	if s.policy(true).Until.After(now) || s.Put(logPacket(now)) == nil {
+		t.Fatal("logs before grant")
+	}
+	allowLogs(t, s, now)
+	if err := s.Put(logPacket(now)); err != nil {
+		t.Fatal(err)
+	}
+	stale, _ := s.next("logs", true)
+	if err := s.Put(metricPacket("pending", now)); err != nil {
+		t.Fatal(err)
+	}
+	pending, _ := s.next("metrics", true)
+	if err := s.withdraw(); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []segment{stale, pending} {
+		if err := s.confirm(p, telemetry.Ack{ID: p.id, LogsAllowed: true, PolicyUntil: now.Add(24 * time.Hour)}, true); err != nil {
+			t.Fatal(err)
+		}
+		if s.policy(true).Until.After(now) {
+			t.Fatal("late ACK re-enabled logs")
+		}
+	}
+	now = now.Add(time.Minute)
+	allowLogs(t, s, now)
+	if err := s.Put(metricPacket("late", now)); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := s.next("metrics", true)
+	now = now.Add(24 * time.Hour)
+	if err := s.confirm(p, telemetry.Ack{ID: p.id, LogsAllowed: true, PolicyUntil: now.Add(time.Minute)}, true); err != nil {
+		t.Fatal(err)
+	}
+	if s.policy(true).Until.After(now) {
+		t.Fatal("expired permission re-enabled")
+	}
+	now = now.Add(time.Second)
+	allowLogs(t, s, now)
+	if !s.policy(false).Until.IsZero() {
+		t.Fatal("local denial ignored")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = testSpool(t, dir, 0, clock)
+	if !s.policy(true).Until.IsZero() {
+		t.Fatal("denial lost on restart")
+	}
+	allowLogs(t, s, now)
+	page := s.policy(true)
+	if err := s.withdraw(); err != nil {
+		t.Fatal(err)
+	}
+	allowLogs(t, s, now)
+	if err := s.commitLogs(page, logPacket(now), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.next("logs", true); got.id != "" {
+		t.Fatal("old read crossed permission boundary")
+	}
+	if err := s.Put(metricPacket("denied", now)); err != nil {
+		t.Fatal(err)
+	}
+	denied, _ := s.next("metrics", true)
+	if err := s.confirm(denied, telemetry.Ack{ID: denied.id, PolicyUntil: now.Add(24 * time.Hour)}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(metricPacket("duringDenial", now)); err != nil {
+		t.Fatal(err)
+	}
+	delayed, _ := s.next("metrics", true)
+	s.policy(false)
+	if err := s.confirm(delayed, telemetry.Ack{ID: delayed.id, LogsAllowed: true, PolicyUntil: now.Add(24 * time.Hour)}, true); err != nil {
+		t.Fatal(err)
+	}
+	if !s.policy(true).Until.IsZero() {
+		t.Fatal("stale grant after local denial")
+	}
+}
+
+func TestSenderIsolationSplit(t *testing.T) {
+	now := dockerTime
+	s := testSpool(t, filepath.Join(t.TempDir(), "queue"), 0, func() time.Time { return now })
+	sender := Sender{Spool: s}
+	var result dockerResult
+	for i := range 501 {
+		result.event(now, "container", fmt.Sprintf("c%d", i), map[string]string{"instance": fmt.Sprintf("%064x", i), "state": "running"})
+	}
+	result.event(now, "docker_snapshot", "", map[string]string{"status": "complete"})
+	result.status(now, "", "docker", "ok")
+	var samples []telemetry.Sample
+	for i := range 4097 {
+		samples = append(samples, telemetry.Sample{Container: fmt.Sprintf("c%d", i), Metric: "container_cpu_percent", Value: 1})
+	}
+	_, host := (&Sampler{}).Read(now)
+	if err := sender.queueMetrics(now, 7, samples, host, result.Events); err != nil {
+		t.Fatal(err)
+	}
+	var counts = map[string]int{}
+	for i := range 2 {
+		p, err := s.next("metrics", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := decodePacket(t, p.data)
+		if err := telemetry.Validate(b, now); err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range b.Events {
+			counts[e.Kind]++
+			if e.Kind == "docker_snapshot" && (i != 0 || e.Fields["status"] != "partial") {
+				t.Fatal("split marked complete or not fresh")
+			}
+		}
+		counts["samples"] += len(b.Samples)
+		if err := s.Ack("metrics", p.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if counts["samples"] != 4097 || counts["container"] != 501 || counts["collector"] != 1 || counts["docker_snapshot"] != 1 {
+		t.Fatal(counts)
+	}
+}
+
+func TestSenderIsolationRetry(t *testing.T) {
+	now := dockerTime
+	s := testSpool(t, filepath.Join(t.TempDir(), "queue"), 0, func() time.Time { return now })
+	for _, id := range []string{"old", "second", "third", "fresh"} {
+		if err := s.Put(metricPacket(id, now)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ids []string
+	status := http.StatusTooManyRequests
+	client := testSession{upload: func(ctx context.Context, stream string, data []byte) (telemetry.Ack, int, error) {
+		b := decodePacket(t, data)
+		ids = append(ids, b.ID)
+		if !b.At.Equal(now) || b.ID == "fresh" && b.Seq != 4 {
+			t.Error("mutated retry")
+		}
+		id := b.ID
+		if status == http.StatusOK && len(ids) == 3 {
+			id = "wrong"
+		}
+		return telemetry.Ack{ID: id, PolicyUntil: now.Add(24 * time.Hour)}, status, nil
+	}}
+	sender := Sender{Client: client, Spool: s, ManifestPath: localManifest(t)}
+	for _, code := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusOK, http.StatusOK} {
+		status = code
+		retry, err := sender.flush(t.Context(), "metrics")
+		if err != nil || retry != (len(ids) <= 3) {
+			t.Fatal(ids, retry, err)
+		}
+	}
+	if strings.Join(ids, ",") != "fresh,fresh,fresh,fresh,old,second" {
+		t.Fatal(ids)
+	}
+	status = http.StatusBadRequest
+	if retry, err := sender.flush(t.Context(), "metrics"); retry || err != nil || s.state.Permanent != 1 || s.state.Losses != 1 {
+		t.Fatal("permanent handling", retry, err)
+	}
+	allowLogs(t, s, now)
+	if err := s.Put(logPacket(now)); err != nil {
+		t.Fatal(err)
+	}
+	status = http.StatusForbidden
+	if _, err := sender.flush(t.Context(), "logs"); err != nil || !s.policy(true).Until.IsZero() {
+		t.Fatal("403 did not withdraw", err)
+	}
+	if err := s.Put(metricPacket("last", now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sender.flush(t.Context(), "metrics"); !errors.Is(err, telemetry.ErrReenroll) {
+		t.Fatal("revocation ignored", err)
+	}
+}
+
+func TestSenderIsolationWithdrawInFlight(t *testing.T) {
+	now := time.Now().UTC()
+	s := testSpool(t, filepath.Join(t.TempDir(), "queue"), 0, time.Now)
+	allowLogs(t, s, now)
+	if err := s.Put(logPacket(now)); err != nil {
+		t.Fatal(err)
+	}
+	client := testSession{upload: func(ctx context.Context, stream string, data []byte) (telemetry.Ack, int, error) {
+		if err := s.withdraw(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(100 * time.Millisecond):
+			t.Fatal("withdrawal left an active log request")
+		}
+		return telemetry.Ack{}, 0, ctx.Err()
+	}}
+	sender := Sender{Client: client, Spool: s, ManifestPath: localManifest(t)}
+	if _, err := sender.flush(t.Context(), "logs"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSenderIsolationCursor(t *testing.T) {
+	core := containerFixture("a", "core")
+	f, source, path := startFixture(t, core)
+	installFixture(t, path, true, core)
+	f.edit(func() {
+		f.logs = fixtureFrames(`{"time":"2026-12-22T11:59:58Z","level":"INFO","msg":"starting","service":"core"}`)
+	})
+	dir := filepath.Join(t.TempDir(), "q")
+	now := dockerTime.Add(-2 * time.Second)
+	clock := func() time.Time { return now }
+	s := testSpool(t, dir, 0, clock)
+	sender := Sender{Spool: s, Sampler: &Sampler{}, Docker: source, ManifestPath: path}
+	if err := sender.collect(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	f.edit(func() {
+		if f.reads[core.id] != 0 {
+			t.Fatal("log read before grant")
+		}
+	})
+	allowLogs(t, s, now)
+	now = dockerTime
+	if err := sender.collect(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	logs, err := s.next("logs", true)
+	if err != nil || len(decodePacket(t, logs.data).Logs) != 1 {
+		t.Fatal("log page not queued", err)
+	}
+	metrics, _ := s.next("metrics", true)
+	b := decodePacket(t, metrics.data)
+	if err := telemetry.Validate(b, now); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, e := range b.Events {
+		seen[e.Kind] = true
+	}
+	for _, sample := range b.Samples {
+		seen[sample.Metric] = true
+	}
+	for _, key := range []string{"collector", "collector_losses_total", "collector_queue_bytes", "docker_snapshot", "container"} {
+		if !seen[key] {
+			t.Error("missing", key)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = testSpool(t, dir, 0, clock)
+	st := s.policy(true)
+	if !st.Cursors[core.id].At.Equal(now) || st.Until.IsZero() {
+		t.Fatal("restart lost cursor or policy", st)
+	}
+	if err := os.Mkdir(filepath.Join(dir, ".partial"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	next := map[string]LogCursor{core.id: {At: now, Offset: 10}}
+	if err := s.commitLogs(st, logPacket(now), next); err == nil {
+		t.Fatal("simulated write succeeded")
+	}
+	if s.policy(true).Cursors[core.id].Offset == 10 {
+		t.Fatal("cursor advanced across failed segment")
+	}
+	if err := os.Remove(filepath.Join(dir, ".partial")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.commitLogs(st, telemetry.Batch{}, next); err != nil || s.policy(true).Cursors[core.id].Offset != 10 {
+		t.Fatal("filtered page cursor", err)
+	}
+}
+
+func TestSenderIsolationPartialEvents(t *testing.T) {
+	now := dockerTime
+	st := spoolState{}
+	for i := range 2 {
+		result := dockerResult{Events: []telemetry.Event{{ID: "stable", At: now.Add(-3 * time.Second), Kind: "restart"}}}
+		result.status(now, "", "docker", "unavailable")
+		recent, ok := mergeEvents(&result, st, now)
+		if ok || len(result.Events) != 2-i {
+			t.Fatal("partial snapshot duplicated event", i)
+		}
+		st.Recent = recent
+	}
+}
