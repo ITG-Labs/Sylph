@@ -46,8 +46,9 @@ type Client struct {
 }
 
 var (
-	ErrReenroll = errors.New("collector requires new enrollment")
-	errResponse = errors.New("invalid monitor response")
+	ErrReenroll      = errors.New("collector requires new enrollment")
+	ErrRenewTooEarly = errors.New("collector renewal window has not opened")
+	errResponse      = errors.New("invalid monitor response")
 )
 
 func (c Credential) RenewAt() time.Time {
@@ -405,9 +406,12 @@ func (c *Client) Renew(ctx context.Context) error {
 	defer c.mu.Unlock()
 	old := c.bundle.Credential
 	if time.Now().Before(old.RenewAt()) {
-		return errors.New("outside renewal window")
+		return ErrRenewTooEarly
 	}
-	body, _, err := c.post(ctx, "renew", []byte("{}"))
+	body, status, err := c.post(ctx, "renew", []byte("{}"))
+	if status == http.StatusConflict {
+		return ErrRenewTooEarly
+	}
 	if err != nil {
 		return err
 	}

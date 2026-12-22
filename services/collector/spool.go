@@ -2,6 +2,7 @@ package collector
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -27,8 +28,9 @@ const spoolLimit = 256 << 20
 type spoolState struct {
 	HostID                             string
 	Generation, Seq, Losses, Permanent uint64
-	Fence, Discard, Lease              uint64
-	Until, AuthorizedAt                time.Time
+	Fence, Lease                       uint64
+	EvictedThrough, Discard, LostSeq   uint64
+	Until, ServerUntil, AuthorizedAt   time.Time
 	Cursors                            map[string]LogCursor
 	Since                              time.Time
 	Recent                             []string
@@ -223,18 +225,19 @@ func (s *Spool) makeRoom(size int64) error {
 	if s.used+size <= available {
 		return nil
 	}
-	for s.used+size > available {
-		m, l := s.queues["metrics"], s.queues["logs"]
-		stream := "metrics"
+	m, l := s.queues["metrics"], s.queues["logs"]
+	for need := s.used + size - available; need > 0; {
+		var oldest segment
 		if len(m) == 0 || len(l) > 0 && l[0].seq < m[0].seq {
-			stream = "logs"
+			oldest, l = l[0], l[1:]
+		} else {
+			oldest, m = m[0], m[1:]
 		}
-		if err := s.remove(stream, 0); err != nil {
-			return err
-		}
+		need -= oldest.size
+		s.state.EvictedThrough = oldest.seq
 		s.state.Losses++
 	}
-	return s.save()
+	return s.saveAndPurge()
 }
 
 func (p segment) filename(st spoolState) string {
@@ -326,11 +329,7 @@ func (s *Spool) next(stream string, fresh bool) (segment, error) {
 		if p.filename(s.state) == p.name {
 			return p, nil
 		}
-		if err := s.remove(stream, i); err != nil {
-			return segment{}, err
-		}
-		s.state.Losses++
-		if err := s.save(); err != nil {
+		if err := s.lose(p.seq); err != nil {
 			return segment{}, err
 		}
 	}
@@ -344,30 +343,63 @@ func (s *Spool) Ack(stream, id string) error {
 }
 
 func (s *Spool) ack(p segment, permanent bool) error {
+	if s.fault != nil {
+		return s.fault
+	}
 	for i, entry := range s.queues[p.stream] {
 		if entry.id != p.id || p.seq != 0 && entry.seq != p.seq {
 			continue
 		}
-		if err := s.remove(p.stream, i); err != nil {
-			return err
-		}
 		if permanent {
 			s.state.Permanent++
-			s.state.Losses++
-			return s.save()
+			return s.lose(entry.seq)
+		}
+		if err := s.remove(p.stream, i); err != nil {
+			return err
 		}
 		return s.dir.Sync()
 	}
 	return nil
 }
 
-func (s *Spool) purge() error {
-	for len(s.queues["logs"]) > 0 && s.queues["logs"][0].seq <= s.state.Discard {
-		if err := s.remove("logs", 0); err != nil {
-			return err
-		}
-		s.state.Losses++
+func (s *Spool) lose(seq uint64) error {
+	s.state.LostSeq = seq
+	s.state.Losses++
+	return s.saveAndPurge()
+}
+
+func (s *Spool) saveAndPurge() error {
+	if err := s.save(); err != nil {
+		return err
 	}
+	s.fault = s.purge()
+	return s.fault
+}
+
+func (s *Spool) purge() error {
+	for stream := range s.queues {
+		through := s.state.EvictedThrough
+		if stream == "logs" {
+			through = max(through, s.state.Discard)
+		}
+		for len(s.queues[stream]) > 0 && s.queues[stream][0].seq <= through {
+			if err := s.remove(stream, 0); err != nil {
+				return err
+			}
+		}
+		if seq := s.state.LostSeq; seq != 0 {
+			i, ok := slices.BinarySearchFunc(s.queues[stream], seq, func(p segment, seq uint64) int { return cmp.Compare(p.seq, seq) })
+			if ok {
+				if err := s.remove(stream, i); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := s.dir.Sync(); err != nil {
+		return err
+	}
+	s.state.EvictedThrough, s.state.Discard, s.state.LostSeq = 0, 0, 0
 	return nil
 }
 
@@ -378,23 +410,16 @@ func (s *Spool) deny(discard bool) error {
 	}
 	s.state.Lease = 0
 	s.state.Until = time.Time{}
+	s.state.ServerUntil = time.Time{}
 	s.state.AuthorizedAt = time.Time{}
 	s.state.Cursors = nil
 	s.state.Fence = s.state.Seq
-	if discard {
-		s.state.Discard = s.state.Seq
-	}
-	if err := s.save(); err != nil {
-		return err
-	}
 	if discard && len(s.queues["logs"]) > 0 {
-		if err := s.purge(); err != nil {
-			s.fault = err
-			return err
-		}
-		return s.save()
+		s.state.Discard = s.state.Seq
+		s.state.Losses += uint64(len(s.queues["logs"]))
+		return s.saveAndPurge()
 	}
-	return nil
+	return s.save()
 }
 
 func (s *Spool) withdraw() error {
@@ -446,17 +471,23 @@ func (s *Spool) confirm(p segment, a telemetry.Ack, local bool) error {
 			return err
 		}
 	}
+	until := a.PolicyUntil
+	if limit := now.Add(24 * time.Hour); until.After(limit) {
+		until = limit
+	}
+	newer := p.seq > s.state.Fence && a.PolicyUntil.After(s.state.ServerUntil) && until.After(s.state.Until)
 	switch {
-	case !local || !a.LogsAllowed && (a.PolicyUntil.After(now) || p.seq > s.state.Fence):
+	case !local || !a.LogsAllowed && (until.After(now) || p.seq > s.state.Fence):
 		if err := s.deny(true); err != nil {
 			return err
 		}
-	case a.LogsAllowed && p.seq > s.state.Fence && a.PolicyUntil.After(now) && !a.PolicyUntil.After(now.Add(24*time.Hour)) && a.PolicyUntil.After(s.state.Until) && (p.stream == "metrics" || !s.state.Until.IsZero()):
+	case a.LogsAllowed && newer && until.After(now) && (p.stream == "metrics" || !s.state.Until.IsZero()):
 		if s.state.Until.IsZero() {
 			s.state.AuthorizedAt = now
 			s.state.Lease = p.seq
 		}
-		s.state.Until = a.PolicyUntil
+		s.state.Until = until
+		s.state.ServerUntil = a.PolicyUntil
 		s.state.Fence = p.seq
 		if err := s.save(); err != nil {
 			return err

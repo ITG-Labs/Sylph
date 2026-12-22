@@ -56,6 +56,7 @@ func certBlock(der []byte) []byte {
 type enrollmentFixture struct {
 	claims, polls, renewals, uploads atomic.Int32
 	mode                             atomic.Value
+	monitorTime                      atomic.Int64
 	firstExpiry                      time.Time
 }
 
@@ -63,7 +64,7 @@ func enrollServer(t *testing.T) (Enrollment, *enrollmentFixture) {
 	t.Helper()
 	root, signer := testCA(t, "server")
 	issuer, issuerKey := testCA(t, "collector")
-	f := &enrollmentFixture{firstExpiry: time.Now().UTC().Truncate(time.Second).Add(47 * time.Hour)}
+	f := &enrollmentFixture{firstExpiry: time.Now().UTC().Truncate(time.Second).Add(48 * time.Hour)}
 	f.mode.Store("")
 	serverKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	leaf, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
@@ -142,6 +143,15 @@ func enrollServer(t *testing.T) (Enrollment, *enrollmentFixture) {
 				return
 			}
 			f.renewals.Add(1)
+			if mode == "revoked" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if sec := f.monitorTime.Load(); sec != 0 && time.Unix(sec, 0).Before(r.TLS.PeerCertificates[0].NotAfter.Add(-48*time.Hour)) {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]string{"code": "renewal_too_early"})
+				return
+			}
 			if mode == "down" {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
@@ -255,6 +265,48 @@ func TestPinnedEnrollment(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRenewWindowClockSkew(t *testing.T) {
+	cfg, f := enrollServer(t)
+	initial, err := Enroll(t.Context(), cfg, testSecret(1), func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := LoadClient(cfg.KeyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.monitorTime.Store(initial.ExpiresAt.Add(-48*time.Hour - time.Second).Unix())
+	if err := client.Renew(t.Context()); !errors.Is(err, ErrRenewTooEarly) {
+		t.Fatalf("expected a retryable early renewal, got %v", err)
+	}
+	reopened, err := LoadClient(cfg.KeyDir)
+	if err != nil || client.Check() != nil || !bytes.Equal(reopened.Credential().CertPEM, initial.CertPEM) {
+		t.Fatal("valid bundle lost", err)
+	}
+	f.monitorTime.Add(1)
+	if err := reopened.Renew(t.Context()); err != nil || !reopened.Credential().ExpiresAt.After(initial.ExpiresAt) || f.renewals.Load() != 2 {
+		t.Fatal("retry at boundary", err)
+	}
+}
+
+func TestRenewWindowRevoked(t *testing.T) {
+	cfg, f := enrollServer(t)
+	if _, err := Enroll(t.Context(), cfg, testSecret(1), func(string) {}); err != nil {
+		t.Fatal(err)
+	}
+	client, err := LoadClient(cfg.KeyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mode.Store("revoked")
+	if err := client.Renew(t.Context()); !errors.Is(err, ErrReenroll) {
+		t.Fatal("revocation not terminal", err)
+	}
+	if _, err := LoadClient(cfg.KeyDir); !errors.Is(err, ErrReenroll) {
+		t.Fatal("revoked bundle reloaded", err)
 	}
 }
 

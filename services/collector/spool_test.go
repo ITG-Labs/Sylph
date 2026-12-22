@@ -187,3 +187,178 @@ func TestSpoolRestartSharedQuota(t *testing.T) {
 		t.Fatal(size, lost)
 	}
 }
+
+func TestSpoolRestartClockSkew(t *testing.T) {
+	for _, skew := range []time.Duration{-time.Second, time.Second} {
+		t.Run(skew.String(), func(t *testing.T) {
+			now := dockerTime
+			clock := func() time.Time { return now }
+			dir := filepath.Join(t.TempDir(), "q")
+			s := testSpool(t, dir, 0, clock)
+			if err := s.Put(metricPacket("first", now)); err != nil {
+				t.Fatal(err)
+			}
+			p, err := s.next("metrics", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ack := telemetry.Ack{ID: p.id, LogsAllowed: true, PolicyUntil: now.Add(24*time.Hour + skew)}
+			if err := s.confirm(p, ack, true); err != nil {
+				t.Fatal(err)
+			}
+			want := now.Add(24*time.Hour + min(skew, 0))
+			if got := s.policy(true).Until; !got.Equal(want) {
+				t.Fatalf("lease %v want %v", got, want)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s = testSpool(t, dir, 0, clock)
+			now = now.Add(500 * time.Millisecond)
+			if err := s.confirm(p, ack, true); err != nil {
+				t.Fatal(err)
+			}
+			if got := s.policy(true).Until; !got.Equal(want) {
+				t.Fatalf("replayed grant changed lease to %v", got)
+			}
+			if err := s.Put(metricPacket("late", now)); err != nil {
+				t.Fatal(err)
+			}
+			late, err := s.next("metrics", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			older := telemetry.Ack{ID: late.id, LogsAllowed: true, PolicyUntil: ack.PolicyUntil.Add(-250 * time.Millisecond)}
+			if err := s.confirm(late, older, true); err != nil {
+				t.Fatal(err)
+			}
+			if got := s.policy(true).Until; !got.Equal(want) {
+				t.Fatalf("older server ACK extended lease to %v", got)
+			}
+			now = want
+			if err := s.confirm(p, ack, true); err != nil {
+				t.Fatal(err)
+			}
+			if !s.policy(true).Until.IsZero() {
+				t.Fatal("expired grant reactivated")
+			}
+			if err := s.Put(metricPacket("next", now)); err != nil {
+				t.Fatal(err)
+			}
+			next, err := s.next("metrics", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ack.ID = next.id
+			ack.PolicyUntil = now.Add(24*time.Hour + skew)
+			if err := s.confirm(next, ack, false); err != nil || !s.policy(true).Until.IsZero() {
+				t.Fatal("local denial ignored", err)
+			}
+		})
+	}
+}
+
+func TestSpoolRestartInterruptedLoss(t *testing.T) {
+	for _, kind := range []string{"eviction", "withdrawal", "permanent", "corruption"} {
+		t.Run(kind, func(t *testing.T) {
+			const limit = 24 << 10
+			dir := filepath.Join(t.TempDir(), "q")
+			clock := func() time.Time { return dockerTime }
+			s := testSpool(t, dir, limit, clock)
+			allowLogs(t, s, dockerTime)
+			stream := "metrics"
+			if kind == "withdrawal" {
+				stream = "logs"
+			}
+			for i := range 4 {
+				b := metricPacket(fmt.Sprintf("test%d", i), dockerTime)
+				if stream == "logs" && i < 3 {
+					b = logPacket(dockerTime)
+					b.ID = fmt.Sprintf("log%d", i)
+				}
+				if err := s.Put(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			entries := s.queues[stream]
+			first := s.path(entries[0].name)
+			victim := entries[1]
+			target := s.path(victim.name)
+			held := filepath.Join(filepath.Dir(dir), "held")
+			if kind == "corruption" {
+				target = first
+				if err := os.WriteFile(first, []byte("corrupt"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(first, held); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Rename(target, held); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			var lost, permanent uint64
+			switch kind {
+			case "eviction":
+				lost = 2
+				err = s.makeRoom(8192)
+			case "withdrawal":
+				lost = 3
+				err = s.withdraw()
+			case "permanent":
+				lost, permanent = 1, 1
+				err = s.ack(victim, true)
+			case "corruption":
+				lost = 1
+				if _, err := s.next(stream, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if kind != "corruption" && err == nil {
+				t.Fatal("expected interrupted deletion")
+			}
+			if kind != "permanent" {
+				if _, err := os.Stat(first); !os.IsNotExist(err) {
+					t.Fatal("did not interrupt after first unlink", err)
+				}
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(held, target); err != nil {
+				t.Fatal(err)
+			}
+			for restart := range 2 {
+				s = testSpool(t, dir, limit, clock)
+				size, got := s.Stats()
+				if got != lost || s.state.Permanent != permanent || size != int64(4-lost)*4096 {
+					t.Fatalf("restart %d: losses=%d permanent=%d bytes=%d want %d/%d/%d", restart, got, s.state.Permanent, size, lost, permanent, (4-lost)*4096)
+				}
+				if _, err := os.Stat(target); !os.IsNotExist(err) {
+					t.Fatal("pending deletion not completed", err)
+				}
+				if kind == "withdrawal" && !s.policy(true).Until.IsZero() {
+					t.Fatal("withdrawal lost")
+				}
+				var used int64
+				files, err := os.ReadDir(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, file := range files {
+					info, err := file.Info()
+					if err != nil {
+						t.Fatal(err)
+					}
+					used += (info.Size() + 4095) / 4096 * 4096
+				}
+				if used > limit {
+					t.Fatalf("quota exceeded: %d", used)
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}

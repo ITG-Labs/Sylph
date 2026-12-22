@@ -114,7 +114,7 @@ func (reg *Registry) transition(ctx context.Context, actor, action string, targe
 		outcome := "ok"
 		switch result {
 		case nil:
-		case errGone, errMismatch, errInactive, errInvalidData, errInvalidCSR:
+		case errGone, errMismatch, errInactive, errInvalidData, errInvalidCSR, telemetry.ErrRenewTooEarly:
 			outcome = "denied"
 		default:
 			return result
@@ -551,6 +551,10 @@ func (api *API) serveEnrollment(w http.ResponseWriter, r *http.Request, action s
 		writeAPIError(w, 400, "")
 	case errInactive:
 		writeAPIError(w, 403, "")
+	case telemetry.ErrRenewTooEarly:
+		writeEnrollmentJSON(w, http.StatusConflict, map[string]string{
+			"code": "renewal_too_early", "message": telemetry.ErrRenewTooEarly.Error(), "field": "",
+		})
 	default:
 		writeAPIError(w, 503, "")
 	}

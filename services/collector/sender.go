@@ -112,7 +112,9 @@ func (s *Sender) renew(ctx context.Context) error {
 				s.renewal.Store("ok")
 				continue
 			}
-			s.renewal.Store("failed")
+			if !errors.Is(err, telemetry.ErrRenewTooEarly) {
+				s.renewal.Store("failed")
+			}
 			wait = min(jitter(delay), time.Until(c.ExpiresAt))
 			delay = min(delay*2, 15*time.Minute)
 		}

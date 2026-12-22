@@ -501,7 +501,17 @@ func TestRevokeLive(t *testing.T) {
 	}
 	const renew = "/collector/renew"
 	f.now = c.ExpiresAt.Add(-48*time.Hour - time.Second)
-	f.call(t, renew, nil, cert, 403, nil)
+	var early struct {
+		Code string `json:"code"`
+	}
+	f.call(t, renew, nil, cert, http.StatusConflict, &early)
+	if early.Code != "renewal_too_early" {
+		t.Fatalf("early renewal: %q", early.Code)
+	}
+	var denials int
+	if err := f.api.reg.db.QueryRow("SELECT count(*) FROM audit WHERE action='renew' AND target=? AND outcome='denied'", inv.HostID).Scan(&denials); err != nil || denials != 1 {
+		t.Fatal("early renewal denial not audited", denials, err)
+	}
 	f.now = f.now.Add(time.Second)
 	var first, second telemetry.Credential
 	f.call(t, renew, nil, cert, 200, &first)

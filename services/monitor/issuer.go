@@ -137,8 +137,11 @@ func (api *API) renew(ctx context.Context, cert *x509.Certificate) (telemetry.Cr
 		if err != nil {
 			return err
 		}
-		if !valid || !now.Before(cert.NotAfter) || now.Before(cert.NotAfter.Add(-48*time.Hour)) {
+		if !valid || !now.Before(cert.NotAfter) {
 			return errInactive
+		}
+		if now.Before(cert.NotAfter.Add(-48 * time.Hour)) {
+			return telemetry.ErrRenewTooEarly
 		}
 		var der []byte
 		err = tx.QueryRowContext(ctx, `SELECT cert_der FROM credentials
