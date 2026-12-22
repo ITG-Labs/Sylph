@@ -578,7 +578,7 @@ func TestLegacyRegistryMigration(t *testing.T) {
 	dir := t.TempDir()
 	reg := testRegistry(t, dir)
 	registryExec(t, reg, `INSERT INTO hosts(id,name) VALUES(?,'alpha')`, testHostID)
-	registryExec(t, reg, `DROP TABLE outbox; DROP TABLE incident_comments; DROP TABLE incident_history; DROP TABLE incidents;
+	registryExec(t, reg, `DROP TABLE probes; DROP TABLE outbox; DROP TABLE incident_comments; DROP TABLE incident_history; DROP TABLE incidents;
 		DROP TABLE incident_rules; DROP TABLE incident_snapshots; DROP TABLE incident_imports; DROP TABLE legacy_import; PRAGMA user_version=0`)
 	recoveryOK(t, reg.Close())
 	reg = testRegistry(t, dir)

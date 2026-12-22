@@ -205,32 +205,24 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 		if version != 1 || uuid.Validate(reg.id) != nil {
 			return fmt.Errorf("unsupported registry schema or identity (version %d)", version)
 		}
-		var tables int
-		if err := reg.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema
-			WHERE type='table' AND name IN ('hosts','bindings','requests','credentials','audit','recovery_events','receipts','collector_live')`).Scan(&tables); err != nil {
-			return err
-		}
-		if tables != 8 {
-			return errors.New("incomplete registry schema")
-		}
 		var revision int
 		if err := reg.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&revision); err != nil {
 			return err
 		}
-		triggers := stateTriggers()
-		switch revision {
-		case 0:
-			triggers = tableTriggers(baseTables)
-		case 1:
-			for _, name := range incidentTables {
-				var found bool
-				if err := reg.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)`, name).Scan(&found); err != nil || !found {
-					return errors.New("incomplete incident schema")
-				}
-			}
-		default:
+		if revision < 0 || revision >= len(registrySchemas) {
 			return errors.New("unsupported registry revision")
 		}
+		var tables []string
+		for _, schema := range registrySchemas[:revision+1] {
+			for _, name := range schema.tables {
+				var found bool
+				if err := reg.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)`, name).Scan(&found); err != nil || !found {
+					return fmt.Errorf("incomplete registry schema: %s", name)
+				}
+			}
+			tables = append(tables, schema.tables...)
+		}
+		triggers := tableTriggers(tables)
 		var count int
 		if err := reg.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='trigger'`).Scan(&count); err != nil {
 			return err
@@ -248,18 +240,20 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 				return fmt.Errorf("invalid registry trigger %s", name)
 			}
 		}
-		if revision == 0 {
+		if revision+1 < len(registrySchemas) {
 			tx, err := reg.db.BeginTx(ctx, nil)
 			if err != nil {
 				return err
 			}
 			defer func() { _ = tx.Rollback() }()
-			if _, err := tx.ExecContext(ctx, incidentSchema); err != nil {
-				return err
-			}
-			for _, stmt := range tableTriggers(incidentTables) {
-				if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			for _, schema := range registrySchemas[revision+1:] {
+				if _, err := tx.ExecContext(ctx, schema.ddl); err != nil {
 					return err
+				}
+				for _, stmt := range tableTriggers(schema.tables) {
+					if _, err := tx.ExecContext(ctx, stmt); err != nil {
+						return err
+					}
 				}
 			}
 			if err := tx.Commit(); err != nil {
@@ -282,8 +276,10 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, schemaV1+incidentSchema); err != nil {
-		return err
+	for _, schema := range registrySchemas {
+		if _, err := tx.ExecContext(ctx, schema.ddl); err != nil {
+			return err
+		}
 	}
 	reg.id = uuid.NewString()
 	hash, err := createIssuer(reg.dir, reg.now())
@@ -303,9 +299,22 @@ func (reg *Registry) migrate(ctx context.Context, fresh bool) error {
 
 var baseTables = []string{"hosts", "bindings", "requests", "credentials", "audit", "recovery_events", "receipts", "collector_live"}
 var incidentTables = []string{"incident_rules", "incident_snapshots", "incidents", "incident_history", "incident_comments", "outbox", "legacy_import", "incident_imports"}
+var probeTables = []string{"probes"}
+var registrySchemas = []struct {
+	tables []string
+	ddl    string
+}{
+	{baseTables, schemaV1},
+	{incidentTables, incidentSchema},
+	{probeTables, probeSchema},
+}
 
 func stateTriggers() map[string]string {
-	return tableTriggers(append(baseTables, incidentTables...))
+	var tables []string
+	for _, schema := range registrySchemas {
+		tables = append(tables, schema.tables...)
+	}
+	return tableTriggers(tables)
 }
 
 func tableTriggers(tables []string) map[string]string {
@@ -419,6 +428,12 @@ CREATE TABLE incident_imports (
 ) STRICT;
 CREATE INDEX incident_import_time ON incident_imports(at);
 PRAGMA user_version=1;`
+
+const probeSchema = `
+CREATE TABLE probes (
+	id TEXT PRIMARY KEY, state BLOB NOT NULL
+) STRICT;
+PRAGMA user_version=2;`
 
 func (reg *Registry) check(ctx context.Context) error {
 	if reg == nil {
