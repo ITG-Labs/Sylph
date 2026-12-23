@@ -13,6 +13,9 @@ import (
 type Config struct {
 	Extended    bool
 	Listen      string
+	RegistryDir string
+	MetricsURL  string
+	LogsURL     string
 	CoreURL     string
 	TLSCert     string
 	TLSKey      string
@@ -42,9 +45,14 @@ func LoadConfig() (*Config, error) {
 	if err != nil {
 		return nil, errors.New("SYLPH_MONITOR_EXTENDED must be a boolean")
 	}
+	interval := "1m"
 	if extended {
 		cfg.Extended = true
 		cfg.Listen = envOr("SYLPH_MONITOR_LISTEN", ":9443")
+		cfg.RegistryDir = envOr("SYLPH_MONITOR_REGISTRY_DIR", DefaultRegistryDir)
+		cfg.MetricsURL = envOr("SYLPH_MONITOR_METRICS_URL", "http://vm:8428")
+		cfg.LogsURL = envOr("SYLPH_MONITOR_LOGS_URL", "http://vl:9428")
+		interval = "30s"
 	}
 	if cfg.CoreURL == "" {
 		return nil, errors.New("SYLPH_CORE_URL is required")
@@ -76,7 +84,7 @@ func LoadConfig() (*Config, error) {
 		}
 		cfg.PanelURL = strings.TrimRight(raw, "/")
 	}
-	every, err := time.ParseDuration(envOr("SYLPH_MONITOR_INTERVAL", "1m"))
+	every, err := time.ParseDuration(envOr("SYLPH_MONITOR_INTERVAL", interval))
 	if err != nil || every < 10*time.Second {
 		return nil, errors.New("SYLPH_MONITOR_INTERVAL must be a Go duration of at least 10s")
 	}

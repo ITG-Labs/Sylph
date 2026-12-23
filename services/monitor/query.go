@@ -459,12 +459,44 @@ func (api *API) serveHistory(w http.ResponseWriter, r *http.Request) {
 	result := map[string]any{"next_cursor": "", "observed_at": api.reg.now().UTC(), "stale": false}
 	if r.URL.Path == "/v1/admin/series" {
 		result["items"], result["next_cursor"], err = api.history.RangePage(ctx, RangeQuery{host, values.Get("container"), values.Get("metric"), from, to}, values.Get("cursor"))
+		if api.offline.Load() || api.reg.Ready(ctx) != nil {
+			result["stale"], result["registry_unavailable"] = true, true
+		}
 	} else {
 		q := LogQuery{host, values.Get("service"), values.Get("level"), values.Get("text"), values.Get("request_id"), values.Get("cursor"), from, to}
 		if r.URL.Path == "/v1/admin/logs/export" {
+			actor := r.Header.Get("X-Sylph-Actor")
+			if api.admin == nil && len(r.Header.Values("X-Sylph-Actor")) == 0 {
+				actor = "panel"
+			} else if !validText(actor, 64) || len(r.Header.Values("X-Sylph-Actor")) != 1 {
+				writeAPIError(w, 400, "")
+				return
+			}
+			if !api.adminLimits.allow(api.reg.now, "exports", 10) || !api.exporting.CompareAndSwap(false, true) {
+				writeAPIError(w, 429, "")
+				return
+			}
+			defer api.exporting.Store(false)
 			var data []byte
 			var more bool
 			data, more, err = api.history.export(ctx, q)
+			if validUUID(host) {
+				if auditErr := api.reg.transition(ctx, actor, "logs_export", &host, func(tx *sql.Tx, _ time.Time) error {
+					if err != nil {
+						return errInvalidData
+					}
+					var allowed bool
+					if e := tx.QueryRowContext(ctx, `SELECT logs_allowed FROM hosts WHERE id=?`, host).Scan(&allowed); e != nil {
+						return e
+					}
+					if !allowed {
+						return errInactive
+					}
+					return nil
+				}); auditErr != nil && (err == nil || !errors.Is(auditErr, errInvalidData)) {
+					err = auditErr
+				}
+			}
 			if err == nil {
 				w.Header().Set("Content-Type", "application/x-ndjson")
 				w.Header().Set("Content-Disposition", `attachment; filename="logs.jsonl"`)

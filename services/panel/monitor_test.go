@@ -115,6 +115,97 @@ const (
 	monitorName = "monitor.sylph.internal"
 )
 
+func TestAdminContracts(t *testing.T) {
+	e, _ := monitorEnv(t, monitorName, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Sylph-Actor") != "Иван" {
+			t.Error("missing actor")
+		}
+		if strings.HasSuffix(r.URL.Path, "/export") {
+			if r.URL.Query().Get("text") != "private-search" {
+				t.Error("missing filter")
+			}
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.Header().Set("Content-Disposition", `attachment; filename="logs.jsonl"`)
+			w.Header().Set("X-Sylph-Truncated", "true")
+			io.WriteString(w, strings.Repeat("{}\n", 10000))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"items":["`+strings.Repeat("x", 32000)+`"],"observed_at":"2026-12-01T10:00:00Z","stale":false,"next_cursor":""}`)
+	}))
+	h := panelHdr(e.login("Иван", "secret-1"))
+	for _, path := range []string{"overview", "hosts", "hosts/" + hostID, "containers", "containers/" + hostID, "services", "certificates", "checks", "incidents", "incidents/" + hostID, "rules", "audit", "series?metric=cpu_percent&cursor=64", "logs?text=private-search", "logs/export?text=private-search"} {
+		w := e.do("GET", adminPath+path, "", h)
+		if w.Code != 200 || w.Body.Len() < 30000 || strings.Contains(path, "export") && (w.Header().Get("X-Sylph-Truncated") != "true" || w.Header().Get("Content-Disposition") != `attachment; filename="logs.jsonl"`) {
+			t.Fatalf("%s: %d %v", path, w.Code, w.Header())
+		}
+	}
+	for _, path := range []string{"series?query=raw", "logs?text=a&text=b", "logs?query=x", "checks?url=private"} {
+		if w := e.do("GET", adminPath+path, "", h); w.Code != 400 {
+			t.Fatal(path, w.Code)
+		}
+	}
+	if strings.Contains(e.logs.String(), "private-search") {
+		t.Fatal("search in logs")
+	}
+}
+
+func TestAdminContractsLogin(t *testing.T) {
+	enabled, _ := monitorEnv(t, monitorName, http.NotFoundHandler())
+	for env, flag := range map[*testEnv]string{newEnv(t): "false", enabled: "true"} {
+		w := env.do("POST", "/auth/login", `{"name":"Иван","password":"secret-1","code":"`+codeAt(env.clock)+`"}`, map[string]string{"X-Sylph-Panel": "1"})
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"monitor_enabled":`+flag) {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+}
+
+func TestAdminContractsActions(t *testing.T) {
+	var calls atomic.Int32
+	e, _ := monitorEnv(t, monitorName, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("X-Sylph-Actor") != "Иван" {
+			t.Error("spoofed actor")
+		}
+		if r.Method == "PUT" {
+			w.WriteHeader(409)
+			return
+		}
+		if r.Method == "PATCH" || strings.HasSuffix(r.URL.Path, "/checks") {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"id":"`+hostID+`"}`)
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	h := panelHdr(e.login("Иван", "secret-1"), "X-Sylph-Actor", "other")
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{"PATCH", "hosts/" + hostID, `{"logs_allowed":false}`, 200},
+		{"POST", "checks", `{"name":"edge"}`, 200},
+		{"PATCH", "checks/" + hostID, `{"revision":1,"enabled":false}`, 200},
+		{"DELETE", "checks/" + hostID, `{"revision":2}`, 204},
+		{"PUT", "rules", `{"id":"cpu","revision":1}`, 409},
+		{"POST", "incidents/" + hostID + "/take", "", 204},
+		{"POST", "incidents/" + hostID + "/comments", `{"body":"ok"}`, 204},
+		{"POST", "incidents/" + hostID + "/mute", "{}", 204},
+		{"POST", "incidents/" + hostID + "/mute", `{"code":"private"}`, 400},
+		{"PATCH", "checks/" + hostID, `{"enabled":true,"enabled":false}`, 400},
+		{"POST", "checks", `{"actor":"other"}`, 400},
+		{"DELETE", "rules", "", 404},
+	} {
+		w := e.do(tc.method, adminPath+tc.path, tc.body, h)
+		if w.Code != tc.status || w.Code == 409 && !strings.Contains(w.Body.String(), `"field":"revision"`) {
+			t.Fatal(tc, w.Code, w.Body)
+		}
+	}
+	if calls.Load() != 8 {
+		t.Fatal(calls.Load())
+	}
+}
+
 func monitorEnv(t *testing.T, name string, handler http.Handler) (*testEnv, *httptest.Server) {
 	t.Helper()
 	ca, err := mtls.NewCA("test", time.Now())

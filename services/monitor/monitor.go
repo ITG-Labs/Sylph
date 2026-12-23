@@ -99,25 +99,31 @@ func (m *Monitor) Tick(ctx context.Context) {
 }
 
 func (e *Engine) ObserveCore(ctx context.Context, at time.Time, st *State, cause error) error {
-	link := Snapshot{Source: "core-link", At: at, Complete: true}
-	core := Snapshot{Source: "core", At: at, Complete: st != nil && st.Problems != nil && cause == nil}
-	if cause != nil {
-		link.Problems = []Problem{{Key: CoreUnreachableKey, Category: "core", Level: 2, DelaySec: coreDownDelaySec,
-			Text: "Monitor: ядро недоступно: " + coreDownCause(cause)}}
-	} else if st == nil {
+	if cause == nil && st == nil {
 		return errInvalidData
-	} else {
-		if !st.GeneratedAt.IsZero() {
-			core.At = st.GeneratedAt
-		}
-		core.Problems = st.Problems
 	}
+	link, core := coreSnapshots(at, st, cause)
 	return e.write(ctx, func(tx *sql.Tx) error {
 		if err := e.observeTx(ctx, tx, link, false); err != nil {
 			return err
 		}
 		return e.observeCoreTx(ctx, tx, core, false, st)
 	})
+}
+
+func coreSnapshots(at time.Time, st *State, cause error) (Snapshot, Snapshot) {
+	link := Snapshot{Source: "core-link", At: at, Complete: true}
+	core := Snapshot{Source: "core", At: at, Complete: st != nil && st.Problems != nil && cause == nil}
+	if cause != nil {
+		link.Problems = []Problem{{Key: CoreUnreachableKey, Category: "core", Level: 2, DelaySec: coreDownDelaySec,
+			Text: "Monitor: ядро недоступно: " + coreDownCause(cause)}}
+	} else {
+		if !st.GeneratedAt.IsZero() {
+			core.At = st.GeneratedAt
+		}
+		core.Problems = st.Problems
+	}
+	return link, core
 }
 
 func (m *Monitor) deliver(ctx context.Context, text string) bool {

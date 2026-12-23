@@ -33,7 +33,7 @@ func run(logger *slog.Logger) error {
 	if len(os.Args) > 1 {
 		cmd := os.Args[1]
 		flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
-		dir := flags.String("dir", monitor.DefaultRegistryDir, "dedicated Monitor registry directory")
+		dir := flags.String("dir", envOr("SYLPH_MONITOR_REGISTRY_DIR", monitor.DefaultRegistryDir), "dedicated Monitor registry directory")
 		if err := flags.Parse(os.Args[2:]); err != nil {
 			return err
 		}
@@ -71,7 +71,11 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("api client: %w", err)
 	}
-	m := monitor.NewMonitor(monitor.NewCoreClient(api), monitor.NewTelegram(cfg.TelegramAPI, cfg.BotToken),
+	core, msg := monitor.NewCoreClient(api), monitor.NewTelegram(cfg.TelegramAPI, cfg.BotToken)
+	if cfg.Extended {
+		return monitor.NewRuntime(cfg, core, msg, func(ctx context.Context) { pulse.Run(ctx, api, logger, pulse.Every, nil) }, logger).Run(ctx)
+	}
+	m := monitor.NewMonitor(core, msg,
 		cfg.ChatIDs, cfg.StatePath, cfg.Location, cfg.PanelURL, logger)
 	pulse.Send(ctx, api, logger, nil)
 	go pulse.Run(ctx, api, logger, pulse.Every, nil)

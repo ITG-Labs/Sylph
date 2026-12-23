@@ -170,7 +170,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Name: sessionCookie, Value: id, Path: "/", MaxAge: int(s.ttl / time.Second),
 		HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode,
 	})
-	writeJSON(w, http.StatusOK, map[string]string{"name": body.Name})
+	writeJSON(w, http.StatusOK, map[string]any{"name": body.Name, "monitor_enabled": s.monitor != nil})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {

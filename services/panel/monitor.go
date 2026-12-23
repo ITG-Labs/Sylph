@@ -3,6 +3,7 @@ package panel
 import (
 	"bytes"
 	"crypto/tls"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"io"
@@ -10,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/ITG-Labs/sylph/pkg/telemetry"
 )
 
 const (
@@ -20,6 +23,15 @@ const (
 )
 
 var monitorFingerprint = regexp.MustCompile(`^([0-9A-F]{2}:){31}[0-9A-F]{2}$`)
+var monitorID = regexp.MustCompile("^" + monitorUUID + "$")
+
+var monitorAdmin = func() map[*regexp.Regexp]telemetry.AdminRoute {
+	routes := make(map[*regexp.Regexp]telemetry.AdminRoute)
+	for _, route := range telemetry.AdminRoutes() {
+		routes[regexp.MustCompile("^"+strings.ReplaceAll(route.Pattern, "{id}", monitorUUID)+"$")] = route
+	}
+	return routes
+}()
 
 var monitorRoutes = []struct {
 	method string
@@ -78,11 +90,18 @@ func (s *Server) handleMonitor(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+	var admin telemetry.AdminRoute
+	for pattern, route := range monitorAdmin {
+		if pattern.MatchString(r.Method + " " + path) {
+			action, admin = "admin", route
+			break
+		}
+	}
 	if action == "" {
 		notFound(w, r)
 		return
 	}
-	if r.URL.RawQuery != "" || r.URL.ForceQuery {
+	if !admin.ValidQuery(r.URL.RawQuery) || r.URL.ForceQuery {
 		monitorError(w, http.StatusBadRequest, "bad_request", "")
 		return
 	}
@@ -98,6 +117,14 @@ func (s *Server) handleMonitor(w http.ResponseWriter, r *http.Request) {
 	actor, ok := s.sessionAdmin(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "log in first")
+		return
+	}
+	if action == "admin" {
+		if !admin.ValidBody(data) {
+			monitorError(w, 400, "bad_request", "")
+			return
+		}
+		s.monitor.serve(w, r, actor, path, action, data)
 		return
 	}
 	body, code, ok := monitorPayload(action, data)
@@ -173,6 +200,7 @@ func (p *monitorProxy) serve(w http.ResponseWriter, r *http.Request, actor, path
 		return
 	}
 	req.Header.Set("X-Sylph-Actor", actor)
+	req.URL.RawQuery = r.URL.RawQuery
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := p.client.Do(req)
 	if err != nil {
@@ -182,18 +210,34 @@ func (p *monitorProxy) serve(w http.ResponseWriter, r *http.Request, actor, path
 	defer resp.Body.Close()
 	switch status := resp.StatusCode; status {
 	case http.StatusNoContent:
-		if action == "approve" || action == "reject" || action == "revoke" {
+		if action == "approve" || action == "reject" || action == "revoke" || action == "admin" && r.Method != "GET" {
 			w.WriteHeader(status)
 			return
 		}
 	case http.StatusCreated, http.StatusOK:
+		if action == "admin" {
+			if writeMonitorAdmin(w, resp, path) {
+				return
+			}
+			unavailable()
+			return
+		}
 		reply, err := io.ReadAll(io.LimitReader(resp.Body, monitorBodyLimit+1))
-		if err == nil && len(reply) <= monitorBodyLimit && p.writeEnrollment(w, action, status, reply) {
+		if err == nil && len(reply) <= monitorBodyLimit && p.writeEnrollment(w, path, action, status, reply) {
 			return
 		}
 	case http.StatusConflict:
+		if action == "admin" {
+			monitorError(w, status, "conflict", "revision")
+			return
+		}
 		monitorError(w, status, "conflict", "fingerprint")
 		return
+	case http.StatusForbidden:
+		if action == "admin" && strings.HasPrefix(path, "/v1/admin/logs") {
+			monitorError(w, status, "forbidden", "host_id")
+			return
+		}
 	case http.StatusBadRequest, http.StatusNotFound, http.StatusGone, http.StatusRequestEntityTooLarge,
 		http.StatusTooManyRequests, http.StatusServiceUnavailable:
 		code := strings.ToLower(strings.ReplaceAll(http.StatusText(status), " ", "_"))
@@ -201,6 +245,36 @@ func (p *monitorProxy) serve(w http.ResponseWriter, r *http.Request, actor, path
 		return
 	}
 	unavailable()
+}
+
+func writeMonitorAdmin(w http.ResponseWriter, resp *http.Response, path string) bool {
+	export := path == "/v1/admin/logs/export"
+	limit := 12 << 20
+	if export {
+		limit = 10 << 20
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit+1)))
+	if err != nil || len(data) > limit {
+		return false
+	}
+	if export {
+		const disposition = `attachment; filename="logs.jsonl"`
+		truncated := resp.Header.Get("X-Sylph-Truncated")
+		if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/x-ndjson" || resp.Header.Get("Content-Disposition") != disposition || truncated != "true" && truncated != "false" {
+			return false
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("Content-Disposition", disposition)
+		w.Header().Set("X-Sylph-Truncated", truncated)
+	} else {
+		if resp.Header.Get("Content-Type") != "application/json" || len(data) == 0 || data[0] != '{' || !jsontext.Value(data).IsValid() {
+			return false
+		}
+		w.Header().Set("Content-Type", "application/json")
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(data)
+	return true
 }
 
 type monitorRequest struct {
@@ -211,10 +285,10 @@ type monitorRequest struct {
 	Fingerprint string    `json:"fingerprint,omitempty"`
 }
 
-func (p *monitorProxy) writeEnrollment(w http.ResponseWriter, action string, status int, reply []byte) bool {
+func (p *monitorProxy) writeEnrollment(w http.ResponseWriter, path, action string, status int, reply []byte) bool {
 	if action == "request" && status == http.StatusOK {
 		var details monitorRequest
-		if json.Unmarshal(reply, &details) != nil || details.ID == "" || details.HostID == "" || details.Status == "" || details.ExpiresAt.IsZero() {
+		if json.Unmarshal(reply, &details) != nil || !monitorID.MatchString(details.ID) || !strings.HasSuffix(path, "/"+details.ID) || !monitorID.MatchString(details.HostID) || details.Status == "" || details.ExpiresAt.IsZero() {
 			return false
 		}
 		writeJSON(w, status, details)
@@ -228,7 +302,7 @@ func (p *monitorProxy) writeEnrollment(w http.ResponseWriter, action string, sta
 			RootFingerprint string `json:"root_fingerprint"`
 			MonitorURL      string `json:"monitor_url"`
 		}
-		if json.Unmarshal(reply, &invitation) != nil || invitation.ID == "" || invitation.HostID == "" ||
+		if json.Unmarshal(reply, &invitation) != nil || !monitorID.MatchString(invitation.ID) || !monitorID.MatchString(invitation.HostID) || action == "enroll" && !strings.HasSuffix(path, "/"+invitation.HostID+"/enroll") ||
 			invitation.Status != "pending" || invitation.ExpiresAt.IsZero() || invitation.Token == "" ||
 			invitation.ServerName != monitorServerName || !monitorFingerprint.MatchString(invitation.RootFingerprint) {
 			return false

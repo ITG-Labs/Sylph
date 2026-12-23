@@ -1,0 +1,319 @@
+package monitor
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+type Runtime struct {
+	cfg       *Config
+	source    Source
+	msg       Messenger
+	heartbeat func(context.Context)
+	log       *slog.Logger
+	now       func() time.Time
+	current   atomic.Pointer[session]
+	live      liveStatus
+	lock      *os.File
+	guard     sync.Mutex
+	delivery  sync.Mutex
+	outage    emergency
+	refresh   chan struct{}
+}
+
+type session struct {
+	api     *API
+	handler http.Handler
+	engine  *Engine
+	runner  *Runner
+	stop    context.CancelFunc
+	done    chan struct{}
+}
+
+func NewRuntime(cfg *Config, source Source, msg Messenger, heartbeat func(context.Context), log *slog.Logger) *Runtime {
+	return &Runtime{cfg: cfg, source: source, msg: msg, heartbeat: heartbeat, log: log, now: time.Now, refresh: make(chan struct{}, 1)}
+}
+
+func (rt *Runtime) Run(parent context.Context) error {
+	front, err := newFrontend(rt.cfg)
+	if err != nil {
+		return err
+	}
+	if _, err := NewVictoria(&Registry{}, rt.cfg.MetricsURL, rt.cfg.LogsURL); err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp", rt.cfg.Listen)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	defer func() {
+		if s := rt.current.Load(); s != nil {
+			s.stopRunner()
+			s.api.reg.Close()
+		}
+		if rt.lock != nil {
+			rt.lock.Close()
+		}
+	}()
+	if err := rt.open(ctx, true); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return err
+		}
+		rt.fail(err)
+	}
+	cold := front.Handler()
+	server := &http.Server{
+		TLSConfig: front.TLSConfig(), ConnContext: front.ConnContext,
+		ConnState: func(conn net.Conn, state http.ConnState) {
+			if s := rt.current.Load(); s != nil {
+				s.api.ConnState(conn, state)
+			}
+		},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if s := rt.current.Load(); s != nil {
+				s.handler.ServeHTTP(w, r)
+				return
+			}
+			cold.ServeHTTP(w, r)
+		}),
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second,
+		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10,
+	}
+	var workers sync.WaitGroup
+	serverErr := make(chan error, 1)
+	workers.Go(func() { serverErr <- server.ServeTLS(listener, "", "") })
+	commands := &Monitor{src: rt.source, msg: rt.msg, chats: rt.cfg.ChatIDs, loc: rt.cfg.Location, log: rt.log, now: rt.now}
+	workers.Go(func() { commands.Poll(ctx) })
+	workers.Go(func() { rt.heartbeat(ctx) })
+	workers.Go(func() { rt.pollCore(ctx) })
+	workers.Go(func() { periodic(ctx, time.Second, func() { rt.checkRegistry(ctx) }) })
+	workers.Go(func() { periodic(ctx, 2*time.Second, func() { rt.deliver(ctx) }) })
+	schedule := func(every, budget time.Duration, run func(*session, context.Context)) {
+		workers.Go(func() {
+			periodic(ctx, every, func() {
+				s := rt.current.Load()
+				if s == nil || s.api.offline.Load() {
+					return
+				}
+				call, cancel := context.WithTimeout(ctx, budget)
+				defer cancel()
+				run(s, call)
+			})
+		})
+	}
+	for _, stream := range []string{"metrics", "logs"} {
+		schedule(10*time.Second, 6*time.Second, func(s *session, ctx context.Context) { s.checkStorage(ctx, stream) })
+	}
+	schedule(3*time.Second, 5*time.Second, (*session).collectors)
+	schedule(time.Minute, 15*time.Second, (*session).maintain)
+	select {
+	case <-ctx.Done():
+	case err = <-serverErr:
+	}
+	cancel()
+	shutdown, stop := context.WithTimeout(context.Background(), 15*time.Second)
+	defer stop()
+	if server.Shutdown(shutdown) != nil {
+		_ = server.Close()
+	}
+	workers.Wait()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func periodic(ctx context.Context, every time.Duration, work func()) {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		work()
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+func (rt *Runtime) open(ctx context.Context, initialize bool) error {
+	if rt.lock == nil {
+		lock, err := lockRegistry(ctx, rt.cfg.RegistryDir, initialize)
+		if err != nil {
+			return err
+		}
+		rt.lock = lock
+	}
+	locked, err := rt.lock.Stat()
+	if err != nil {
+		return err
+	}
+	current, err := os.Lstat(rt.lock.Name())
+	if err != nil || !os.SameFile(locked, current) {
+		return errors.New("registry directory changed")
+	}
+	reg, err := openLocked(ctx, rt.lock.Name(), initialize)
+	if err != nil {
+		return err
+	}
+	api, err := NewAPI(reg, rt.cfg)
+	if err == nil {
+		var s *session
+		s, err = rt.attach(ctx, api)
+		if err == nil {
+			s.startRunner(ctx, rt)
+			return nil
+		}
+	}
+	reg.Close()
+	return err
+}
+
+func (rt *Runtime) attach(ctx context.Context, api *API) (*session, error) {
+	v, err := NewVictoria(api.reg, rt.cfg.MetricsURL, rt.cfg.LogsURL)
+	if err != nil {
+		return nil, err
+	}
+	e := NewEngine(api.reg, rt.msg, *rt.cfg)
+	if err = e.ImportLegacy(ctx, rt.cfg.StatePath); err != nil {
+		return nil, err
+	}
+	rt.delivery.Lock()
+	defer rt.delivery.Unlock()
+	rt.guard.Lock()
+	defer rt.guard.Unlock()
+	s := &session{api: api, engine: e, runner: NewRunner(e, v)}
+	s.runner.OnWarm = func(o ProbeObservation, cause error) {
+		rt.fail(cause)
+		rt.guard.Lock()
+		defer rt.guard.Unlock()
+		rt.remember(o.Snapshot, &o, nil)
+	}
+	if err := s.runner.reload(ctx); err != nil {
+		return nil, err
+	}
+	if err := rt.live.loadCore(ctx, api.reg); err != nil {
+		return nil, err
+	}
+	if rt.outage.active {
+		if err := rt.reconcile(ctx, s); err != nil {
+			return nil, err
+		}
+	}
+	if err := rt.baseline(ctx, s); err != nil {
+		return nil, err
+	}
+	rt.live.local = map[string]time.Time{"monitor-server": api.server.Leaf.NotAfter, "collector-ca": api.collectorCA.NotAfter}
+	api.SetSink(v)
+	api.enableAdmin(e, s.runner, &rt.live)
+	api.admin.onChange = func(ctx context.Context) {
+		rt.guard.Lock()
+		defer rt.guard.Unlock()
+		if !rt.outage.active && ctx.Err() == nil {
+			_ = rt.baseline(ctx, s)
+		}
+	}
+	s.handler = api.Handler()
+	rt.current.Store(s)
+	return s, nil
+}
+
+func (s *session) startRunner(ctx context.Context, rt *Runtime) {
+	run, cancel := context.WithCancel(ctx)
+	s.stop, s.done = cancel, make(chan struct{})
+	go func() {
+		defer close(s.done)
+		if err := s.runner.Run(run); err != nil && run.Err() == nil {
+			rt.fail(err)
+		}
+	}()
+}
+
+func (s *session) stopRunner() {
+	if s.stop != nil {
+		s.stop()
+		<-s.done
+		s.stop = nil
+	}
+}
+
+func (rt *Runtime) pollCore(ctx context.Context) {
+	at := rt.now().UTC()
+	tick := time.NewTicker(rt.cfg.Interval)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		call, cancel := context.WithTimeout(ctx, min(20*time.Second, rt.cfg.Interval-time.Second))
+		var st *State
+		var err error
+		if core, ok := rt.source.(*CoreClient); ok {
+			if s := rt.current.Load(); s != nil && !s.api.offline.Load() {
+				st, err = core.PollWatch(call, s.engine)
+			} else {
+				st, err = core.StateAfter(call, 0)
+			}
+		} else {
+			st, err = rt.source.State(call)
+		}
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if st != nil && err != nil {
+			rt.log.Warn("watch_import_failed")
+			err = nil
+		}
+		write, stop := context.WithTimeout(ctx, 5*time.Second)
+		rt.recordCore(write, at, st, err)
+		stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-rt.refresh:
+			at = rt.now().UTC()
+			tick.Reset(rt.cfg.Interval)
+		case scheduled := <-tick.C:
+			at = at.Add(rt.cfg.Interval)
+			if scheduled.Sub(at) > rt.cfg.Interval/2 {
+				at = scheduled.UTC()
+			}
+		}
+	}
+}
+
+func (rt *Runtime) recordCore(ctx context.Context, at time.Time, st *State, cause error) {
+	if st == nil && cause == nil {
+		cause = errInvalidData
+	}
+	rt.live.observeCore(at, st, cause)
+	rt.guard.Lock()
+	defer rt.guard.Unlock()
+	s := rt.current.Load()
+	if s != nil && !rt.outage.active {
+		if err := s.engine.ObserveCore(ctx, at, st, cause); err == nil {
+			_ = rt.baseline(ctx, s)
+			return
+		} else if errors.Is(err, errInvalidData) || ctx.Err() != nil {
+			rt.log.Warn("core_observation_failed")
+			return
+		} else {
+			rt.beginFailure(s)
+		}
+	}
+	link, core := coreSnapshots(at, st, cause)
+	rt.remember(link, nil, nil)
+	if s != nil {
+		rt.remember(core, nil, st)
+	}
+}

@@ -82,6 +82,16 @@ func (e *Engine) Rules(ctx context.Context) ([]Rule, error) {
 }
 
 func (e *Engine) SetRule(ctx context.Context, actor string, r Rule) error {
+	return e.setRule(ctx, actor, r, 0)
+}
+
+func ruleRevision(ctx context.Context, tx *sql.Tx, id string) (int64, error) {
+	var rev int64
+	err := tx.QueryRowContext(ctx, `SELECT coalesce((SELECT cursor FROM incident_snapshots WHERE source=?),1)`, "rule-revision:"+id).Scan(&rev)
+	return rev, err
+}
+
+func (e *Engine) setRule(ctx context.Context, actor string, r Rule, revision int64) error {
 	if !validText(actor, 64) || !r.valid() {
 		if !validText(actor, 64) {
 			actor = "unknown"
@@ -94,7 +104,8 @@ func (e *Engine) SetRule(ctx context.Context, actor string, r Rule) error {
 		}
 		return errInvalidData
 	}
-	return e.write(ctx, func(tx *sql.Tx) error {
+	var conflict bool
+	err := e.write(ctx, func(tx *sql.Tx) error {
 		old, err := readRules(ctx, tx)
 		if err != nil {
 			return err
@@ -102,7 +113,20 @@ func (e *Engine) SetRule(ctx context.Context, actor string, r Rule) error {
 		if _, ok := old[r.ID]; !ok {
 			return errInvalidData
 		}
+		current, err := ruleRevision(ctx, tx, r.ID)
+		if err != nil {
+			return err
+		}
+		if revision != 0 && current != revision {
+			conflict = true
+			_, err = tx.ExecContext(ctx, insertAudit, e.reg.now().Unix(), actor, "rule", r.ID, "denied")
+			return err
+		}
 		if old[r.ID] != r {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO incident_snapshots(source,at,complete,cursor,data) VALUES(?,?,1,?,?)
+				ON CONFLICT(source) DO UPDATE SET at=excluded.at,cursor=excluded.cursor`, "rule-revision:"+r.ID, e.reg.now().UnixNano(), current+1, []byte("{}")); err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, "UPDATE incident_rules SET enabled=?,threshold=?,delay_sec=? WHERE id=?", r.Enabled, r.Threshold, r.DelaySec, r.ID); err != nil {
 				return err
 			}
@@ -113,6 +137,10 @@ func (e *Engine) SetRule(ctx context.Context, actor string, r Rule) error {
 		_, err = tx.ExecContext(ctx, insertAudit, e.reg.now().Unix(), actor, "rule", r.ID, "ok")
 		return err
 	})
+	if err == nil && conflict {
+		return errMismatch
+	}
+	return err
 }
 
 func (e *Engine) resetRule(ctx context.Context, tx *sql.Tx, r Rule) error {
@@ -229,11 +257,20 @@ func (e *Engine) observeCoreTx(ctx context.Context, tx *sql.Tx, s Snapshot, sile
 	if !s.Complete {
 		return e.apply(ctx, tx, &st, s, silent, nil)
 	}
+	if state != nil {
+		if err := cacheCore(ctx, tx, s.At, state); err != nil {
+			return err
+		}
+	}
 	all, err := readRules(ctx, tx)
 	if err != nil {
 		return err
 	}
-	r := all["certificate"]
+	s, absent := coreCertificates(s, state, st, all["certificate"])
+	return e.apply(ctx, tx, &st, s, silent, absent)
+}
+
+func coreCertificates(s Snapshot, state *State, st sourceState, r Rule) (Snapshot, map[string]string) {
 	deadlines := coreDeadlines(state)
 	absent := map[string]string{}
 	for key, item := range st.Tracker.entries {
@@ -274,7 +311,7 @@ func (e *Engine) observeCoreTx(ctx context.Context, tx *sql.Tx, s Snapshot, sile
 		problems = append(problems, p)
 	}
 	s.Problems = problems
-	return e.apply(ctx, tx, &st, s, silent, absent)
+	return s, absent
 }
 
 func (e *Engine) EvaluateCollector(ctx context.Context, host string) error {

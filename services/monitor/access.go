@@ -15,11 +15,16 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ITG-Labs/sylph/pkg/mtls"
 )
 
 type API struct {
+	admin       *administration
+	offline     atomic.Bool
+	adminLimits enrollmentLimits
+	exporting   atomic.Bool
 	reg         *Registry
 	server      tls.Certificate
 	sylphCA     *x509.Certificate
@@ -76,6 +81,9 @@ func (api *API) disconnect(host string) {
 func (api *API) collectorRequest(r *http.Request) (*http.Request, func(), int) {
 	api.mu.Lock()
 	defer api.mu.Unlock()
+	if api.offline.Load() {
+		return nil, nil, http.StatusServiceUnavailable
+	}
 	id, status := api.authorize(r, collector)
 	if status != 0 {
 		return nil, nil, status
@@ -95,6 +103,20 @@ func (api *API) collectorRequest(r *http.Request) (*http.Request, func(), int) {
 }
 
 func NewAPI(reg *Registry, cfg *Config) (*API, error) {
+	api, err := newFrontend(cfg)
+	if err != nil {
+		return nil, err
+	}
+	api.reg = reg
+	api.issuer, err = loadIssuer(reg, api.sylphCA)
+	if err != nil {
+		return nil, err
+	}
+	api.collectorCA = api.issuer.Cert
+	return api, nil
+}
+
+func newFrontend(cfg *Config) (*API, error) {
 	if cfg == nil || !cfg.Extended {
 		return nil, errors.New("extended monitoring is disabled")
 	}
@@ -115,7 +137,7 @@ func NewAPI(reg *Registry, cfg *Config) (*API, error) {
 		return nil, err
 	}
 	api := &API{
-		reg: reg, server: server, sylphCA: ca, revokedPath: filepath.Join(dir, "revoked.json"),
+		server: server, sylphCA: ca, revokedPath: filepath.Join(dir, "revoked.json"),
 		handlers: make(map[string]http.HandlerFunc), channels: make(map[net.Conn]string),
 		requests: make(map[*http.Request]context.CancelFunc),
 	}
@@ -126,11 +148,6 @@ func NewAPI(reg *Registry, cfg *Config) (*API, error) {
 	if list.IsRevoked(server.Leaf) {
 		return nil, errors.New("revoked Monitor server certificate")
 	}
-	api.issuer, err = loadIssuer(reg, ca)
-	if err != nil {
-		return nil, err
-	}
-	api.collectorCA = api.issuer.Cert
 	api.handlers["GET /v1/watch/status"] = api.serveWatch
 	api.handlers["POST /v1/collector/metrics"] = api.serveIngest
 	api.handlers["POST /v1/collector/logs"] = api.serveIngest
@@ -209,45 +226,13 @@ func (api *API) Handler() http.Handler {
 		"GET /v1/watch/status":       mtls.RoleCoreWatch,
 		"POST /v1/collector/metrics": collector,
 		"POST /v1/collector/logs":    collector,
-		"GET /v1/admin/overview":     mtls.RolePanel,
-		"GET /v1/admin/hosts":        mtls.RolePanel,
 	}
 	for pattern, route := range enrollmentRoutes {
 		routes[pattern] = route.role
 	}
-	for _, pattern := range historyRoutes {
-		routes[pattern] = mtls.RolePanel
-	}
+	api.registerAdmin(mux)
 	for pattern, role := range routes {
-		handler := api.handlers[pattern]
-		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Cache-Control", "no-store")
-			var status int
-			if role == collector {
-				req, done, code := api.collectorRequest(r)
-				status = code
-				if code == 0 {
-					defer done()
-					r = req
-				}
-			} else {
-				_, status = api.authorize(r, role)
-			}
-			if status != 0 {
-				if route, ok := enrollmentRoutes[pattern]; ok && status != http.StatusServiceUnavailable {
-					if err := api.reg.auditDenial(r.Context(), "unknown", route.action); err != nil {
-						status = http.StatusServiceUnavailable
-					}
-				}
-				writeAPIError(w, status, "")
-				return
-			}
-			if handler == nil {
-				http.NotFound(w, r)
-				return
-			}
-			handler(w, r)
-		})
+		api.registerRoute(mux, pattern, role, api.handlers[pattern])
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || r.URL.EscapedPath() != r.URL.Path || path.Clean(r.URL.Path) != r.URL.Path || strings.Contains(r.URL.Path, `\`) {
@@ -260,6 +245,60 @@ func (api *API) Handler() http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+func (api *API) registerRoute(mux *http.ServeMux, pattern, role string, handler http.HandlerFunc) {
+	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if role != publicCA && (api.reg == nil || api.offline.Load() && !api.independentRead(r)) {
+			writeAPIError(w, 503, "")
+			return
+		}
+		var status int
+		if role == collector {
+			req, done, code := api.collectorRequest(r)
+			status = code
+			if code == 0 {
+				defer done()
+				r = req
+			}
+		} else {
+			_, status = api.authorize(r, role)
+		}
+		if status != 0 {
+			if route, ok := enrollmentRoutes[pattern]; ok && status != http.StatusServiceUnavailable {
+				if api.adminLimits.allow(api.reg.now, "denials", 120) && api.reg.auditDenial(r.Context(), "unknown", route.action) != nil {
+					status = http.StatusServiceUnavailable
+				}
+			}
+			writeAPIError(w, status, "")
+			return
+		}
+		if handler == nil {
+			http.NotFound(w, r)
+			return
+		}
+		if role == mtls.RolePanel && r.Method != "GET" && !api.adminLimits.allow(api.reg.now, "changes", 240) {
+			writeAPIError(w, 429, "")
+			return
+		}
+		if role == enrollment && !api.adminLimits.allow(api.reg.now, "bootstrap", 2048) {
+			writeAPIError(w, 429, "")
+			return
+		}
+		if api.admin != nil && role == mtls.RolePanel && (len(r.Header.Values("X-Sylph-Actor")) != 1 || !validText(r.Header.Get("X-Sylph-Actor"), 64)) {
+			if r.Method != "GET" {
+				_ = api.reg.auditDenial(r.Context(), "unknown", "admin_change")
+			}
+			writeAPIError(w, 400, "")
+			return
+		}
+		handler(w, r)
+	})
+}
+
+func (api *API) independentRead(r *http.Request) bool {
+	return api.admin != nil && r.Method == "GET" && (r.URL.Path == "/v1/admin/series" || r.URL.Path == "/v1/admin/overview")
 }
 
 func (api *API) authorize(r *http.Request, role string) (Identity, int) {
@@ -318,7 +357,7 @@ func (api *API) authorize(r *http.Request, role string) (Identity, int) {
 	if list.IsRevoked(cert) {
 		return Identity{}, http.StatusForbidden
 	}
-	if role == mtls.RolePanel && api.reg.Ready(r.Context()) != nil {
+	if role == mtls.RolePanel && !api.independentRead(r) && api.reg.Ready(r.Context()) != nil {
 		return Identity{}, http.StatusServiceUnavailable
 	}
 	return Identity{}, 0
