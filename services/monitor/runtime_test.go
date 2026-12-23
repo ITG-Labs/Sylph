@@ -224,6 +224,104 @@ func TestRegistryOutageReadOnly(t *testing.T) {
 	}
 }
 
+func TestRegistryOutageProbeCommit(t *testing.T) {
+	for _, next := range []string{"down", "up"} {
+		t.Run(next, func(t *testing.T) {
+			f := setupEnrollment(t)
+			ctx := t.Context()
+			msg := &runtimeMessages{}
+			rt := testRuntime(t, f, msg)
+			rt.now = func() time.Time { return f.now }
+			s, err := rt.attach(ctx, f.api)
+			recoveryOK(t, err)
+			s.runner.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+				t.Error("unexpected probe dispatch")
+				return nil, errors.New("offline")
+			}
+			p := sampleProbe()
+			p.Failures = 1
+			created, err := s.runner.Create(ctx, "admin", p)
+			recoveryOK(t, err)
+			step := func(status string) {
+				t.Helper()
+				f.now = f.now.Add(15 * time.Second)
+				result := Result{At: f.now, Status: status}
+				if status == "down" {
+					result.Reason = "timeout"
+				}
+				s.runner.finish(ctx, s.runner.current[created.ID], result)
+			}
+			step("down")
+			rt.deliver(ctx)
+			if got := msg.take(); len(got) != 2 || got[0].chat == got[1].chat {
+				t.Fatalf("initial delivery: %v", got)
+			}
+			var acked int
+			recoveryOK(t, f.api.reg.db.QueryRow("SELECT count(*) FROM outbox WHERE sent_at IS NOT NULL").Scan(&acked))
+			if acked != 2 {
+				t.Fatal("missing durable ACKs", acked)
+			}
+			path := filepath.Join(f.api.reg.dir, registryFile)
+			recoveryOK(t, os.Rename(path, path+".offline"))
+			if next == "down" {
+				rt.checkRegistry(ctx)
+			}
+			msg.fail = map[int64]bool{22: true}
+			step(next)
+			step(next)
+			f.now = f.now.Add(time.Second)
+			rt.deliver(ctx)
+			rt.deliver(ctx)
+			want := 1
+			if next == "up" {
+				want++
+			}
+			got := msg.take()
+			if len(got) != want || !strings.Contains(got[0].text, "SQLite") || next == "up" && (!strings.Contains(got[1].text, "Починилось") || !strings.Contains(got[1].text, p.Name)) {
+				t.Fatalf("warm messages: %v", got)
+			}
+			for _, m := range got {
+				if m.chat != 11 {
+					t.Fatal(m)
+				}
+			}
+			msg.fail = nil
+			recoveryOK(t, os.Rename(path+".offline", path))
+			rt.checkRegistry(ctx)
+			defer s.stopRunner()
+			rt.deliver(ctx)
+			rt.deliver(ctx)
+			var retries, resolved int
+			restored := map[int64]int{}
+			for _, m := range msg.take() {
+				if strings.Contains(m.text, "SQLite") && strings.Contains(m.text, "Починилось") {
+					restored[m.chat]++
+					continue
+				}
+				if m.chat != 22 {
+					t.Fatal("replayed confirmed message", m)
+				}
+				switch {
+				case strings.Contains(m.text, "SQLite"):
+					retries++
+				case strings.Contains(m.text, p.Name) && strings.Contains(m.text, "Починилось"):
+					resolved++
+				default:
+					t.Fatal("duplicate warning", m)
+				}
+			}
+			if retries != 1 || resolved != want-1 || restored[11] != 1 || restored[22] != 1 {
+				t.Fatal(retries, resolved, restored)
+			}
+			var opened, closed int
+			recoveryOK(t, f.api.reg.db.QueryRow("SELECT count(*),count(closed_at) FROM incidents WHERE source=?", "probe:"+created.ID).Scan(&opened, &closed))
+			if opened != 1 || closed != want-1 {
+				t.Fatalf("incidents: opened=%d closed=%d", opened, closed)
+			}
+		})
+	}
+}
+
 func TestRegistryOutageCold(t *testing.T) {
 	f := setupEnrollment(t)
 	m := &runtimeMessages{}

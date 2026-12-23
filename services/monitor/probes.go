@@ -112,28 +112,30 @@ func (s ProbeState) apply(o ProbeObservation) ProbeState {
 }
 
 type Runner struct {
-	engine  *Engine
-	dnsFile string
-	lookup  func(context.Context, string, string) ([]netip.Addr, error)
-	dial    func(context.Context, string, string) (net.Conn, error)
-	listen  func(string, string) (net.PacketConn, error)
-	roots   *x509.CertPool
-	write   func(context.Context, []metricRow) error
-	history chan []metricRow
-	lost    atomic.Uint64
-	running atomic.Bool
-	jobs    sync.WaitGroup
-	mu      sync.Mutex
-	current map[string]ProbeState
-	active  map[string]bool
-	warm    error
-	OnWarm  func(ProbeObservation, error)
+	engine    *Engine
+	dnsFile   string
+	lookup    func(context.Context, string, string) ([]netip.Addr, error)
+	dial      func(context.Context, string, string) (net.Conn, error)
+	listen    func(string, string) (net.PacketConn, error)
+	roots     *x509.CertPool
+	write     func(context.Context, []metricRow) error
+	history   chan []metricRow
+	lost      atomic.Uint64
+	running   atomic.Bool
+	jobs      sync.WaitGroup
+	mu        sync.Mutex
+	current   map[string]ProbeState
+	committed map[string]sourceState
+	active    map[string]bool
+	warm      error
+	OnWarm    func(ProbeObservation, error)
 }
 
 func NewRunner(engine *Engine, v *Victoria) *Runner {
 	r := &Runner{engine: engine, dnsFile: "/etc/resolv.conf", dial: (&net.Dialer{}).DialContext,
 		listen:  func(network, addr string) (net.PacketConn, error) { return icmp.ListenPacket(network, addr) },
-		current: make(map[string]ProbeState), active: make(map[string]bool), history: make(chan []metricRow, 256)}
+		current: make(map[string]ProbeState), committed: make(map[string]sourceState),
+		active: make(map[string]bool), history: make(chan []metricRow, 256)}
 	r.lookup = r.lookupDNS
 	if v != nil {
 		r.write = func(ctx context.Context, rows []metricRow) error {
@@ -221,6 +223,7 @@ func (r *Runner) change(ctx context.Context, actor, action string, p Probe, revi
 	id := p.ID
 	p.Kind = strings.ToLower(p.Kind)
 	var next ProbeState
+	var retired bool
 	err := r.engine.reg.transition(ctx, actor, action, &id, func(tx *sql.Tx, now time.Time) error {
 		if action != "probe_delete" {
 			if _, err := p.endpoint(); err != nil {
@@ -253,6 +256,7 @@ func (r *Runner) change(ctx context.Context, actor, action string, p Probe, revi
 		}
 		changed := p.Kind != s.Kind || p.Target != s.Target
 		if !p.Enabled || changed {
+			retired = true
 			reason := "disabled"
 			if action == "probe_delete" {
 				reason = "deleted"
@@ -280,6 +284,9 @@ func (r *Runner) change(ctx context.Context, actor, action string, p Probe, revi
 	if err != nil {
 		return ProbeState{}, err
 	}
+	if retired {
+		delete(r.committed, "probe:"+id)
+	}
 	if action == "probe_delete" {
 		delete(r.current, id)
 	} else {
@@ -303,20 +310,39 @@ func saveProbe(ctx context.Context, tx *sql.Tx, s ProbeState) error {
 }
 
 func (r *Runner) Warm(cause error) {
+	r.warmWithBaseline(cause, nil)
+}
+
+func (r *Runner) warmWithBaseline(cause error, states map[string]sourceState) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.warm == nil {
 		r.warm = cause
 	}
+	if states != nil {
+		for source, st := range r.committed {
+			if st.at > states[source].at {
+				states[source] = st
+			}
+		}
+		clear(r.committed)
+	}
 }
 
 func (r *Runner) Reconcile(ctx context.Context, o ProbeObservation, confirmed []int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reconcileLocked(ctx, o, confirmed)
+}
+
+func (r *Runner) reconcileLocked(ctx context.Context, o ProbeObservation, confirmed []int64) error {
 	if o.Snapshot.Source != "probe:"+o.ID || o.Result.At.IsZero() || !o.Snapshot.At.Equal(o.Result.At) {
 		return errInvalidData
 	}
 	engine := *r.engine
 	engine.confirmed = confirmed
 	accepted := false
+	var committed sourceState
 	err := engine.write(ctx, func(tx *sql.Tx) error {
 		s, err := scanProbe(tx.QueryRowContext(ctx, "SELECT id,state FROM probes WHERE id=?", o.ID))
 		if errors.Is(err, sql.ErrNoRows) {
@@ -331,10 +357,15 @@ func (r *Runner) Reconcile(ctx context.Context, o ProbeObservation, confirmed []
 		if err := saveProbe(ctx, tx, s.apply(o)); err != nil {
 			return err
 		}
-		accepted = true
-		return engine.observeTx(ctx, tx, s.snapshot(o.Result, o.Consecutive), false)
+		if err := engine.observeTx(ctx, tx, s.snapshot(o.Result, o.Consecutive), false); err != nil {
+			return err
+		}
+		committed, err = loadSource(ctx, tx, o.Snapshot.Source)
+		accepted = err == nil
+		return err
 	})
 	if err == nil && accepted {
+		r.committed[o.Snapshot.Source] = committed
 		r.queueHistory(o)
 	}
 	return err
@@ -415,7 +446,7 @@ func (r *Runner) finish(ctx context.Context, s ProbeState, result Result) {
 	}
 	o := s.observe(result)
 	if r.warm == nil {
-		r.warm = r.Reconcile(ctx, o, nil)
+		r.warm = r.reconcileLocked(ctx, o, nil)
 	}
 	if ctx.Err() != nil {
 		return

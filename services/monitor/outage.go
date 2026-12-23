@@ -105,7 +105,7 @@ func (rt *Runtime) beginFailure(s *session) {
 	if s != nil {
 		s.api.offline.Store(true)
 		s.api.CloseCollectors()
-		s.runner.Warm(errors.New("registry unavailable"))
+		s.runner.warmWithBaseline(errors.New("registry unavailable"), rt.outage.states)
 	}
 	rt.remember(Snapshot{Source: "registry", At: rt.now().UTC(), Complete: true,
 		Problems: []Problem{{Key: "sqlite", Category: "registry", Level: 2, Text: "Monitor: реестр SQLite недоступен"}}}, nil, nil)
