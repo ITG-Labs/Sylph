@@ -75,6 +75,57 @@ func TestWatchTimeline(t *testing.T) {
 	}
 }
 
+func TestWatchTimelineThresholdIncrease(t *testing.T) {
+	s := setupService(t)
+	ctx := t.Context()
+	start := time.Now().UTC().Truncate(time.Second)
+	at := func(sec int) time.Time { return start.Add(time.Duration(sec) * time.Second) }
+	exec(t, s, `INSERT INTO services(cert_cn,role,last_seen) VALUES
+		('lost','monitor',$1),('joint','monitor',$1),('api','monitor',$1),('disabled','monitor',$1)`, start)
+	tick := func(cn string, sec int, api, enabled bool, threshold int, rev int64) {
+		t.Helper()
+		var status *telemetry.WatchStatus
+		if api {
+			status = &telemetry.WatchStatus{At: at(sec), Healthy: true, Enabled: enabled, ThresholdSec: threshold, Revision: rev}
+		}
+		restarted := NewService(s.store, s.log)
+		if err := restarted.observeWatch(ctx, WatchConfig{MonitorCN: cn}, at(sec), status); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(cn, source, state string, sec int) {
+		t.Helper()
+		events, err := s.store.WatchEvents(ctx, cn, 0)
+		if err != nil || len(events) != 2 || events[0].Source != source || !events[0].At.Equal(at(180)) ||
+			events[1].State != state || !events[1].At.Equal(at(sec)) {
+			t.Errorf("%s: expected one %s at %ds, got %+v, %v", cn, state, sec, events, err)
+		}
+	}
+	for _, cn := range []string{"lost", "joint", "disabled"} {
+		tick(cn, 0, cn != "joint", true, 180, 1)
+		tick(cn, 180, cn != "joint", true, 180, 1)
+		for _, sec := range []int{210, 240, 270, 300} {
+			tick(cn, sec, true, true, 300, 2)
+		}
+	}
+	tick("disabled", 330, true, false, 300, 3)
+	tick("disabled", 360, true, false, 300, 3)
+	check("disabled", "heartbeat", "disabled", 330)
+	exec(t, s, `UPDATE services SET last_seen=$1 WHERE cert_cn IN ('lost','joint')`, at(320))
+	for _, cn := range []string{"lost", "joint"} {
+		tick(cn, 330, true, true, 300, 2)
+		tick(cn, 360, true, true, 300, 2)
+	}
+	check("lost", "heartbeat", "recovered", 330)
+	check("joint", "both", "recovered", 330)
+	tick("api", 0, false, true, 180, 1)
+	exec(t, s, `UPDATE services SET last_seen=$1 WHERE cert_cn='api'`, at(170))
+	tick("api", 180, false, true, 180, 1)
+	tick("api", 210, true, true, 300, 2)
+	tick("api", 240, true, true, 300, 2)
+	check("api", "api", "recovered", 210)
+}
+
 func watchTLS(t *testing.T, handler http.Handler) WatchConfig {
 	t.Helper()
 	now := time.Now()

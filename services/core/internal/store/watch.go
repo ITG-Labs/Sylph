@@ -12,6 +12,7 @@ import (
 
 type WatchState struct {
 	HeartbeatSince, APISince *time.Time
+	AwaitingHeartbeat        bool
 	Revision                 int64
 	Enabled                  bool
 	ThresholdSec, Level      int
@@ -24,17 +25,17 @@ func (s *Store) UpdateWatch(ctx context.Context, cn string, chats []int64, at ti
 		}
 		var state WatchState
 		var checked, seen *time.Time
-		err := tx.QueryRow(ctx, `SELECT checked_at,heartbeat_since,api_since,revision,enabled,threshold_sec,level,
+		err := tx.QueryRow(ctx, `SELECT checked_at,heartbeat_since,api_since,revision,enabled,threshold_sec,level,awaiting_heartbeat,
 			(SELECT last_seen FROM services WHERE role='monitor' AND cert_cn=$1)
 			FROM monitor_watch WHERE cert_cn=$1 FOR UPDATE`, cn).Scan(&checked, &state.HeartbeatSince, &state.APISince,
-			&state.Revision, &state.Enabled, &state.ThresholdSec, &state.Level, &seen)
+			&state.Revision, &state.Enabled, &state.ThresholdSec, &state.Level, &state.AwaitingHeartbeat, &seen)
 		if err != nil || checked != nil && !at.After(*checked) {
 			return err
 		}
 		event := observe(&state, seen)
 		if _, err = tx.Exec(ctx, `UPDATE monitor_watch SET checked_at=$2,heartbeat_since=$3,api_since=$4,
-			revision=$5,enabled=$6,threshold_sec=$7,level=$8 WHERE cert_cn=$1`,
-			cn, at, state.HeartbeatSince, state.APISince, state.Revision, state.Enabled, state.ThresholdSec, state.Level); err != nil {
+			revision=$5,enabled=$6,threshold_sec=$7,level=$8,awaiting_heartbeat=$9 WHERE cert_cn=$1`,
+			cn, at, state.HeartbeatSince, state.APISince, state.Revision, state.Enabled, state.ThresholdSec, state.Level, state.AwaitingHeartbeat); err != nil {
 			return err
 		}
 		if !state.Enabled {

@@ -148,14 +148,16 @@ func (s *Service) observeWatch(ctx context.Context, cfg WatchConfig, at time.Tim
 		}
 		if !st.Enabled {
 			st.HeartbeatSince, st.APISince = nil, nil
+			st.AwaitingHeartbeat = false
 			if st.Level == 0 {
 				return nil
 			}
 			st.Level = 0
 			return &telemetry.WatchEvent{State: "disabled", Source: "both"}
 		}
-		if seen != nil {
+		if seen != nil && (st.HeartbeatSince == nil || seen.After(*st.HeartbeatSince)) {
 			st.HeartbeatSince = seen
+			st.AwaitingHeartbeat = false
 		} else if st.HeartbeatSince == nil {
 			st.HeartbeatSince = &at
 		}
@@ -166,6 +168,9 @@ func (s *Service) observeWatch(ctx context.Context, cfg WatchConfig, at time.Tim
 		}
 		threshold := time.Duration(st.ThresholdSec) * time.Second
 		heartbeatLost := at.Sub(*st.HeartbeatSince) >= threshold
+		if heartbeatLost {
+			st.AwaitingHeartbeat = true
+		}
 		apiLost := st.APISince != nil && at.Sub(*st.APISince) >= threshold
 		switch {
 		case heartbeatLost && apiLost && st.Level < 2:
@@ -178,7 +183,7 @@ func (s *Service) observeWatch(ctx context.Context, cfg WatchConfig, at time.Tim
 				source = "heartbeat"
 			}
 			return &telemetry.WatchEvent{State: "warning", Source: source}
-		case st.Level > 0 && !heartbeatLost && seen != nil && st.APISince == nil:
+		case st.Level > 0 && !st.AwaitingHeartbeat && seen != nil && st.APISince == nil:
 			st.Level = 0
 			return &telemetry.WatchEvent{State: "recovered", Source: "both"}
 		}

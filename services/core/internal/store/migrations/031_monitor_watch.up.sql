@@ -2,6 +2,7 @@ CREATE TABLE monitor_watch (
     cert_cn TEXT PRIMARY KEY,
     checked_at TIMESTAMPTZ,
     heartbeat_since TIMESTAMPTZ,
+    awaiting_heartbeat BOOLEAN NOT NULL DEFAULT FALSE,
     api_since TIMESTAMPTZ,
     revision BIGINT NOT NULL DEFAULT 0 CHECK (revision >= 0),
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
