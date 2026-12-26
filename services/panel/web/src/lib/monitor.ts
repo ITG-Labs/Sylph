@@ -1,6 +1,6 @@
 import { useMemo, useSyncExternalStore } from "react"
 import { useSearchParams } from "react-router"
-import { useQuery, type QueryClient, type UseQueryResult } from "@tanstack/react-query"
+import { onlineManager, useQuery, type QueryClient, type UseQueryResult } from "@tanstack/react-query"
 import { monitorRequest, qs } from "./api"
 import { MonitorError } from "./errors"
 
@@ -67,6 +67,19 @@ export function useVisible() {
   return useSyncExternalStore(onVisibility, () => document.visibilityState === "visible")
 }
 
+function onConnection(change: () => void) {
+  return onlineManager.subscribe(change)
+}
+
+export function useMonitorOnline() {
+  return useSyncExternalStore(onConnection, () => onlineManager.isOnline())
+}
+
+export function currentItems<T>(query: UseQueryResult<Page<T>>, online: boolean) {
+  if (!online || query.isPaused || query.isError || query.data?.stale) return undefined
+  return query.data?.items
+}
+
 export function useMonitorQuery<T>(key: readonly unknown[], load: (signal: AbortSignal) => Promise<T>, enabled = true): UseQueryResult<T, Error> {
   const visible = useVisible()
   return useQuery({
@@ -75,6 +88,7 @@ export function useMonitorQuery<T>(key: readonly unknown[], load: (signal: Abort
     enabled: visible && enabled,
     staleTime: 10000,
     refetchInterval: 10000,
+    refetchOnReconnect: "always",
     retry: false,
     gcTime: 0,
   })

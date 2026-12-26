@@ -1,4 +1,4 @@
-import type { ReactNode } from "react"
+import { createContext, useContext, type ReactNode } from "react"
 import { Link } from "react-router"
 import { ArrowRight, ChevronRight, CircleCheck, Server, TriangleAlert } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
@@ -38,12 +38,22 @@ export function Empty({ children }: { children: ReactNode }) {
   return <div className="m-empty">{children}</div>
 }
 
-type Result = { error: Error | null; isPending: boolean; data?: { stale?: boolean } }
+type Result = { error: Error | null; isPending: boolean; isPaused: boolean; data?: { stale?: boolean } }
+
+export const MonitorAlert = createContext<string | null>(null)
+
+export function queryMessage(query: Result) {
+  if (query.isPaused) return "Пауза · нет сети"
+  return query.error ? describeError(query.error) : null
+}
 
 export function QueryStatus({ query }: { query: Result }) {
-  if (query.error) return <div className="text-warning" role="alert">
-    {describeError(query.error)} {query.data && "Данные устарели."}
-  </div>
+  const globalAlert = useContext(MonitorAlert)
+  const message = queryMessage(query)
+  if (message) {
+    if (message === globalAlert) return query.data ? <small>Данные устарели</small> : null
+    return <div className="text-warning" role={query.isPaused ? "status" : "alert"}>{message} {query.data && "Данные устарели."}</div>
+  }
   if (query.isPending) return <div role="status" className="m-small">Загрузка…</div>
   return query.data?.stale ? <div className="text-warning">Данные устарели</div> : null
 }
@@ -77,12 +87,12 @@ export function IncidentList({ rows, hosts = [] }: { rows: Incident[]; hosts?: H
   })}</div>
 }
 
-export function Availability({ rows }: { rows: Check[] }) {
+export function Availability({ rows, stale = false }: { rows: Check[]; stale?: boolean }) {
   const { link } = useMonitorFilters()
   if (!rows.length) return <Empty>Нет проверок</Empty>
   return <div className="m-uptime">{rows.map(check =>
     <Link key={check.id} to={link("checks", { check_id: check.id })}>
-      <span>{check.name}<small>{check.kind.toUpperCase()} · {check.stale ? "Данные устарели" : statusText(check.signal.status)}</small></span>
+      <span>{check.name}<small>{check.kind.toUpperCase()} · {stale || check.stale ? "Данные устарели" : statusText(check.signal.status)}</small></span>
       <span className="m-beats">{check.days.map(day => {
         const status = !day.executed ? "Нет измерений" : `${day.successful} из ${day.executed}`
         const color = day.successful === day.executed ? "var(--success)" : "var(--warning)"

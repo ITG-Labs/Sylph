@@ -13,6 +13,7 @@ export function createQueryErrorReporter(notify: (t: ErrorToast) => void) {
     onError(err: unknown, query: { queryHash: string; queryKey: readonly unknown[] }) {
       if (query.queryKey[0] === "monitor") {
         if (err instanceof DOMException && err.name === "AbortError") return
+        if (err instanceof MonitorError && (err.status === 502 || err.status === 0)) return
         if (!(err instanceof MonitorError)) err = new MonitorError(502)
       } else {
         console.error(`query ${JSON.stringify(query.queryKey)} failed`, err)

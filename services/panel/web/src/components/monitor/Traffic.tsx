@@ -48,16 +48,16 @@ async function traffic(client: QueryClient, ids: string[], window: ReturnType<ty
   return { series, stale, partial }
 }
 
-export function Traffic({ hosts }: { hosts: Host[] }) {
+export function Traffic({ hosts, stale = false }: { hosts: Host[]; stale?: boolean }) {
   const { range } = useMonitorFilters()
   const ids = hosts.map(h => h.id)
   const client = useQueryClient()
   const query = useMonitorQuery(["traffic", ids, range], signal => traffic(client, ids, chartWindow(range), signal), !!ids.length)
   return <Area title="Сетевой трафик" action={<span className="m-small">Мбит/с</span>}>
     <div className="m-legend">{directions.map(({ metric, label, color, Icon }) => {
-      const { value, measured } = current(hosts, metric)
+      const { value, measured } = current(stale ? [] : hosts, metric)
       return <span key={metric}><Icon color={color} size={17} />{label} <b>{value}</b>
-        {measured < hosts.length && ` (${measured} из ${hosts.length})`}</span>
+        {!stale && measured < hosts.length && ` (${measured} из ${hosts.length})`}</span>
     })}</div>
     {!ids.length ? <Empty>Нет измерений</Empty> : <>
       <QueryStatus query={query} />

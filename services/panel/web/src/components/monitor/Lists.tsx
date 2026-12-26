@@ -1,7 +1,7 @@
 import { useParams } from "react-router"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { qs } from "@/lib/api"
-import { statusText, useMonitor, useMonitorFilters, useMonitorList, type Check, type Host, type Incident, type Page } from "@/lib/monitor"
+import { currentItems, statusText, useMonitor, useMonitorFilters, useMonitorList, useMonitorOnline, type Check, type Host, type Incident, type Page } from "@/lib/monitor"
 import { Area, Availability, Empty, IncidentList, More, QueryStatus } from "./Shared"
 import { Traffic } from "./Traffic"
 
@@ -9,17 +9,18 @@ export function Hosts() {
   const { id } = useParams()
   const { link } = useMonitorFilters()
   const hosts = useMonitorList<Host>("hosts" + qs({ host_id: id }))
+  const stale = !currentItems(hosts, useMonitorOnline())
   const rows = hosts.data?.items
   return <>
     <Area title="Серверы" action={<More to={link("servers/containers", { host_id: id ?? null })}>Контейнеры</More>}>
       <QueryStatus query={hosts} />
       {rows?.map(host => <div key={host.id} className="m-between">
         <More to={id ? link("servers") : link(`servers/${host.id}`)}>{host.name}</More>
-        <span>Collector · {statusText(host.collector.status)}</span>
+        <span>Collector · {stale ? "Данные устарели" : statusText(host.collector.status)}</span>
       </div>)}
       {!rows?.length && hosts.data && <Empty>Серверы не найдены</Empty>}
     </Area>
-    {id && rows?.length === 1 && <Traffic hosts={rows} />}
+    {id && rows?.length === 1 && <Traffic hosts={rows} stale={stale} />}
   </>
 }
 
@@ -51,10 +52,11 @@ export function Services() {
 export function CheckList() {
   const { params, link } = useMonitorFilters()
   const checks = useMonitorList<Check>("checks")
+  const stale = !currentItems(checks, useMonitorOnline())
   const id = params.get("check_id")
   return <Area title="Проверки за 30 дней" action={id && <More to={link("checks", { check_id: null })}>Все проверки</More>}>
     <QueryStatus query={checks} />
-    {checks.data && <Availability rows={checks.data.items.filter(c => !id || c.id === id)} />}
+    {checks.data && <Availability rows={checks.data.items.filter(c => !id || c.id === id)} stale={stale} />}
   </Area>
 }
 

@@ -1,6 +1,7 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { onlineManager, QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react"
 import { createMemoryRouter, RouterProvider } from "react-router"
+import { toast } from "sonner"
 import { afterEach, expect, it, vi } from "vitest"
 import { auth, monitorRequest, setUnauthorizedHandler } from "@/lib/api"
 import { describeError } from "@/lib/errors"
@@ -31,6 +32,7 @@ const list = (items: unknown[], next_cursor = "") => Response.json({ items, next
 
 afterEach(() => {
   cleanup()
+  onlineManager.setOnline(true)
   setUnauthorizedHandler(null)
   vi.useRealTimers()
   vi.restoreAllMocks()
@@ -48,7 +50,9 @@ function setup(path = "/monitor", enabled = true, handle?: (url: URL, init: Requ
     }
     return handle?.(new URL(url, location.origin), init) ?? (url === root + "overview" ? Response.json(overview) : list([]))
   })
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const reporter = createQueryErrorReporter(t => toast.error(t.message, { id: t.id }))
+  const queryCache = new QueryCache({ onError: reporter.onError, onSuccess: (_, query) => reporter.onSuccess(query) })
+  const qc = new QueryClient({ queryCache, defaultOptions: { queries: { retry: false } } })
   qc.setQueryData(["geo-jobs"], { active: [{ id: 8, job_id: 47 }], stopped: {} })
   const router = createMemoryRouter(panel.routes, { initialEntries: [path] })
   render(<QueryClientProvider client={qc}><RouterProvider router={router} /></QueryClientProvider>)
@@ -181,6 +185,112 @@ it("keeps local auth, navigation and independently loaded data when overview fai
   await screen.findByText("Омск")
   expect(qc.getQueryData(["me"])).toEqual(await auth.me())
   expect(screen.getByRole("link", { name: "Сводка" })).toBeTruthy()
+})
+
+function live(url: URL) {
+  if (url.pathname.endsWith("/overview")) return Response.json({ ...overview, checks: 1 })
+  if (url.pathname.endsWith("/hosts")) return list([host])
+  if (url.pathname.endsWith("/checks")) return list([
+    { id, name: "Сайт", kind: "https", signal, stale: false, availability: 1, coverage: 0.75, days: [] },
+  ])
+  if (url.pathname.endsWith("/series")) return list([{ label: "a", points: [{ at, min: 0, avg: 1, max: 2 }] }])
+}
+
+it("marks offline polling paused after success, withholds current readings and never confirms a paused refresh", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+  const success = vi.spyOn(toast, "success")
+  const { qc } = setup("/monitor", true, live)
+  await screen.findByRole("slider")
+  expect(screen.getByText("Все на связи")).toBeTruthy()
+  expect(screen.getByText("Успешные: 1")).toBeTruthy()
+  act(() => onlineManager.setOnline(false))
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Обновить" })))
+  await act(() => vi.advanceTimersByTimeAsync(10010))
+  expect(qc.getQueryState(["monitor", "overview"])?.fetchStatus).toBe("paused")
+  expect(success).not.toHaveBeenCalled()
+  await waitFor(() => expect(document.querySelector(".m-live")?.textContent).toMatch(/Пауза/))
+  await waitFor(() => expect(screen.getAllByRole("status").some(s => s.textContent?.includes("нет сети"))).toBe(true))
+  expect(document.querySelector(".m-live .m-dot")?.getAttribute("data-error")).toBe("true")
+  expect(screen.queryByText("Все на связи")).toBeNull()
+  expect(screen.queryByText("Успешные: 1")).toBeNull()
+  expect(screen.queryByText("94%")).toBeNull()
+  expect(screen.getByText("Входящий").textContent).not.toContain("3")
+  expect(screen.getByRole("slider")).toBeTruthy()
+  expect(screen.getByRole("link", { name: /Сайт/ }).textContent).toContain("Данные устарели")
+  act(() => onlineManager.setOnline(true))
+  await screen.findByText("Все на связи")
+  expect(screen.getByText("94%")).toBeTruthy()
+  expect(document.querySelector(".m-live")?.textContent).toContain("Обновлено в")
+})
+
+it.each([`servers/${id}`, "checks"])("marks the same stale source on the linked %s screen", async path => {
+  let failing = false
+  setup(`/monitor/${path}`, true, url => failing && /\/(hosts|checks)$/.test(url.pathname)
+    ? Response.json({ code: "service_unavailable" }, { status: 503 }) : live(url))
+  const name = path === "checks" ? "Сайт" : "Омск"
+  await screen.findByText(name)
+  expect(screen.getByText(/На связи/)).toBeTruthy()
+  failing = true
+  fireEvent.click(screen.getByRole("button", { name: "Обновить" }))
+  await screen.findByText(/Хранилище мониторинга недоступно/)
+  expect(screen.getByText(name)).toBeTruthy()
+  expect(screen.queryByText(/На связи/)).toBeNull()
+  if (path !== "checks") expect(screen.getByText("Входящий").textContent).not.toContain("3")
+})
+
+it.each(["hosts", "checks"])("keeps independent results after a later 503 for %s", async source => {
+  let failing = false
+  setup("/monitor", true, url => failing && url.pathname === root + source
+    ? Response.json({ code: "service_unavailable" }, { status: 503 }) : live(url))
+  await screen.findByRole("slider")
+  expect(screen.getByText("Все на связи")).toBeTruthy()
+  expect(screen.getByText("Успешные: 1")).toBeTruthy()
+  failing = true
+  fireEvent.click(screen.getByRole("button", { name: "Обновить" }))
+  await screen.findByText(/Хранилище мониторинга недоступно/)
+  expect(screen.getByRole("slider")).toBeTruthy()
+  expect(screen.getByRole("link", { name: /Сайт/ }).textContent).toContain("Покрытие 75%")
+  if (source === "hosts") {
+    expect(screen.queryByText("Все на связи")).toBeNull()
+    expect(screen.queryByText("94%")).toBeNull()
+    expect(screen.getByText("Входящий").textContent).not.toContain("3")
+    expect(screen.getByText("Успешные: 1")).toBeTruthy()
+  } else {
+    expect(screen.queryByText("Успешные: 1")).toBeNull()
+    expect(screen.getByRole("link", { name: /Сайт/ }).textContent).toContain("Данные устарели")
+    expect(screen.getByText("Все на связи")).toBeTruthy()
+    expect(screen.getByText("94%")).toBeTruthy()
+    expect(screen.getByText("Входящий").textContent).toContain("3")
+  }
+})
+
+it("shows one outage alert across failed retries, keeps the session and recovers in place", async () => {
+  let down = true
+  const errors = vi.spyOn(toast, "error")
+  const { qc, calls } = setup("/monitor?range=6h", true, url => {
+    if (!url.pathname.startsWith(root)) return
+    return down ? Response.json({ code: "monitor_unavailable" }, { status: 502 }) : live(url)
+  })
+  const retry = await screen.findByRole("button", { name: "Обновить" })
+  const checkFailure = async (count: number) => {
+    await waitFor(() => expect(calls.filter(p => p === root + "overview")).toHaveLength(count))
+    await waitFor(() => expect(qc.isFetching({ queryKey: ["monitor"] })).toBe(0))
+    await waitFor(() => expect((retry as HTMLButtonElement).disabled).toBe(false))
+    const rootUI = within(document.querySelector<HTMLElement>(".m-root")!)
+    expect(await rootUI.findAllByRole("alert")).toHaveLength(1)
+    expect(rootUI.getByRole("alert").textContent).toContain("Мониторинг недоступен")
+    expect(errors).not.toHaveBeenCalled()
+    expect(screen.getByRole("link", { name: "Сводка" })).toBeTruthy()
+    expect(qc.getQueryData(["me"])).toEqual(await auth.me())
+  }
+  await checkFailure(1)
+  fireEvent.click(retry)
+  await checkFailure(2)
+  down = false
+  fireEvent.click(retry)
+  await screen.findByText("Все на связи")
+  expect(screen.queryByRole("alert")).toBeNull()
+  expect(calls.filter(p => p === root + "overview")).toHaveLength(3)
 })
 
 it("uses fixed millisecond windows and opaque cursors, sums device rates once and leaves gaps", async () => {
