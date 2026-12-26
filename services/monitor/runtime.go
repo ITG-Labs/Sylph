@@ -30,12 +30,13 @@ type Runtime struct {
 }
 
 type session struct {
-	api     *API
-	handler http.Handler
-	engine  *Engine
-	runner  *Runner
-	stop    context.CancelFunc
-	done    chan struct{}
+	api            *API
+	handler        http.Handler
+	engine         *Engine
+	runner         *Runner
+	stop           context.CancelFunc
+	done           chan struct{}
+	collectorAfter string
 }
 
 func NewRuntime(cfg *Config, source Source, msg Messenger, heartbeat func(context.Context), log *slog.Logger) *Runtime {
@@ -147,7 +148,11 @@ func (rt *Runtime) serve(parent context.Context, front *API, listener net.Listen
 	for _, stream := range []string{"metrics", "logs"} {
 		schedule(10*time.Second, 6*time.Second, func(s *session, ctx context.Context) { s.checkStorage(ctx, stream) })
 	}
-	schedule(3*time.Second, 5*time.Second, (*session).collectors)
+	schedule(3*time.Second, 5*time.Second, func(s *session, ctx context.Context) {
+		if err := s.collectors(ctx); err != nil && ctx.Err() != context.Canceled && !s.api.offline.Load() {
+			rt.log.Warn("collector_check_failed")
+		}
+	})
 	schedule(time.Minute, 15*time.Second, (*session).maintain)
 	var err error
 	select {

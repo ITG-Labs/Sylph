@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
+	"sort"
 	"time"
 )
 
@@ -40,33 +42,79 @@ func (s *session) checkStorage(ctx context.Context, stream string) {
 	}
 }
 
-func (s *session) collectors(ctx context.Context) {
+func (s *session) collectors(ctx context.Context) error {
+	if err := s.collectorScanReady(ctx); err != nil {
+		return err
+	}
 	reg := s.api.reg
-	if reg.Ready(ctx) != nil {
-		return
+	if err := reg.Ready(ctx); err != nil {
+		return err
 	}
 	rows, err := reg.db.QueryContext(ctx, "SELECT id FROM hosts ORDER BY id")
 	if err != nil {
-		return
+		return err
 	}
 	defer rows.Close()
 	var ids []string
 	for rows.Next() {
 		var id string
-		if rows.Scan(&id) != nil {
-			return
+		if err := rows.Scan(&id); err != nil {
+			return err
 		}
 		ids = append(ids, id)
 	}
-	if rows.Err() != nil {
-		return
+	if err := rows.Err(); err != nil {
+		return err
 	}
-	for _, id := range ids {
-		if s.api.offline.Load() || ctx.Err() != nil {
-			return
+	start := sort.Search(len(ids), func(i int) bool { return ids[i] > s.collectorAfter })
+	if start > 0 && start < len(ids) {
+		ids = slices.Concat(ids[start:], ids[:start])
+	}
+	var firstErr error
+	for batch := range slices.Chunk(ids, 10) {
+		for len(batch) > 0 {
+			if err := s.collectorScanReady(ctx); err != nil {
+				return errors.Join(firstErr, err)
+			}
+			failed, err := s.collectorBatch(ctx, batch)
+			if err == nil {
+				s.collectorAfter = batch[len(batch)-1]
+				break
+			}
+			if failed < 0 || ctx.Err() != nil || s.api.offline.Load() {
+				return errors.Join(firstErr, err)
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			batch = slices.Delete(batch, failed, failed+1)
 		}
-		_ = s.engine.EvaluateCollector(ctx, id)
 	}
+	return firstErr
+}
+
+func (s *session) collectorScanReady(ctx context.Context) error {
+	if s.api.offline.Load() {
+		return errors.New("registry unavailable")
+	}
+	return ctx.Err()
+}
+
+func (s *session) collectorBatch(ctx context.Context, ids []string) (int, error) {
+	failed := -1
+	err := s.engine.write(ctx, func(tx *sql.Tx) error {
+		for i, id := range ids {
+			if err := s.collectorScanReady(ctx); err != nil {
+				return err
+			}
+			if err := s.engine.evaluateCollectorTx(ctx, tx, id); err != nil {
+				failed = i
+				return err
+			}
+		}
+		return s.collectorScanReady(ctx)
+	})
+	return failed, err
 }
 
 func (s *session) maintain(ctx context.Context) {

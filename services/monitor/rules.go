@@ -328,99 +328,103 @@ func coreCertificates(s Snapshot, state *State, st sourceState, r Rule) (Snapsho
 
 func (e *Engine) EvaluateCollector(ctx context.Context, host string) error {
 	return e.write(ctx, func(tx *sql.Tx) error {
-		var name, status string
-		var generation uint64
-		var data []byte
-		var expires sql.NullInt64
-		err := tx.QueryRowContext(ctx, `SELECT h.name,h.status,h.generation,l.state,
+		return e.evaluateCollectorTx(ctx, tx, host)
+	})
+}
+
+func (e *Engine) evaluateCollectorTx(ctx context.Context, tx *sql.Tx, host string) error {
+	var name, status string
+	var generation uint64
+	var data []byte
+	var expires sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT h.name,h.status,h.generation,l.state,
 			(SELECT min(c.expires_at) FROM credentials c WHERE c.host_id=h.id AND c.generation=h.generation
 			 AND c.revoked_at IS NULL AND (c.request_id IS NULL OR EXISTS (SELECT 1 FROM requests r WHERE r.id=c.request_id AND r.status='issued')))
 			FROM hosts h LEFT JOIN collector_live l ON l.host_id=h.id AND l.generation=h.generation WHERE h.id=?`, host).
-			Scan(&name, &status, &generation, &data, &expires)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		Scan(&name, &status, &generation, &data, &expires)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	measurements, link := "host:"+host, "collector:"+host
+	if status != "active" || !expires.Valid {
+		reason := "disabled"
+		if errors.Is(err, sql.ErrNoRows) {
+			reason = "deleted"
+		}
+		if err := e.closeSourceTx(ctx, tx, measurements, reason); err != nil {
 			return err
 		}
-		measurements, link := "host:"+host, "collector:"+host
-		if status != "active" || !expires.Valid {
-			reason := "disabled"
-			if errors.Is(err, sql.ErrNoRows) {
-				reason = "deleted"
-			}
-			if err := e.closeSourceTx(ctx, tx, measurements, reason); err != nil {
-				return err
-			}
-			return e.closeSourceTx(ctx, tx, link, reason)
-		}
-		all, err := readRules(ctx, tx)
-		if err != nil {
+		return e.closeSourceTx(ctx, tx, link, reason)
+	}
+	all, err := readRules(ctx, tx)
+	if err != nil {
+		return err
+	}
+	var live CollectorState
+	if data != nil {
+		if err := json.Unmarshal(data, &live); err != nil {
 			return err
 		}
-		var live CollectorState
-		if data != nil {
-			if err := json.Unmarshal(data, &live); err != nil {
-				return err
-			}
-		}
-		now := e.reg.now().UTC()
-		until := time.Unix(expires.Int64, 0).UTC()
-		last := live.SeenAt
-		if last.IsZero() {
-			last = until.Add(-7 * 24 * time.Hour)
-		}
-		st, err := loadSource(ctx, tx, link)
-		if err != nil {
+	}
+	now := e.reg.now().UTC()
+	until := time.Unix(expires.Int64, 0).UTC()
+	last := live.SeenAt
+	if last.IsZero() {
+		last = until.Add(-7 * 24 * time.Hour)
+	}
+	st, err := loadSource(ctx, tx, link)
+	if err != nil {
+		return err
+	}
+	if st.Generation != 0 && st.Generation != generation {
+		if err := e.closeSourceTx(ctx, tx, measurements, "disabled"); err != nil {
 			return err
 		}
-		if st.Generation != 0 && st.Generation != generation {
-			if err := e.closeSourceTx(ctx, tx, measurements, "disabled"); err != nil {
-				return err
-			}
-			if err := e.closeSourceTx(ctx, tx, link, "disabled"); err != nil {
-				return err
-			}
-			st = newSourceState()
-		}
-		st.Generation = generation
-		if now.UnixNano() > st.at {
-			problems := certificateProblem(all["collector_cert"], host, "Collector "+name, now, until)
-			silence := all["silence"]
-			if silence.Enabled && now.Sub(last) >= time.Duration(silence.DelaySec)*time.Second {
-				problems = append(problems, Problem{Key: host, Category: "silence", Level: 2, Since: &last, Text: name + ": нет связи с Collector"})
-			}
-			if err := e.apply(ctx, tx, &st, Snapshot{link, now, true, problems}, false, nil); err != nil {
-				return err
-			}
-		}
-		if data == nil || now.Sub(live.SeenAt) > 30*time.Second {
-			return nil
-		}
-		st, err = loadSource(ctx, tx, measurements)
-		if err != nil || live.Batch.At.UnixNano() <= st.at {
+		if err := e.closeSourceTx(ctx, tx, link, "disabled"); err != nil {
 			return err
 		}
-		frame := evaluation{rules: all, known: map[signal]bool{}, name: name}
-		frame.metrics(host, live.Batch)
-		frame.docker(&st, live)
-		absent := map[string]string{}
-		for key, item := range st.Tracker.entries {
-			p := item.Problem
-			if frame.known[signal{p.Category, p.Key}] {
-				continue
-			}
-			absent[key] = "unknown"
-			if sourceStatus(live.Batch, p.Category, p.Key) == "disabled" {
+		st = newSourceState()
+	}
+	st.Generation = generation
+	if now.UnixNano() > st.at {
+		problems := certificateProblem(all["collector_cert"], host, "Collector "+name, now, until)
+		silence := all["silence"]
+		if silence.Enabled && now.Sub(last) >= time.Duration(silence.DelaySec)*time.Second {
+			problems = append(problems, Problem{Key: host, Category: "silence", Level: 2, Since: &last, Text: name + ": нет связи с Collector"})
+		}
+		if err := e.apply(ctx, tx, &st, Snapshot{link, now, true, problems}, false, nil); err != nil {
+			return err
+		}
+	}
+	if data == nil || now.Sub(live.SeenAt) > 30*time.Second {
+		return nil
+	}
+	st, err = loadSource(ctx, tx, measurements)
+	if err != nil || live.Batch.At.UnixNano() <= st.at {
+		return err
+	}
+	frame := evaluation{rules: all, known: map[signal]bool{}, name: name}
+	frame.metrics(host, live.Batch)
+	frame.docker(&st, live)
+	absent := map[string]string{}
+	for key, item := range st.Tracker.entries {
+		p := item.Problem
+		if frame.known[signal{p.Category, p.Key}] {
+			continue
+		}
+		absent[key] = "unknown"
+		if sourceStatus(live.Batch, p.Category, p.Key) == "disabled" {
+			absent[key] = "disabled"
+		}
+		if isContainerRule(p.Category) {
+			if sourceStatus(live.Batch, "docker", "") == "disabled" {
 				absent[key] = "disabled"
-			}
-			if isContainerRule(p.Category) {
-				if sourceStatus(live.Batch, "docker", "") == "disabled" {
-					absent[key] = "disabled"
-				} else if _, ok := st.Containers[p.Key]; frame.dockerComplete && !ok {
-					absent[key] = "deleted"
-				}
+			} else if _, ok := st.Containers[p.Key]; frame.dockerComplete && !ok {
+				absent[key] = "deleted"
 			}
 		}
-		return e.apply(ctx, tx, &st, Snapshot{measurements, live.Batch.At, true, frame.problems}, false, absent)
-	})
+	}
+	return e.apply(ctx, tx, &st, Snapshot{measurements, live.Batch.At, true, frame.problems}, false, absent)
 }
 
 type signal struct{ rule, object string }
