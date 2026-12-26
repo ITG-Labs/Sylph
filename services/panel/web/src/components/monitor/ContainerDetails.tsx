@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge"
 import { Card } from "@/components/ui/card"
 import { qs } from "@/lib/api"
 import { fmtBytes } from "@/lib/format"
-import { canReadLogs, currentItems, observed, reading, statusText, useMonitor, useMonitorFilters, useMonitorList, useMonitorOnline, validId, type Container, type Host } from "@/lib/monitor"
+import { canReadLogs, currentItems, observed, reading, statusText, useMonitor, useMonitorConnection, useMonitorFilters, useMonitorList, useMonitorOnline, validId, type Container, type Host } from "@/lib/monitor"
 import { number } from "./Graph"
 import { Back, Facts, LogLink, Metric } from "./Infrastructure"
 import { Empty, QueryStatus } from "./Shared"
@@ -50,14 +50,15 @@ export function ContainerDetails(): ReactElement {
   const { id, containerId } = useParams()
   const { link } = useMonitorFilters()
   const online = useMonitorOnline()
+  const connection = useMonitorConnection()
   const valid = validId(id) && validId(containerId)
-  const query = useMonitor<Container>(`containers/${containerId}` + qs({ host_id: id }), valid)
-  const server = useMonitor<Host>(`hosts/${id}`, valid)
+  const query = useMonitor<Container>(`containers/${containerId}` + qs({ host_id: id }), valid, connection)
+  const server = useMonitor<Host>(`hosts/${id}`, valid, connection)
   const c = query.data
   if (!valid || (c && (c.id !== containerId || c.host_id !== id))) return <Empty>Контейнер не найден</Empty>
   const host = server.data
-  const stale = !online || query.isPaused || query.isError || c?.stale
-  const authorized = !stale && !server.isError && !server.isPaused && c && canReadLogs(c, host)
+  const stale = !online || query.isPaused || query.isError || query.isPlaceholderData || c?.stale
+  const authorized = !stale && !server.isError && !server.isPaused && !server.isPlaceholderData && c && canReadLogs(c, host)
   return <>
     <div className="m-between">
       <Back to={link(`servers/${id}`, { tab: "containers" })}>{host?.name ?? "Контейнеры сервера"}</Back>

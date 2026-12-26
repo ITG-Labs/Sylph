@@ -1,4 +1,4 @@
-import { useMemo, useSyncExternalStore } from "react"
+import { useId, useMemo, useSyncExternalStore } from "react"
 import { useSearchParams } from "react-router"
 import { onlineManager, useQuery, type QueryClient, type UseQueryResult } from "@tanstack/react-query"
 import { monitorRequest, qs } from "./api"
@@ -112,20 +112,41 @@ export function useMonitorOnline() {
   return useSyncExternalStore(onConnection, () => onlineManager.isOnline())
 }
 
+export function useMonitorConnection() {
+  const view = useId()
+  const store = useMemo(() => {
+    let generation = 0
+    return {
+      snapshot: () => generation,
+      subscribe: (change: () => void) => onlineManager.subscribe(online => {
+        if (online) {
+          generation++
+          change()
+        }
+      }),
+    }
+  }, [])
+  const generation = useSyncExternalStore(store.subscribe, store.snapshot)
+  return `${view}:${generation}`
+}
+
 export function currentItems<T>(query: UseQueryResult<Page<T>>, online: boolean) {
-  if (!online || query.isPaused || query.isError || query.data?.stale) return undefined
+  if (!online || query.isPaused || query.isError || query.isPlaceholderData || query.data?.stale) return undefined
   return query.data?.items
 }
 
-export function useMonitorQuery<T>(key: readonly unknown[], load: (signal: AbortSignal) => Promise<T>, enabled = true): UseQueryResult<T, Error> {
+export function useMonitorQuery<T>(key: readonly unknown[], load: (signal: AbortSignal) => Promise<T>, enabled = true, connection?: string): UseQueryResult<T, Error> {
   const visible = useVisible()
-  return useQuery({
-    queryKey: ["monitor", ...key],
+  return useQuery<T>({
+    queryKey: connection ? ["monitor", ...key, connection] : ["monitor", ...key],
     queryFn: ({ signal }) => load(signal),
+    placeholderData: connection ? (data, previous) => {
+      if (key.every((part, i) => previous?.queryKey[i + 1] === part)) return data
+    } : undefined,
     enabled: visible && enabled,
     staleTime: 10000,
     refetchInterval: 10000,
-    refetchOnReconnect: "always",
+    refetchOnReconnect: connection ? false : "always",
     retry: false,
     gcTime: 0,
   })
@@ -135,9 +156,9 @@ function usePathKey(path: string) {
   return useMemo(() => /^\/?logs[?/]/.test(path) ? `logs:${crypto.randomUUID()}` : path, [path])
 }
 
-export function useMonitor<T>(path: string, enabled = true): UseQueryResult<T, Error> {
+export function useMonitor<T>(path: string, enabled = true, connection?: string): UseQueryResult<T, Error> {
   const key = usePathKey(path)
-  return useMonitorQuery([key], signal => monitorRequest<T>("GET", path, undefined, signal), enabled)
+  return useMonitorQuery([key], signal => monitorRequest<T>("GET", path, undefined, signal), enabled, connection)
 }
 
 async function collect<T>(read: (cursor: string) => Promise<Page<T>>, key: (item: T) => string, maxPages: number) {
@@ -157,13 +178,13 @@ async function collect<T>(read: (cursor: string) => Promise<Page<T>>, key: (item
   return { ...page, stale, items: [...items.values()] }
 }
 
-export function useMonitorList<T extends { id: string }>(path: string, enabled = true) {
+export function useMonitorList<T extends { id: string }>(path: string, enabled = true, connection?: string) {
   const key = usePathKey(path)
   return useMonitorQuery(["list", key], signal => collect<T>(cursor => {
     signal.throwIfAborted()
     const suffix = cursor ? (path.includes("?") ? "&" : "?") + new URLSearchParams({ cursor }) : ""
     return monitorRequest("GET", path + suffix, undefined, signal)
-  }, item => item.id, 100), enabled)
+  }, item => item.id, 100), enabled, connection)
 }
 
 export type SeriesFilter = { host_id: string; metric: string; from: string; to: string; container?: string }

@@ -39,8 +39,12 @@ const button = (name: string) => screen.getByRole("button", { name })
 const refresh = () => fireEvent.click(button("Обновить"))
 const failure = () => Response.json({ code: "service_unavailable" }, { status: 503 })
 const containerPath = `servers/${id}/containers/${cid}`
+const boundHost = { ...host, bindings: [{ role: "panel", cn: service.cert_cn }] }
+const processSignal = { ...signal, source: "docker", status: "running", reason: "healthy" }
+const boundService = { ...service, host_id: id, process: processSignal, stale: true }
+const journal = () => screen.queryByRole("link", { name: "Открыть журнал" })
 
-function setup(path: string, respond?: (path: string, init: RequestInit) => Response | undefined) {
+function setup(path: string, respond?: (path: string, init: RequestInit) => Response | Promise<Response> | undefined) {
   const calls: string[] = []
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
@@ -68,6 +72,7 @@ function setup(path: string, respond?: (path: string, init: RequestInit) => Resp
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   onlineManager.setOnline(true)
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -129,6 +134,130 @@ it("links an authorized instance only while live and drops cached status after 5
   await screen.findByText(/Хранилище мониторинга недоступно/)
   expect(screen.queryByText("Запущен")).toBeNull()
   expect(screen.queryByRole("link", { name: "Открыть журнал" })).toBeNull()
+})
+
+it.each([
+  [containerPath, `hosts/${id}`],
+  [containerPath, `containers/${cid}?host_id=${id}`],
+  [`services/${sid}`, "hosts"],
+  [`services/${sid}`, "services"],
+  [`services/${sid}`, `containers?host_id=${id}`],
+])("waits after reconnect on %s for a fresh %s before restoring logs", async (route, delayed) => {
+  let hold = false
+  let release: (() => void) | undefined
+  const { client } = setup(route, path => {
+    const reply = () => {
+      if (path === "hosts") return list([boundHost])
+      if (path === "services") return list([boundService], true)
+      if (path === `hosts/${id}`) return Response.json(host)
+      if (path === `containers?host_id=${id}`) return list([docker])
+      return Response.json(docker)
+    }
+    if (hold && path === delayed) return new Promise(resolve => { release = () => resolve(reply()) })
+    if (path === "hosts" || path === "services") return reply()
+  })
+  await screen.findByRole("link", { name: "Открыть журнал" })
+  act(() => onlineManager.setOnline(false))
+  expect(journal()).toBeNull()
+  hold = true
+  act(() => onlineManager.setOnline(true))
+  await waitFor(() => {
+    expect(release).toBeDefined()
+    expect(client.isFetching()).toBe(1)
+  })
+  expect(journal()).toBeNull()
+  await act(async () => release!())
+  await screen.findByRole("link", { name: "Открыть журнал" })
+  release = undefined
+  refresh()
+  await waitFor(() => expect(release).toBeDefined())
+  expect(journal()).toBeTruthy()
+  await act(async () => release!())
+  await waitFor(() => expect(client.isFetching()).toBe(0))
+})
+
+it("keeps the grant during ordinary polling but ignores late pre-disconnect success if the grant is revoked", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+  const pending: ((res: Response) => void)[] = []
+  let hold = false
+  const { client } = setup(containerPath, path => {
+    if (hold && path === `hosts/${id}`) return new Promise(resolve => pending.push(resolve))
+  })
+  await screen.findByRole("link", { name: "Открыть журнал" })
+  hold = true
+  await act(() => vi.advanceTimersByTimeAsync(10000))
+  expect(pending).toHaveLength(1)
+  expect(journal()).toBeTruthy()
+  act(() => onlineManager.setOnline(false))
+  act(() => onlineManager.setOnline(true))
+  await waitFor(() => expect(pending).toHaveLength(2))
+  await act(async () => pending[0](Response.json(host)))
+  expect(journal()).toBeNull()
+  await act(async () => pending[1](Response.json({ ...host, name: "Доступ отозван", logs_allowed: false })))
+  await screen.findByRole("link", { name: "Доступ отозван" })
+  expect(client.isFetching()).toBe(0)
+  expect(journal()).toBeNull()
+})
+
+it("hides old host navigation and incidents until the service and role/CN agree again", async () => {
+  let linked = true
+  const { client } = setup(`services/${sid}`, path => {
+    if (path === "hosts") return list([linked ? boundHost : { ...host, bindings: [{ role: "panel", cn: "other" }] }])
+    if (path === "services") return list([boundService], true)
+    if (path === `incidents?host_id=${id}`) return list([{
+      id: cid, status: "open", host_id: id, source: `host:${id}`, object: "cpu", rule: "cpu", opened_at: at,
+      duration_sec: 30, problem: { text: "Инцидент в Омске" },
+    }])
+  })
+  await screen.findByText("Инцидент в Омске")
+  await screen.findByRole("link", { name: "Открыть журнал" })
+  linked = false
+  await act(() => client.refetchQueries({ queryKey: ["monitor", "list", "hosts"] }))
+  await waitFor(() => expect(journal()).toBeNull())
+  expect(screen.queryByRole("link", { name: "Омск" })).toBeNull()
+  expect(screen.queryByText("Инцидент в Омске")).toBeNull()
+  expect(screen.queryByRole("link", { name: "panel-1" })).toBeNull()
+  linked = true
+  await act(() => client.refetchQueries({ queryKey: ["monitor", "list", "hosts"] }))
+  await screen.findByRole("link", { name: "Омск" })
+  await screen.findByText("Инцидент в Омске")
+  expect(await screen.findByRole("link", { name: "Открыть журнал" })).toBeTruthy()
+})
+
+it.each(["ambiguous", "stale", "new snapshot"])("withholds Docker links on %s until all three sources agree", async reason => {
+  const next = "2026-12-22T11:30:55.123456789Z"
+  let step = 0
+  const { client } = setup(`services/${sid}`, path => {
+    if (path === "hosts") return list([{ ...boundHost, inventory_at: step >= 2 ? next : at }])
+    if (path === `containers?host_id=${id}`) return list([{ ...docker, observed_at: step >= 3 ? next : at }])
+    if (path === "services") {
+      const process = step === 1 && reason !== "new snapshot"
+        ? { ...processSignal, status: "unknown", observed_at: reason === "ambiguous" ? null : at, reason }
+        : { ...processSignal, observed_at: step ? next : at }
+      return list([{ ...boundService, process }], true)
+    }
+  })
+  const update = (key: string) => act(() => client.refetchQueries({ queryKey: ["monitor", "list", key] }))
+  await screen.findByRole("link", { name: "Открыть журнал" })
+  step = 1
+  await update("services")
+  const process = screen.getByText("Процесс").parentElement!
+  await within(process).findByText(reason === "ambiguous" ? "Несколько контейнеров" : reason === "stale" ? "Данные устарели" : /Docker · .*14:30:55/)
+  expect(journal()).toBeNull()
+  expect(screen.queryByRole("link", { name: "panel-1" })).toBeNull()
+  step = 2
+  await update("hosts")
+  expect(journal()).toBeNull()
+  expect(screen.queryByRole("link", { name: "panel-1" })).toBeNull()
+  step = 3
+  await update(`containers?host_id=${id}`)
+  if (reason !== "new snapshot") {
+    expect(journal()).toBeNull()
+    await update("services")
+  }
+  expect(await screen.findByRole("link", { name: "Открыть журнал" })).toBeTruthy()
+  expect(screen.getByRole("link", { name: "panel-1" })).toBeTruthy()
+  expect(screen.getByText("Запущен")).toBeTruthy()
 })
 
 it("requires confirmation to re-enroll the restored host under its original UUID", async () => {

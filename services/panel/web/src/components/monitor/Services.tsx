@@ -4,7 +4,7 @@ import { Link, useMatch, useNavigate, useParams } from "react-router"
 import { Card } from "@/components/ui/card"
 import { qs } from "@/lib/api"
 import { fmtDateTime, fmtUptime } from "@/lib/format"
-import { canReadLogs, currentItems, observed, statusText, useMonitor, useMonitorFilters, useMonitorList, useMonitorOnline, validId, type Certificate, type Check, type Container, type Host, type Incident, type Page, type Service, type Signal } from "@/lib/monitor"
+import { canReadLogs, currentItems, observed, statusText, useMonitor, useMonitorConnection, useMonitorFilters, useMonitorList, useMonitorOnline, validId, type Certificate, type Check, type Container, type Host, type Incident, type Page, type Service, type Signal } from "@/lib/monitor"
 import { number } from "./Graph"
 import { Back, Facts, LogLink } from "./Infrastructure"
 import { Area, Empty, IncidentList, More, QueryStatus, Segments } from "./Shared"
@@ -28,7 +28,9 @@ export function Services(): ReactElement {
   const certificates = !!useMatch("/monitor/services/certificates")
   const navigate = useNavigate()
   const { link } = useMonitorFilters()
-  const hosts = useMonitorList<Host>("hosts")
+  const current = useMonitorConnection()
+  const connection = id ? current : undefined
+  const hosts = useMonitorList<Host>("hosts", true, connection)
   const names = new Map(hosts.data?.items.map(h => [h.id, h.name]))
   const live = currentItems(hosts, useMonitorOnline())
   return <>
@@ -36,21 +38,21 @@ export function Services(): ReactElement {
       items={{ apps: "Сервисы", certificates: "Сертификаты" }}
       onChange={v => navigate(link(v === "apps" ? "services" : "services/certificates"))} />}
     <QueryStatus query={hosts} />
-    {certificates ? <Certificates names={names} /> : <Applications id={id} names={names} live={live} />}
+    {certificates ? <Certificates names={names} /> : <Applications id={id} names={names} live={live} connection={connection} />}
   </>
 }
 
-function Applications({ id, names, live }: { id?: string; names: Map<string, string>; live?: Host[] }) {
+function Applications({ id, names, live, connection }: { id?: string; names: Map<string, string>; live?: Host[]; connection?: string }) {
   const { link } = useMonitorFilters()
-  const query = useMonitorList<Service>("services")
-  const unavailable = !useMonitorOnline() || query.isPaused || query.isError
+  const query = useMonitorList<Service>("services", true, connection)
+  const unavailable = !useMonitorOnline() || query.isPaused || query.isError || query.isPlaceholderData
   const rows = query.data?.items
   const selected = rows?.find(s => s.id === id)
   return <>
     {id && <div className="m-between"><Back to={link("services")}>Сервисы</Back></div>}
     <QueryStatus query={{ ...query, data: rows }} />
     {query.data?.stale && <small>Данные Core устарели</small>}
-    {rows && (id ? selected ? <ServiceDetails service={selected} host={live?.find(h => h.id === selected.host_id)} unavailable={unavailable} />
+    {rows && (id ? selected ? <ServiceDetails service={selected} host={live?.find(h => h.id === selected.host_id)} unavailable={unavailable} connection={connection} />
       : <Empty>Сервис не найден</Empty> : <Card className="m-area"><div className="m-list">
         {!rows.length && <Empty>Нет данных о сервисах</Empty>}
         {rows.map(s => <Link className="m-line m-service" key={s.id} to={link(`services/${s.id}`)}>
@@ -69,24 +71,32 @@ function Applications({ id, names, live }: { id?: string; names: Map<string, str
   </>
 }
 
-function ServiceDetails({ service: s, host, unavailable }: { service: Service; host?: Host; unavailable: boolean }) {
+function serviceContainer({ role, process }: Service, host: Host, containers?: Container[]) {
+  if (host.stale || host.inventory_stale || process.source !== "docker" || !process.observed_at ||
+      process.observed_at !== host.inventory_at || ["ambiguous", "stale", "unbound", "no_data"].includes(process.reason)) return
+  const matches = containers?.filter(c => c.host_id === host.id && c.fields.service === role &&
+    c.fields.trusted === "true" && c.fields.one_shot !== "true")
+  if (matches?.length !== 1) return
+  const [candidate] = matches
+  if (!candidate.stale && candidate.observed_at === process.observed_at && candidate.fields.state === process.status) return candidate
+}
+
+function ServiceDetails({ service: s, host, unavailable, connection }: { service: Service; host?: Host; unavailable: boolean; connection?: string }) {
   const { link } = useMonitorFilters()
   const online = useMonitorOnline()
-  const bound = validId(s.host_id)
-  const containers = useMonitorList<Container>("containers" + qs({ host_id: s.host_id }), bound)
+  const bound = !unavailable && validId(s.host_id) && host !== undefined && host.bindings?.some(b => b.role === s.role && b.cn === s.cert_cn) === true
+  const containers = useMonitorList<Container>("containers" + qs({ host_id: s.host_id }), bound, connection)
   const incidents = useMonitor<Page<Incident>>("incidents" + qs({ host_id: s.host_id }), bound)
   const checks = useMonitorList<Check>("checks", !!s.check_id)
   const check = checks.data?.items.find(c => c.id === s.check_id)
-  const matches = currentItems(containers, online)?.filter(c => c.host_id === s.host_id && c.fields.service === s.role &&
-    c.fields.trusted === "true" && c.fields.one_shot !== "true")
-  const confirmed = host?.bindings?.some(b => b.role === s.role && b.cn === s.cert_cn)
-  const container = !unavailable && confirmed && matches?.length === 1 && !matches[0].stale ? matches[0] : undefined
+  const container = bound ? serviceContainer(s, host, currentItems(containers, online)) : undefined
   const coreStale = unavailable || s.stale
   const core = <small>Core · {observed(s.observed_at)}{coreStale && " · Данные устарели"}</small>
   return <>
     <Area title={`${titles[s.role] || s.role} · ${s.cert_cn}`} action={container && canReadLogs(container, host) && <LogLink container={container} />}>
       <Facts rows={{
-        "Сервер": bound ? <More to={link(`servers/${s.host_id}`, { tab: null })}>{host?.name || s.host_id}</More> : "Нет привязки",
+        "Сервер": bound ? <More to={link(`servers/${s.host_id}`, { tab: null })}>{host.name || s.host_id}</More>
+          : s.host_id ? "Привязка не подтверждена" : "Нет привязки",
         "Процесс": <Indicator signal={s.process} stale={unavailable} />,
         "Heartbeat": <Indicator signal={s.heartbeat} stale={coreStale} />,
         "Успешный запрос к Core": <Indicator signal={s.request} stale={coreStale} success="Успешно" />,
