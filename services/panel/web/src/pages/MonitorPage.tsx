@@ -5,7 +5,10 @@ import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router"
 import { toast } from "sonner"
 import { PageHeader } from "@/components/layout/PageHeader"
 import { Overview } from "@/components/monitor/Overview"
-import { Alerts, CheckList, Incidents, LogHosts } from "@/components/monitor/Lists"
+import { Checks } from "@/components/monitor/Checks"
+import { Rules } from "@/components/monitor/Rules"
+import { Incidents } from "@/components/monitor/Incidents"
+import { Logs } from "@/components/monitor/Logs"
 import { Servers } from "@/components/monitor/Servers"
 import { ContainerDetails } from "@/components/monitor/ContainerDetails"
 import { Services } from "@/components/monitor/Services"
@@ -16,6 +19,7 @@ import { useMe } from "@/lib/session"
 import { PlaceholderPage } from "./PlaceholderPage"
 import "@/components/monitor/monitor.css"
 import "@/components/monitor/infrastructure.css"
+import "@/components/monitor/operations.css"
 
 const pages = { home: "Обзор", servers: "Серверы", services: "Сервисы", checks: "Проверки", incidents: "Инциденты", logs: "Журналы" }
 
@@ -103,14 +107,14 @@ function Monitor({ section }: { section: string }) {
           <Route path="services" element={<Services />} />
           <Route path="services/:id" element={<Services />} />
           <Route path="services/certificates" element={<Services />} />
-          <Route path="checks" element={<CheckList />} />
+          <Route path="checks" element={<Checks />} />
           <Route path="incidents" element={<Incidents />} />
           <Route path="incidents/:id" element={<Incidents />} />
-          <Route path="logs" element={<LogHosts />} />
+          <Route path="logs" element={<Logs />} />
           <Route path="*" element={<PlaceholderPage title="Страница не найдена" />} />
         </Routes>
       </MonitorAlert>
     </div>
-    {alerts && <Alerts onClose={() => setAlerts(false)} />}
+    {alerts && <Rules onClose={() => setAlerts(false)} />}
   </div>
 }

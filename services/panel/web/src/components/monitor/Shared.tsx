@@ -101,13 +101,28 @@ export function IncidentList({ rows, hosts = [] }: { rows: Incident[]; hosts?: H
   return <div className="m-list">{rows.map(item => {
     const resolved = item.status === "resolved"
     const host = hosts.find(h => h.id === item.host_id)
-    return <Link key={item.id} to={link(`incidents/${item.id}`)} className="m-incident">
+    return <Link key={item.id} to={link(`incidents/${item.id}`)} className="m-incident" state={{ incidentLink: true }}>
       <span className={`m-chip ${resolved ? "good" : "warn"}`}>{resolved ? <CircleCheck /> : <TriangleAlert />}</span>
       <div><b>{item.problem.text}</b><small>{host?.name ?? item.source} · {item.object}</small></div>
-      <Badge variant={resolved ? "success" : "warning"}>{resolved ? "Восстановлено" : item.status === "working" ? "В работе" : "Активно"}</Badge>
+      <Badge variant={resolved ? "success" : "warning"}>{incidentStatus(item)}</Badge>
       <span className="m-small">{moscow(item.opened_at)}<small>{fmtUptime(item.duration_sec)}</small></span><ChevronRight size={17} />
     </Link>
   })}</div>
+}
+
+export function incidentStatus(item: Incident) {
+  if (item.status === "working") return "В работе"
+  if (item.status === "open") return "Активно"
+  if (item.reason === "disabled" || item.reason === "deleted") return "Завершено"
+  return "Восстановлено"
+}
+
+export function Beats({ days }: { days: Check["days"] }) {
+  return <span className="m-beats">{days.map(day => {
+    const status = !day.executed ? "Нет измерений" : `${day.successful} из ${day.executed}`
+    const color = day.successful === day.executed ? "var(--success)" : "var(--warning)"
+    return <i key={day.from} title={`${moscow(day.from, "date")} · ${status}`} style={{ background: day.executed ? color : "var(--hairline)" }} />
+  })}</span>
 }
 
 export function Availability({ rows, stale = false }: { rows: Check[]; stale?: boolean }) {
@@ -116,11 +131,7 @@ export function Availability({ rows, stale = false }: { rows: Check[]; stale?: b
   return <div className="m-uptime">{rows.map(check =>
     <Link key={check.id} to={link("checks", { check_id: check.id })}>
       <span>{check.name}<small>{check.kind.toUpperCase()} · {stale || check.stale ? "Данные устарели" : statusText(check.signal.status)}</small></span>
-      <span className="m-beats">{check.days.map(day => {
-        const status = !day.executed ? "Нет измерений" : `${day.successful} из ${day.executed}`
-        const color = day.successful === day.executed ? "var(--success)" : "var(--warning)"
-        return <i key={day.from} title={`${moscow(day.from, "date")} · ${status}`} style={{ background: day.executed ? color : "var(--hairline)" }} />
-      })}</span>
+      <Beats days={check.days} />
       <span>{check.availability == null ? "Нет измерений" : `${number(check.availability * 100)}%`}
         <small>Покрытие {number(check.coverage * 100)}%</small></span>
     </Link>)}</div>

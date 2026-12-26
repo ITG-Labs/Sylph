@@ -1,4 +1,4 @@
-import { useId, useMemo, useSyncExternalStore } from "react"
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { useSearchParams } from "react-router"
 import { onlineManager, useQuery, type QueryClient, type UseQueryResult } from "@tanstack/react-query"
 import { monitorRequest, qs } from "./api"
@@ -63,13 +63,24 @@ export type OverviewData = {
 export type Incident = {
   id: string; status: "resolved" | "open" | "working"; source: string; object: string; rule: string
   host_id?: string; check_id?: string; opened_at: string; duration_sec: number; problem: { text: string }
+  container?: string; container_id?: string; closed_at: string | null; owner: string; muted_until: string | null; reason: string
 }
-export type Check = {
-  id: string; name: string; kind: string; signal: Signal; availability: number | null; coverage: number; stale: boolean
+
+export type IncidentDetails = Incident & {
+  history: { at: string; kind: string; level: number; problem?: { text: string } }[]
+  comments: { at: string; actor: string; body: string }[]
+}
+export type Probe = {
+  name: string; kind: string; target: string; expected: string; enabled: boolean
+  interval_sec: number; timeout_sec: number; failures: number; max_ms: number
+}
+export type Check = Probe & {
+  id: string; revision: number; signal: Signal; availability: number | null; coverage: number; stale: boolean
+  last: { at: string; status: string; duration_ms: number; reason: string } | null
   days: { from: string; successful: number; executed: number; covered_sec: number }[]
 }
 
-const publicFilters = ["range", "resource", "host_id", "check_id", "status", "service", "level", "from", "to", "sort", "q", "tab"]
+const publicFilters = ["range", "resource", "host_id", "check_id", "status", "service", "level", "from", "to", "sort", "q", "tab", "period", "log_period"]
 type Filters = Record<string, string | null>
 
 export function monitorSearch(search: string, changes: Filters = {}) {
@@ -95,6 +106,26 @@ export function chartWindow(range: Range, end = Date.now()) {
   return { from: new Date(end - hours[range] * 3600000).toISOString(), to: new Date(end).toISOString() }
 }
 
+export function utcNanos(value: string) {
+  const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/.exec(value)
+  if (!match) return null
+  const time = Date.parse(match[1] + "Z")
+  if (!Number.isFinite(time) || time < 0 || time >= 9e12 || new Date(time).toISOString().slice(0, 19) !== match[1]) return null
+  return BigInt(time) * 1000000n + BigInt((match[2] ?? "").padEnd(9, "0"))
+}
+
+export const logWindow = 14n * 86400n * 1000000000n
+
+export function incidentWindow(incident: Incident) {
+  const pad = 300n * 1000000000n
+  const start = utcNanos(incident.opened_at)!
+  const end = incident.closed_at ? utcNanos(incident.closed_at)! : BigInt(Date.now()) * 1000000n
+  const to = end + pad
+  const from = start - pad < to - logWindow ? to - logWindow : start - pad
+  const iso = (ns: bigint) => new Date(Number(ns / 1000000n)).toISOString().slice(0, 19) + "." + String(ns % 1000000000n).padStart(9, "0") + "Z"
+  return { from: iso(from), to: iso(to) }
+}
+
 function onVisibility(change: () => void) {
   document.addEventListener("visibilitychange", change)
   return () => document.removeEventListener("visibilitychange", change)
@@ -110,6 +141,27 @@ function onConnection(change: () => void) {
 
 export function useMonitorOnline() {
   return useSyncExternalStore(onConnection, () => onlineManager.isOnline())
+}
+
+export function useMonitorAction() {
+  const pending = useRef<AbortController | null>(null)
+  const [busy, setBusy] = useState(false)
+  useEffect(() => () => pending.current?.abort(), [])
+  async function run(action: (signal: AbortSignal) => Promise<void>, fail: (error: unknown) => void) {
+    if (pending.current) return
+    const request = new AbortController()
+    pending.current = request
+    setBusy(true)
+    try {
+      await action(request.signal)
+    } catch (error) {
+      if (!request.signal.aborted) fail(error)
+    } finally {
+      pending.current = null
+      if (!request.signal.aborted) setBusy(false)
+    }
+  }
+  return { busy, run }
 }
 
 export function useMonitorConnection() {
