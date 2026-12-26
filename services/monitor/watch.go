@@ -53,8 +53,13 @@ func (e *Engine) WatchRule(ctx context.Context) (WatchRule, error) {
 }
 
 func (e *Engine) SetWatchRule(ctx context.Context, actor string, rule WatchRule) error {
+	_, err := e.setWatchRule(ctx, actor, rule)
+	return err
+}
+
+func (e *Engine) setWatchRule(ctx context.Context, actor string, rule WatchRule) (WatchRule, error) {
 	var target string
-	return e.reg.transition(ctx, actor, "watch_rule", &target, func(tx *sql.Tx, now time.Time) error {
+	err := e.reg.transition(ctx, actor, "watch_rule", &target, func(tx *sql.Tx, now time.Time) error {
 		if !rule.valid() {
 			return errInvalidData
 		}
@@ -77,6 +82,10 @@ func (e *Engine) SetWatchRule(ctx context.Context, actor string, rule WatchRule)
 			VALUES('core-watch-rule',?,1,0,?) ON CONFLICT(source) DO UPDATE SET at=excluded.at,data=excluded.data`, now.UnixNano(), data)
 		return err
 	})
+	if err != nil {
+		return WatchRule{}, err
+	}
+	return rule, nil
 }
 
 func (api *API) serveWatch(w http.ResponseWriter, r *http.Request) {

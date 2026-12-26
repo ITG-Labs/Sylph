@@ -168,28 +168,24 @@ func (a *administration) change(ctx context.Context, pattern, actor, id string, 
 		if edit.Enabled == nil {
 			return bad()
 		}
-		var err error
 		if edit.ID == watchSource {
 			if edit.Seconds == nil || edit.Threshold != nil || edit.Delay != nil {
 				return bad()
 			}
-			err = e.SetWatchRule(ctx, actor, WatchRule{*edit.Enabled, *edit.Seconds, edit.Revision})
-		} else {
-			if edit.Threshold == nil || edit.Delay == nil || edit.Seconds != nil {
-				return bad()
+			rule, err := e.setWatchRule(ctx, actor, WatchRule{*edit.Enabled, *edit.Seconds, edit.Revision})
+			if err != nil {
+				return nil, 0, err
 			}
-			err = e.setRule(ctx, actor, Rule{edit.ID, *edit.Enabled, *edit.Threshold, *edit.Delay}, edit.Revision)
+			return watchRuleRow(rule), 200, nil
 		}
+		if edit.Threshold == nil || edit.Delay == nil || edit.Seconds != nil {
+			return bad()
+		}
+		rule, err := e.setRule(ctx, actor, Rule{edit.ID, *edit.Enabled, *edit.Threshold, *edit.Delay}, edit.Revision)
 		if err != nil {
 			return nil, 0, err
 		}
-		items, err := a.rules(ctx)
-		for _, item := range items {
-			if item["id"] == edit.ID {
-				return item, 200, nil
-			}
-		}
-		return nil, 0, errors.Join(err, errGone)
+		return ruleRow(rule), 200, nil
 	}
 	return bad()
 }
@@ -260,6 +256,14 @@ func (a *administration) patchHost(ctx context.Context, actor, id string, body [
 	})
 }
 
+func ruleRow(r versionedRule) object {
+	return object{"id": r.ID, "enabled": r.Enabled, "threshold": r.Threshold, "delay_sec": r.DelaySec, "revision": r.Revision}
+}
+
+func watchRuleRow(w WatchRule) object {
+	return object{"id": watchSource, "enabled": w.Enabled, "threshold_sec": w.ThresholdSec, "revision": w.Revision}
+}
+
 func (a *administration) rules(ctx context.Context) ([]object, error) {
 	var items []object
 	err := a.engine.write(ctx, func(tx *sql.Tx) error {
@@ -272,13 +276,13 @@ func (a *administration) rules(ctx context.Context) ([]object, error) {
 			if err != nil {
 				return err
 			}
-			items = append(items, object{"id": r.ID, "enabled": r.Enabled, "threshold": r.Threshold, "delay_sec": r.DelaySec, "revision": rev})
+			items = append(items, ruleRow(versionedRule{r, rev}))
 		}
 		w, err := readWatchRule(ctx, tx)
 		if err != nil {
 			return err
 		}
-		items = append(items, object{"id": watchSource, "enabled": w.Enabled, "threshold_sec": w.ThresholdSec, "revision": w.Revision})
+		items = append(items, watchRuleRow(w))
 		return nil
 	})
 	slices.SortFunc(items, func(a, b object) int { return strings.Compare(a["id"].(string), b["id"].(string)) })

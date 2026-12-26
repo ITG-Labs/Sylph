@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -236,13 +238,74 @@ func TestAdminContractsRetention(t *testing.T) {
 	}
 }
 
+func TestAdminRuleCommittedResult(t *testing.T) {
+	for _, tc := range []struct {
+		id, action, first, second string
+	}{
+		{
+			"cpu", "rule",
+			`{"id":"cpu","enabled":false,"threshold":81,"delay_sec":600,"revision":%d}`,
+			`{"id":"cpu","enabled":true,"threshold":82,"delay_sec":300,"revision":%d}`,
+		},
+		{
+			"core-watch", "watch_rule",
+			`{"id":"core-watch","enabled":false,"threshold_sec":181,"revision":%d}`,
+			`{"id":"core-watch","enabled":true,"threshold_sec":182,"revision":%d}`,
+		},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			f := setupEnrollment(t)
+			e := NewEngine(f.api.reg, nil, Config{})
+			f.api.enableAdmin(e, NewRunner(e, nil), &liveStatus{})
+			put := func(body string, revision int, wantErr error) any {
+				t.Helper()
+				row, status, err := f.api.admin.change(t.Context(), "PUT /v1/admin/rules", "operator", "", fmt.Appendf(nil, body, revision))
+				if !errors.Is(err, wantErr) || wantErr == nil && status != 200 || wantErr != nil && (status == 200 || row != nil) {
+					t.Fatalf("revision %d: row=%v status=%d err=%v, want %v", revision, row, status, err, wantErr)
+				}
+				return row
+			}
+			put(tc.first, 0, errInvalidData)
+			first := put(tc.first, 1, nil)
+			noop := put(tc.first, 2, nil)
+			put(tc.second, 1, errMismatch)
+			registryExec(t, e.reg, `CREATE TEMP TRIGGER invalidate_unrelated_rule AFTER INSERT ON audit
+				BEGIN UPDATE incident_rules SET threshold=0 WHERE id='memory'; END`)
+			second := put(tc.second, 2, nil)
+			check := func(row any, want string) {
+				t.Helper()
+				raw, err := json.Marshal(row)
+				recoveryOK(t, err)
+				var got, expected object
+				recoveryOK(t, json.Unmarshal(raw, &got))
+				recoveryOK(t, json.Unmarshal([]byte(want), &expected))
+				if !maps.Equal(got, expected) {
+					t.Fatalf("got %s, want %s", raw, want)
+				}
+			}
+			check(first, fmt.Sprintf(tc.first, 2))
+			check(noop, fmt.Sprintf(tc.first, 2))
+			check(second, fmt.Sprintf(tc.second, 3))
+			var ok, denied int
+			recoveryOK(t, e.reg.db.QueryRow(`SELECT count(*) FILTER (WHERE outcome='ok'), count(*) FILTER (WHERE outcome='denied')
+				FROM audit WHERE actor='operator' AND action=?`, tc.action).Scan(&ok, &denied))
+			if ok != 3 || denied != 1 {
+				t.Fatalf("audit: ok=%d denied=%d", ok, denied)
+			}
+		})
+	}
+}
+
 func TestAdminContractsConcurrentRevision(t *testing.T) {
 	f := setupEnrollment(t)
 	e := NewEngine(f.api.reg, nil, Config{})
 	errs := make(chan error, 2)
 	var wg sync.WaitGroup
 	for _, threshold := range []int{89, 91} {
-		wg.Go(func() { errs <- e.setRule(t.Context(), "admin", Rule{"cpu", true, threshold, 300}, 1) })
+		wg.Go(func() {
+			_, err := e.setRule(t.Context(), "admin", Rule{"cpu", true, threshold, 300}, 1)
+			errs <- err
+		})
 	}
 	wg.Wait()
 	a, b := <-errs, <-errs

@@ -82,7 +82,13 @@ func (e *Engine) Rules(ctx context.Context) ([]Rule, error) {
 }
 
 func (e *Engine) SetRule(ctx context.Context, actor string, r Rule) error {
-	return e.setRule(ctx, actor, r, 0)
+	_, err := e.setRule(ctx, actor, r, 0)
+	return err
+}
+
+type versionedRule struct {
+	Rule
+	Revision int64
 }
 
 func ruleRevision(ctx context.Context, tx *sql.Tx, id string) (int64, error) {
@@ -91,19 +97,20 @@ func ruleRevision(ctx context.Context, tx *sql.Tx, id string) (int64, error) {
 	return rev, err
 }
 
-func (e *Engine) setRule(ctx context.Context, actor string, r Rule, revision int64) error {
+func (e *Engine) setRule(ctx context.Context, actor string, r Rule, revision int64) (versionedRule, error) {
 	if !validText(actor, 64) || !r.valid() {
 		if !validText(actor, 64) {
 			actor = "unknown"
 		}
 		if err := e.reg.Ready(ctx); err != nil {
-			return err
+			return versionedRule{}, err
 		}
 		if err := e.reg.auditDenial(ctx, actor, "rule"); err != nil {
-			return err
+			return versionedRule{}, err
 		}
-		return errInvalidData
+		return versionedRule{}, errInvalidData
 	}
+	var result versionedRule
 	var conflict bool
 	err := e.write(ctx, func(tx *sql.Tx) error {
 		old, err := readRules(ctx, tx)
@@ -123,8 +130,9 @@ func (e *Engine) setRule(ctx context.Context, actor string, r Rule, revision int
 			return err
 		}
 		if old[r.ID] != r {
+			current++
 			if _, err := tx.ExecContext(ctx, `INSERT INTO incident_snapshots(source,at,complete,cursor,data) VALUES(?,?,1,?,?)
-				ON CONFLICT(source) DO UPDATE SET at=excluded.at,cursor=excluded.cursor`, "rule-revision:"+r.ID, e.reg.now().UnixNano(), current+1, []byte("{}")); err != nil {
+				ON CONFLICT(source) DO UPDATE SET at=excluded.at,cursor=excluded.cursor`, "rule-revision:"+r.ID, e.reg.now().UnixNano(), current, []byte("{}")); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, "UPDATE incident_rules SET enabled=?,threshold=?,delay_sec=? WHERE id=?", r.Enabled, r.Threshold, r.DelaySec, r.ID); err != nil {
@@ -134,13 +142,17 @@ func (e *Engine) setRule(ctx context.Context, actor string, r Rule, revision int
 				return err
 			}
 		}
+		result = versionedRule{r, current}
 		_, err = tx.ExecContext(ctx, insertAudit, e.reg.now().Unix(), actor, "rule", r.ID, "ok")
 		return err
 	})
-	if err == nil && conflict {
-		return errMismatch
+	if err != nil {
+		return versionedRule{}, err
 	}
-	return err
+	if conflict {
+		return versionedRule{}, errMismatch
+	}
+	return result, nil
 }
 
 func (e *Engine) resetRule(ctx context.Context, tx *sql.Tx, r Rule) error {
