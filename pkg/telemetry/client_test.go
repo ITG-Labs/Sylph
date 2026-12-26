@@ -268,6 +268,48 @@ func TestPinnedEnrollment(t *testing.T) {
 	}
 }
 
+func TestSavedCollectorIdentity(t *testing.T) {
+	cfg, _ := enrollServer(t)
+	if _, err := Enroll(t.Context(), cfg, testSecret(1), func(string) {}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := LoadClient(cfg.KeyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.KeyDir = "/mounted/keys"
+	if err := c.CheckBinding(cfg, clientHost); err != nil {
+		t.Fatal(err)
+	}
+	withSlash := cfg
+	withSlash.URL += "/"
+	if err := c.CheckBinding(withSlash, clientHost); err != nil {
+		t.Error("enrollment strips a trailing slash", err)
+	}
+	for _, name := range []string{"url", "server", "pin", "host", "missing", "stale"} {
+		t.Run(name, func(t *testing.T) {
+			bad, host := cfg, clientHost
+			switch name {
+			case "url":
+				bad.URL = "https://other.invalid:9443"
+			case "server":
+				bad.ServerName = "other.invalid"
+			case "pin":
+				bad.RootFingerprint = "other"
+			case "host":
+				host = "01234567-1234-4567-89ab-000000000002"
+			case "missing":
+				host = ""
+			case "stale":
+				c.revoked.Store(true)
+			}
+			if err := c.CheckBinding(bad, host); err != ErrReenroll {
+				t.Fatalf("binding accepted or disclosed: %v", err)
+			}
+		})
+	}
+}
+
 func TestRenewWindowClockSkew(t *testing.T) {
 	cfg, f := enrollServer(t)
 	initial, err := Enroll(t.Context(), cfg, testSecret(1), func(string) {})

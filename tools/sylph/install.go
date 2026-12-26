@@ -59,6 +59,7 @@ func cmdInstall(ctx context.Context, u *ui.UI, args []string) error {
 	fs.StringVar(&c.interfaces, "interfaces", "", "физические интерфейсы через запятую")
 	fs.StringVar(&c.host, "host-id", "", "ожидаемый UUID карточки Collector")
 	fs.BoolVar(&c.rebind, "rebind", false, "зарегистрировать новый ключ Collector")
+	fs.StringVar(&c.retry, "retry-binding", "", "повторить запуск с одобренной привязкой .sylph-binding-…")
 	fs.BoolVar(&c.discard, "discard-queue", false, "подтвердить потерю прежней очереди при перепривязке")
 	fs.BoolVar(&c.noLogs, "no-logs", false, "запретить сбор журналов на хосте")
 	pos, err := parseWithArgs(fs, args)
@@ -145,7 +146,7 @@ func install(ctx context.Context, u *ui.UI, o installOpts) error {
 	if p.dir, err = roleDir(o.dir, p.r); err != nil {
 		return err
 	}
-	if err := checkInstallDir(p.dir, p.r); err != nil {
+	if err := checkInstallTarget(p.dir, p.r, o.collector.retry); err != nil {
 		return err
 	}
 	if err := notInstalledElsewhere(ctx, p.r, p.dir); err != nil {
@@ -241,6 +242,9 @@ func install(ctx context.Context, u *ui.UI, o installOpts) error {
 	if err := validateMonitoring(p.r, p.env, p.leaves); err != nil {
 		return err
 	}
+	if err := checkRoleInputs(installed{p.r, p.dir, p.env}); err != nil {
+		return err
+	}
 	if err := p.probeMonitor(ctx); err != nil {
 		return err
 	}
@@ -269,7 +273,7 @@ func install(ctx context.Context, u *ui.UI, o installOpts) error {
 	}
 
 	u.Section("Установка")
-	if err := changeRole(ctx, u, installed{p.r, p.dir, p.env}, p.newBundle != nil, func() error { return p.apply(ctx, u, wz, interactive) }); err != nil {
+	if err := changeRole(ctx, u, installed{p.r, p.dir, p.env}, p.newBundle, func() error { return p.apply(ctx, u, wz, interactive) }); err != nil {
 		return err
 	}
 	if interactive && !o.yes {
@@ -324,7 +328,14 @@ func (p *plan) load(imgVer string) error {
 }
 
 func (p *plan) fromFile(o installOpts, imgVer string) error {
-	data, err := os.ReadFile(o.envFile)
+	abs, err := filepath.Abs(o.envFile)
+	if err != nil {
+		return err
+	}
+	if err := compose.CheckFile(abs); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(abs)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("файл %s не найден", o.envFile)
 	}
@@ -371,6 +382,17 @@ func (p *plan) fromFile(o installOpts, imgVer string) error {
 }
 
 func loadBundle(input string, r *role.Role, coreName string, now time.Time) (*bundle.Bundle, []bundle.Leaf, error) {
+	input = strings.TrimSpace(input)
+	if input != "" && !strings.HasPrefix(input, bundle.Prefix) {
+		path, err := filepath.Abs(input)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := compose.CheckFile(path); err != nil {
+			return nil, nil, err
+		}
+		input = path
+	}
 	b, err := bundle.Load(input)
 	if err != nil {
 		return nil, nil, err
@@ -597,15 +619,6 @@ func display(f role.Field, v string) string {
 
 func (p *plan) apply(ctx context.Context, u *ui.UI, wz wizard.Wizard, interactive bool) error {
 	if _, err := u.Step(ctx, "Каталог роли", func(ctx context.Context, set func(string)) (string, error) {
-		created := !exists(p.dir)
-		if err := os.MkdirAll(p.dir, 0o755); err != nil {
-			return "", err
-		}
-		if created {
-			if err := chownToSudoUser(p.dir); err != nil {
-				return "", err
-			}
-		}
 		backups, err := writeDeployFiles(p.dir, p.r)
 		if err != nil {
 			return "", err
@@ -622,21 +635,6 @@ func (p *plan) apply(ctx context.Context, u *ui.UI, wz wizard.Wizard, interactiv
 		return p.dir, nil
 	}); err != nil {
 		return shown(err)
-	}
-
-	if p.newBundle != nil {
-		if _, err := u.Step(ctx, "Сертификаты", func(ctx context.Context, set func(string)) (string, error) {
-			changed, err := writeCerts(p.dir, p.newBundle)
-			if err != nil {
-				return "", err
-			}
-			if !changed {
-				return "без изменений", nil
-			}
-			return "записаны в certs/", nil
-		}); err != nil {
-			return shown(err)
-		}
 	}
 
 	if _, err := u.Step(ctx, "Образы", func(ctx context.Context, set func(string)) (string, error) {

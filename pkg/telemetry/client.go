@@ -360,6 +360,16 @@ func (c *Client) Check() error {
 	return c.check()
 }
 
+func (c *Client) CheckBinding(want Enrollment, hostID string) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	cfg := c.bundle.Config
+	if cfg.URL != strings.TrimSuffix(want.URL, "/") || cfg.ServerName != want.ServerName || cfg.RootFingerprint != want.RootFingerprint || hostID == "" || c.bundle.Credential.HostID != hostID {
+		return ErrReenroll
+	}
+	return c.check()
+}
+
 func (c *Client) check() error {
 	dir := c.bundle.Config.KeyDir
 	if c.revoked.Load() || !time.Now().Before(c.bundle.Credential.ExpiresAt) || current(dir) != c.version || !privatePath(filepath.Join(dir, c.version, "bundle.json"), false) {

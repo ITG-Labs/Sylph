@@ -28,6 +28,7 @@ import (
 
 type collectorOptions struct {
 	url, name, pin, interfaces, host string
+	retry                            string
 	rebind, discard, noLogs          bool
 }
 
@@ -83,7 +84,7 @@ func trustedInstance(ctx context.Context, in installed, service string) grant {
 		if !filepath.IsAbs(path) {
 			files[i] = filepath.Join(in.Dir, path)
 		}
-		if trustedDir(files[i]) != nil {
+		if compose.CheckFile(files[i]) != nil {
 			return grant{}
 		}
 	}
@@ -290,6 +291,95 @@ func checkBinding(existing bool, prev, next string, rebind bool) error {
 	return nil
 }
 
+func verifyBinding(binding string, env *envfile.Env) error {
+	cfg := telemetry.Enrollment{URL: env.Get("SYLPH_MONITOR_URL"), ServerName: env.Get("SYLPH_MONITOR_SERVER_NAME"), RootFingerprint: env.Get("SYLPH_CA_FINGERPRINT")}
+	client, err := telemetry.LoadClient(filepath.Join(binding, "keys"))
+	if err != nil || client.CheckBinding(cfg, env.Get("SYLPH_COLLECTOR_HOST_ID")) != nil {
+		return errors.New("проверьте адрес, имя, отпечаток CA, UUID и срок привязки Collector; для смены нужен --rebind")
+	}
+	return nil
+}
+
+func retryDir(dir, name string) (string, error) {
+	if !regexp.MustCompile(`^\.sylph-binding-[0-9]+$`).MatchString(name) {
+		return "", errors.New("укажите имя .sylph-binding-… из каталога Collector")
+	}
+	private := filepath.Join(dir, name)
+	for _, path := range []string{private, filepath.Join(private, "binding")} {
+		if err := trustedDir(path); err != nil {
+			return "", err
+		}
+		st, err := os.Lstat(path)
+		if err != nil || st.Mode().Perm() != 0700 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+			return "", errors.New("нужен закрытый каталог привязки владельца root с правами 0700")
+		}
+	}
+	return private, nil
+}
+
+func retryHint(u *ui.UI, private string) {
+	u.Warn("Одобренная привязка сохранена в " + private + ". Исправьте причину сбоя. Сверьте параметры в панели и повторите install collector в том же каталоге с --monitor, --ca-fingerprint, --host-id и --retry-binding " + filepath.Base(private) + ". При замене добавьте --rebind. Старый ключ может быть отозван. Новый токен не нужен.")
+}
+
+func activateBinding(u *ui.UI, dir, private string, existing bool, apply func() error) error {
+	binding, next := filepath.Join(dir, "binding"), filepath.Join(private, "binding")
+	if err := swapBinding(binding, next, existing); err != nil {
+		retryHint(u, private)
+		return err
+	}
+	if err := apply(); err != nil {
+		if rollback := swapBinding(next, binding, existing); rollback != nil {
+			u.Fail("Не запускайте Collector: проверьте новую привязку в " + binding + " и прежнюю в " + private)
+			return errors.Join(err, rollback)
+		}
+		retryHint(u, private)
+		return err
+	}
+	if err := os.RemoveAll(private); err != nil {
+		u.Warn("проверьте остатки прежней привязки в " + private)
+	}
+	return nil
+}
+
+func selectBinding(u *ui.UI, binding, private string, existing bool, env *envfile.Env, o *collectorOptions) error {
+	if existing && !o.rebind {
+		if o.host != "" && env.Get("SYLPH_COLLECTOR_HOST_ID") != o.host {
+			return errors.New("другой UUID Collector")
+		}
+		return verifyBinding(binding, env)
+	}
+	if existing {
+		if o.host == "" {
+			o.host = env.Get("SYLPH_COLLECTOR_HOST_ID")
+		}
+		if err := confirmAction(u, o.discard, "Удалить прежние ключи и очередь?", "Непереданные пакеты старого поколения будут потеряны. Проверьте UUID карточки в панели."); err != nil {
+			return err
+		}
+	}
+	if private == "" {
+		return nil
+	}
+	env.Set("SYLPH_COLLECTOR_HOST_ID", o.host)
+	next := filepath.Join(private, "binding")
+	if err := verifyBinding(next, env); err != nil {
+		return err
+	}
+	if err := compose.CheckFile(filepath.Join(next, ".env")); errors.Is(err, os.ErrNotExist) {
+		env.Set("SYLPH_COLLECTOR_LOGS", "false")
+		return nil
+	} else if err != nil {
+		return err
+	}
+	saved, err := readEnv(next)
+	if err != nil {
+		return err
+	}
+	if saved.Get("SYLPH_COLLECTOR_LOGS") != "true" {
+		env.Set("SYLPH_COLLECTOR_LOGS", "false")
+	}
+	return nil
+}
+
 func installCollector(ctx context.Context, u *ui.UI, dir, version string, o collectorOptions, yes bool) error {
 	r, _ := role.Get("collector")
 	env, _, err := r.Defaults()
@@ -298,6 +388,19 @@ func installCollector(ctx context.Context, u *ui.UI, dir, version string, o coll
 	}
 	binding := filepath.Join(dir, "binding")
 	existing := exists(binding)
+	if err := checkRoleInputs(installed{r, dir, env}); err != nil {
+		return err
+	}
+	var private string
+	if o.retry != "" {
+		if o.host == "" || o.url == "" || o.pin == "" || existing && !o.rebind {
+			return errors.New("для --retry-binding укажите --host-id, --monitor, --ca-fingerprint и при замене --rebind")
+		}
+		private, err = retryDir(dir, o.retry)
+		if err != nil {
+			return err
+		}
+	}
 	if exists(filepath.Join(dir, ".env")) {
 		found, err := findRoles(ctx, dir)
 		if err != nil {
@@ -316,11 +419,6 @@ func installCollector(ctx context.Context, u *ui.UI, dir, version string, o coll
 			return errors.New("нет параметров сохранённой привязки")
 		}
 		env.Merge(old)
-	}
-	if existing {
-		if st, err := os.Lstat(binding); err != nil || !st.IsDir() || trustedDir(binding) != nil {
-			return errors.New("недоверенный каталог привязки")
-		}
 	}
 	w := wizardFor(u)
 	for _, f := range []struct {
@@ -361,21 +459,8 @@ func installCollector(ctx context.Context, u *ui.UI, dir, version string, o coll
 		env.Set("SYLPH_COLLECTOR_LOGS", "false")
 	}
 	env.Set(role.KeyVersion, version)
-	if existing && o.rebind {
-		if o.host == "" {
-			o.host = env.Get("SYLPH_COLLECTOR_HOST_ID")
-		}
-		if err := confirmAction(u, o.discard, "Удалить прежние ключи и очередь?", "Непереданные пакеты старого поколения будут потеряны. Проверьте UUID карточки в панели."); err != nil {
-			return err
-		}
-	} else if existing {
-		client, err := telemetry.LoadClient(filepath.Join(binding, "keys"))
-		if err != nil || client.Check() != nil {
-			return errors.New("нужна повторная регистрация: --rebind")
-		}
-		if o.host != "" && client.Credential().HostID != o.host {
-			return errors.New("другой UUID Collector")
-		}
+	if err := selectBinding(u, binding, private, existing, env, &o); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -403,22 +488,22 @@ func installCollector(ctx context.Context, u *ui.UI, dir, version string, o coll
 		return applyUpdate(ctx, u, &rolePlan{in: in, env: env}, version)
 	}
 	active := exists(filepath.Join(dir, "compose.yml"))
-	resume := false
+	var resume []string
 	if active {
 		cs, err := compose.Snapshot(ctx, dir)
 		if err != nil {
 			return err
 		}
-		resume = slices.ContainsFunc(cs, func(c compose.Container) bool { return c.State == "running" || c.State == "restarting" })
+		resume = runningServices(cs)
 		if err := compose.Stop(ctx, dir); err != nil {
 			return err
 		}
 	}
-	success := false
+	approved := private != ""
 	defer func() {
-		if existing && resume && !success {
+		if existing && len(resume) > 0 && !approved {
 			cleanup := context.WithoutCancel(ctx)
-			if err := compose.Up(compose.Offline(cleanup), dir); err != nil {
+			if err := resumeServices(cleanup, dir, resume); err != nil {
 				u.Fail("не удалось перезапустить прежний Collector")
 			}
 			if err := refreshManifest(cleanup, dir, ""); err != nil {
@@ -426,12 +511,31 @@ func installCollector(ctx context.Context, u *ui.UI, dir, version string, o coll
 			}
 		}
 	}()
+	if !approved {
+		private, err = enrollBinding(ctx, u, dir, o, env, yes)
+		approved = private != ""
+		if err != nil {
+			return err
+		}
+	}
+	next := filepath.Join(private, "binding")
+	if err := prepareApproved(next, r, env); err != nil {
+		retryHint(u, private)
+		return err
+	}
+	return activateBinding(u, dir, private, existing, func() error {
+		return applyUpdate(ctx, u, &rolePlan{in: in, env: env}, version)
+	})
+}
+
+func enrollBinding(ctx context.Context, u *ui.UI, dir string, o collectorOptions, env *envfile.Env, yes bool) (string, error) {
 	var token string
+	var err error
 	if u.TTY {
-		token, err = w.Secret("Одноразовый токен Collector")
+		token, err = wizardFor(u).Secret("Одноразовый токен Collector")
 	} else {
 		if st, e := os.Stdin.Stat(); !yes || e != nil || st.Mode()&os.ModeNamedPipe == 0 {
-			return errors.New("без терминала передайте токен через канал stdin и --yes")
+			return "", errors.New("без терминала передайте токен через канал stdin и --yes")
 		}
 		token, err = bufio.NewReader(io.LimitReader(os.Stdin, 45)).ReadString('\n')
 		if errors.Is(err, io.EOF) {
@@ -440,18 +544,12 @@ func installCollector(ctx context.Context, u *ui.UI, dir, version string, o coll
 		token = strings.TrimSpace(token)
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	private, err := os.MkdirTemp(dir, ".sylph-binding-")
 	if err != nil {
-		return err
+		return "", err
 	}
-	remove := true
-	defer func() {
-		if remove {
-			os.RemoveAll(private)
-		}
-	}()
 	next := filepath.Join(private, "binding")
 	keys := filepath.Join(next, "keys")
 	cred, err := telemetry.Enroll(ctx, telemetry.Enrollment{URL: o.url, ServerName: o.name, RootFingerprint: o.pin, KeyDir: keys}, token, func(fp string) {
@@ -459,40 +557,42 @@ func installCollector(ctx context.Context, u *ui.UI, dir, version string, o coll
 		u.Info("Сверьте отпечаток в панели и подтвердите новым TOTP. Ожидание решения…")
 	})
 	if err != nil {
-		return err
+		if exists(filepath.Join(keys, "current")) {
+			retryHint(u, private)
+			return private, err
+		}
+		os.RemoveAll(private)
+		return "", err
 	}
 	if o.host != "" && cred.HostID != o.host {
-		return errors.New("получен другой UUID, отзовите ключ в панели")
+		return private, fmt.Errorf("получен другой UUID, отзовите ключ в панели и удалите привязку из %s", private)
 	}
 	u.Info("Collector: " + cred.HostID)
 	env.Set("SYLPH_COLLECTOR_HOST_ID", cred.HostID)
+	return private, nil
+}
+
+func prepareApproved(next string, r *role.Role, env *envfile.Env) error {
+	keys := filepath.Join(next, "keys")
 	if err := filepath.WalkDir(keys, func(path string, d os.DirEntry, e error) error {
 		if e != nil {
 			return e
 		}
-		return os.Chown(path, 65532, 65532)
+		st, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if st.Mode().Perm()&0077 != 0 || !st.IsDir() && (!st.Mode().IsRegular() || st.Sys().(*syscall.Stat_t).Nlink != 1) {
+			return errors.New("недопустимый путь ключа Collector")
+		}
+		return os.Lchown(path, 65532, 65532)
 	}); err != nil {
 		return err
 	}
 	if err := ownedDir(filepath.Join(next, "spool"), 65532, 65532, 0700); err != nil {
 		return err
 	}
-	if err := writeEnv(next, r, env); err != nil {
-		return err
-	}
-	if err := swapBinding(binding, next, existing); err != nil {
-		return err
-	}
-	if err := applyUpdate(ctx, u, &rolePlan{in: in, env: env}, version); err != nil {
-		if rollback := swapBinding(next, binding, existing); rollback != nil {
-			remove = false
-			resume = false
-			return errors.Join(err, fmt.Errorf("проверьте сохранённую привязку в %s: %w", private, rollback))
-		}
-		return err
-	}
-	success = true
-	return nil
+	return writeEnv(next, r, env)
 }
 
 func cmdCollector(ctx context.Context, u *ui.UI, args []string) error {

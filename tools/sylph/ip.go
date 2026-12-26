@@ -412,6 +412,9 @@ func restoreFiles(files []savedFile) error {
 }
 
 func applyEgress(ctx context.Context, u *ui.UI, in installed, ips []string) (result error) {
+	if err := checkRoleInputs(in); err != nil {
+		return err
+	}
 	if err := refreshManifest(ctx, "", "node"); err != nil {
 		return err
 	}

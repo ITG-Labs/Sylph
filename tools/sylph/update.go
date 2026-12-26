@@ -64,6 +64,11 @@ func cmdUpdate(ctx context.Context, u *ui.UI, args []string) error {
 	if len(roles) == 0 {
 		return errors.New("роли sylph на сервере не найдены (поиск через docker compose ls); укажите каталог роли через --dir")
 	}
+	if *dir != "" {
+		if err := notInstalledElsewhere(ctx, roles[0].Role, roles[0].Dir); err != nil {
+			return err
+		}
+	}
 
 	var todo []installed
 	marks := map[string]string{}
@@ -293,6 +298,9 @@ func prepareUpdate(ctx context.Context, u *ui.UI, in installed, target string) (
 }
 
 func stageRole(in installed, env *envfile.Env) (string, compose.Files, error) {
+	if err := checkRoleInputs(installed{in.Role, in.Dir, env}); err != nil {
+		return "", compose.Files{}, err
+	}
 	if old, err := filepath.Glob(filepath.Join(in.Dir, ".sylph-stage-*")); err == nil {
 		for _, dir := range old {
 			os.RemoveAll(dir)
@@ -326,18 +334,11 @@ func stageRole(in installed, env *envfile.Env) (string, compose.Files, error) {
 }
 
 func composeFiles(dir string, env *envfile.Env) []string {
-	if v := env.Get(keyComposeFile); v != "" {
-		return strings.Split(v, ":")
-	}
-	files := []string{"compose.yml"}
-	if exists(filepath.Join(dir, operatorOverride)) {
-		files = append(files, operatorOverride)
-	}
-	return files
+	return compose.RoleFiles(dir, "", env)
 }
 
 func applyUpdate(ctx context.Context, u *ui.UI, p *rolePlan, target string) error {
-	return changeRole(ctx, u, installed{p.in.Role, p.in.Dir, p.env}, false, func() error { return applyPrepared(ctx, u, p, target) })
+	return changeRole(ctx, u, installed{p.in.Role, p.in.Dir, p.env}, nil, func() error { return applyPrepared(ctx, u, p, target) })
 }
 
 func applyPrepared(ctx context.Context, u *ui.UI, p *rolePlan, target string) error {

@@ -1,17 +1,27 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ITG-Labs/sylph/pkg/mtls"
+	"github.com/ITG-Labs/sylph/pkg/telemetry"
 	"github.com/ITG-Labs/sylph/tools/sylph/internal/bundle"
 	"github.com/ITG-Labs/sylph/tools/sylph/internal/compose"
 	"github.com/ITG-Labs/sylph/tools/sylph/internal/envfile"
@@ -66,6 +76,199 @@ func TestMonitoringInstall(t *testing.T) {
 	}
 	if !sameFile(filepath.Join(dir, ".env"), before) {
 		t.Fatal("failed update changed legacy environment")
+	}
+}
+
+func reviewRole(t *testing.T, name string) installed {
+	t.Helper()
+	r, err := role.Get(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, _, err := r.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if _, err := writeDeployFiles(dir, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeEnv(dir, r, env); err != nil {
+		t.Fatal(err)
+	}
+	return installed{r, dir, env}
+}
+
+func TestMonitoringInstallCopiedUpdate(t *testing.T) {
+	in := reviewRole(t, "monitor")
+	other := t.TempDir()
+	old := compose.Exec
+	defer func() { compose.Exec = old }()
+	compose.Exec = func(ctx context.Context, d string, args ...string) ([]byte, error) {
+		if d != "" {
+			t.Fatalf("entered copied project %s", args[0])
+		}
+		switch args[0] {
+		case "version":
+			return []byte("29.9.2|amd64"), nil
+		case "compose":
+			if args[1] == "version" {
+				return []byte("5.6.1"), nil
+			}
+			if args[1] == "ls" {
+				return []byte(fmt.Sprintf(`[{"Name":"sylph-monitor","ConfigFiles":"%s/compose.yml,%s/extended.yml"}]`, other, other)), nil
+			}
+		}
+		return nil, errors.New("unexpected command")
+	}
+	u := &ui.UI{Out: io.Discard}
+	if os.Geteuid() == 0 {
+		err := cmdUpdate(t.Context(), u, []string{"--offline", "--yes", "--dir", in.Dir, "--version", "next"})
+		if err == nil || !strings.Contains(err.Error(), other) {
+			t.Errorf("missing update guard: %v", err)
+		}
+	}
+	if err := applyUpdate(t.Context(), u, &rolePlan{in: in, env: in.Env}, "next"); err == nil || !strings.Contains(err.Error(), other) {
+		t.Errorf("missing execution guard: %v", err)
+	}
+}
+
+func TestMonitoringInstallConfigTrust(t *testing.T) {
+	for _, name := range []string{".env", "compose.yml", "extended.yml", "compose.override.yml", "extra.yml", "parent", "symlink", "cert", "admins.json", "ancestor"} {
+		t.Run(name, func(t *testing.T) {
+			roleName := "monitor"
+			if name == "admins.json" {
+				roleName = "panel"
+			}
+			in := reviewRole(t, roleName)
+			path := filepath.Join(in.Dir, name)
+			switch name {
+			case "parent", "symlink", "extra.yml":
+				folder := t.TempDir()
+				path = filepath.Join(folder, "extra.yml")
+				if err := os.WriteFile(path, []byte("services: {}\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if name == "parent" {
+					if err := os.Chmod(folder, 0777); err != nil {
+						t.Fatal(err)
+					}
+				} else if name == "symlink" {
+					link := filepath.Join(in.Dir, "link")
+					if err := os.Symlink(folder, link); err != nil {
+						t.Fatal(err)
+					}
+					path = filepath.Join(link, "extra.yml")
+				} else if err := os.Chmod(path, 0666); err != nil {
+					t.Fatal(err)
+				}
+				in.Env.Set(keyComposeFile, "compose.yml:"+path)
+				if err := writeEnv(in.Dir, in.Role, in.Env); err != nil {
+					t.Fatal(err)
+				}
+			case "ancestor":
+				root := t.TempDir()
+				dir := filepath.Join(root, "safe", "sylph-monitor")
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(root, 0777); err != nil {
+					t.Fatal(err)
+				}
+				in.Dir = dir
+			default:
+				if name == "cert" {
+					if _, err := writeCerts(in.Dir, newBundle(t, "monitor", "monitor")); err != nil {
+						t.Fatal(err)
+					}
+					path = filepath.Join(in.Dir, "certs", "key.pem")
+				}
+				if !exists(path) {
+					if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Chmod(path, 0666); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old := compose.Exec
+			defer func() { compose.Exec = old }()
+			compose.Exec = func(ctx context.Context, d string, args ...string) ([]byte, error) {
+				if d != "" {
+					t.Fatalf("untrusted configuration reached %v", args)
+				}
+				return nil, nil
+			}
+			if name != "ancestor" {
+				if _, err := findRoles(t.Context(), in.Dir); err == nil {
+					t.Error("discovered unsafe role")
+				}
+			}
+			if err := changeRole(t.Context(), &ui.UI{Out: io.Discard}, in, nil, func() error { t.Fatal("applied unsafe role"); return nil }); err == nil {
+				t.Fatal("accepted unsafe config")
+			}
+		})
+	}
+}
+
+func TestMonitoringInstallStoppedMonitor(t *testing.T) {
+	in := reviewRole(t, "monitor")
+	old := compose.Exec
+	defer func() { compose.Exec = old }()
+	var resumed []string
+	compose.Exec = func(ctx context.Context, d string, args ...string) ([]byte, error) {
+		switch args[1] {
+		case "ps":
+			return []byte(`[{"ID":"1","Service":"monitor","State":"exited"},{"ID":"2","Service":"vm","State":"running"},{"ID":"3","Service":"vl","State":"running"}]`), nil
+		case "up", "start":
+			resumed = args
+		}
+		return nil, nil
+	}
+	failed := errors.New("failed after compose up")
+	err := changeRole(t.Context(), &ui.UI{Out: io.Discard}, in, nil, func() error { return failed })
+	if !errors.Is(err, failed) || !slices.Contains(resumed, "vm") || !slices.Contains(resumed, "vl") || slices.Contains(resumed, "monitor") || !slices.Contains(resumed, "--no-deps") {
+		t.Fatalf("unsafe rollback %v: %v", resumed, err)
+	}
+}
+
+func TestMonitoringInstallCertTreeRollback(t *testing.T) {
+	in := reviewRole(t, "monitor")
+	before := newBundle(t, "monitor", "monitor")
+	if _, err := writeCerts(in.Dir, before); err != nil {
+		t.Fatal(err)
+	}
+	certs := filepath.Join(in.Dir, "certs")
+	prev, err := os.Stat(certs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := compose.Exec
+	defer func() { compose.Exec = old }()
+	replaced := false
+	compose.Exec = func(ctx context.Context, d string, args ...string) ([]byte, error) {
+		if args[1] == "pull" {
+			st, err := os.Stat(certs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replaced = !os.SameFile(prev, st)
+			return nil, errors.New("disk full")
+		}
+		return nil, nil
+	}
+	p := plan{r: in.Role, dir: in.Dir, env: in.Env, newBundle: newBundle(t, "monitor", "monitor")}
+	u := &ui.UI{Out: io.Discard}
+	err = changeRole(t.Context(), u, in, p.newBundle, func() error { return p.apply(t.Context(), u, wizardFor(u), false) })
+	st, statErr := os.Stat(certs)
+	if err == nil || !replaced || statErr != nil || !os.SameFile(prev, st) {
+		t.Fatalf("previous tree not exchanged back: %v", err)
+	}
+	for path, data := range before.Files {
+		if !sameFile(filepath.Join(certs, path), data) {
+			t.Fatalf("lost %s", path)
+		}
 	}
 }
 
@@ -296,7 +499,7 @@ func TestMonitoringInstallOldModeRollback(t *testing.T) {
 			return []byte(`{"ID":"123","Service":"monitor","State":"running"}`), nil
 		case "compose stop monitor", "compose stop":
 			running = false
-		case "compose up -d --remove-orphans", "compose up -d --remove-orphans --pull never":
+		case "compose up -d --remove-orphans", "compose up -d --no-deps --pull never -- monitor":
 			if running {
 				t.Fatal("two pollers")
 			}
@@ -703,5 +906,250 @@ func TestCollectorLifecycleSwap(t *testing.T) {
 	}
 	if !sameFile(filepath.Join(binding, "key"), []byte(binding)) {
 		t.Fatal("failed rollback")
+	}
+}
+
+func TestCollectorLifecycleApprovedRetry(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprint(existing), func(t *testing.T) {
+			dir := t.TempDir()
+			live := filepath.Join(dir, "binding")
+			private, err := os.MkdirTemp(dir, ".sylph-binding-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := filepath.Join(private, "binding")
+			seed := func(root, key string) {
+				if err := os.MkdirAll(filepath.Join(root, "keys"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "keys", "current"), []byte(key), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			seed(next, "approved-canary")
+			if existing {
+				seed(live, "old-canary")
+			}
+			var out bytes.Buffer
+			u := &ui.UI{Out: &out}
+			sentinel := errors.New("failed startup")
+			err = activateBinding(u, dir, private, existing, func() error {
+				if !sameFile(filepath.Join(live, "keys", "current"), []byte("approved-canary")) {
+					t.Fatal("did not activate")
+				}
+				return shown(sentinel)
+			})
+			if !errors.Is(err, sentinel) || !strings.Contains(out.String(), private) || strings.Contains(out.String(), "canary") {
+				t.Fatalf("missing private retry instructions: %v", err)
+			}
+			if !sameFile(filepath.Join(next, "keys", "current"), []byte("approved-canary")) {
+				t.Fatal("lost approval")
+			}
+			if exists(live) != existing || existing && !sameFile(filepath.Join(live, "keys", "current"), []byte("old-canary")) {
+				t.Fatal("lost original")
+			}
+			retry, err := retryDir(dir, filepath.Base(private))
+			if err != nil || retry != private {
+				t.Fatal("cannot retry")
+			}
+			if err := activateBinding(u, dir, retry, existing, func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if exists(private) || !sameFile(filepath.Join(live, "keys", "current"), []byte("approved-canary")) {
+				t.Fatal("retry failed")
+			}
+		})
+	}
+}
+
+func TestCollectorLifecycleUnsafeRetry(t *testing.T) {
+	dir := t.TempDir()
+	foreign := t.TempDir()
+	link := filepath.Join(dir, ".sylph-binding-123")
+	if err := os.Symlink(foreign, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{filepath.Base(link), foreign, "../.sylph-binding-123", "binding", ".sylph-binding-123/binding"} {
+		if _, err := retryDir(dir, name); err == nil {
+			t.Fatalf("accepted %q", name)
+		}
+	}
+}
+
+func TestCollectorLifecycleRetryAfterRevocation(t *testing.T) {
+	in := reviewRole(t, "collector")
+	root, err := mtls.NewCA("test root", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer, err := mtls.NewCA("test collector", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := telemetry.Fingerprint(root.Cert.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host = "01234567-1234-4567-89ab-000000000003"
+	cfg := telemetry.Enrollment{URL: "https://monitor.example:9443", ServerName: bundle.MonitorServerName, RootFingerprint: pin}
+	in.Env.Set("SYLPH_MONITOR_URL", cfg.URL)
+	in.Env.Set("SYLPH_CA_FINGERPRINT", pin)
+	in.Env.Set("SYLPH_COLLECTOR_HOST_ID", host)
+	in.Env.Set("SYLPH_COLLECTOR_LOGS", "false")
+	leaf, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	tmpl := &x509.Certificate{
+		Subject:      pkix.Name{CommonName: host, SerialNumber: "3", OrganizationalUnit: []string{"collector"}},
+		SerialNumber: big.NewInt(3), NotBefore: start, NotAfter: start.Add(7 * 24 * time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, issuer.Cert, leaf.Public(), issuer.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := mtls.EncodeKeyPEM(leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred := telemetry.Credential{HostID: host, Generation: 3, CertPEM: mtls.EncodeCertPEM(&x509.Certificate{Raw: der}), IssuerPEM: mtls.EncodeCertPEM(issuer.Cert), ExpiresAt: tmpl.NotAfter}
+	data, err := json.Marshal(map[string]any{"Config": cfg, "RootPEM": mtls.EncodeCertPEM(root.Cert), "KeyPEM": key, "Credential": cred})
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := os.MkdirTemp(in.Dir, ".sylph-binding-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(private, "binding")
+	old := filepath.Join(in.Dir, "binding")
+	for _, path := range []string{old, next} {
+		keys := filepath.Join(path, "keys")
+		if err := os.MkdirAll(filepath.Join(keys, "v-generation"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(keys, "current"), []byte("v-generation"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(next, "keys", "v-generation", "bundle.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeEnv(next, in.Role, in.Env); err != nil {
+		t.Fatal(err)
+	}
+	if installedTrust(in) == nil {
+		t.Fatal("old credential already removed")
+	}
+	u := &ui.UI{Out: io.Discard}
+	o := collectorOptions{rebind: true, discard: true, host: host, retry: filepath.Base(private), url: cfg.URL, pin: pin}
+	in.Env.Set("SYLPH_COLLECTOR_LOGS", "true")
+	if err := selectBinding(u, old, private, true, in.Env, &o); err != nil {
+		t.Fatal(err)
+	}
+	if in.Env.Get("SYLPH_COLLECTOR_LOGS") != "false" {
+		t.Fatal("retry restored logs")
+	}
+	if err := activateBinding(u, in.Dir, private, true, func() error { return installedTrust(in) }); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"SYLPH_MONITOR_URL", "SYLPH_MONITOR_SERVER_NAME", "SYLPH_CA_FINGERPRINT", "SYLPH_COLLECTOR_HOST_ID"} {
+		edited := in.Env.Clone()
+		edited.Set(key, "changed")
+		if err := selectBinding(u, old, "", true, edited, &collectorOptions{}); err == nil {
+			t.Fatalf("reused edited %s", key)
+		}
+	}
+}
+
+func TestMonitoringInstallAppOwnership(t *testing.T) {
+	for _, name := range []string{"node", "panel", "monitor"} {
+		t.Run(name, func(t *testing.T) {
+			in := reviewRole(t, name)
+			certs := filepath.Join(in.Dir, "certs")
+			if err := os.Mkdir(certs, 0700); err != nil {
+				t.Fatal(err)
+			}
+			paths := []string{filepath.Join(certs, "key.pem")}
+			uid := 65532
+			if name == "node" {
+				uid = 65533
+			}
+			if name == "panel" {
+				paths = append(paths, filepath.Join(in.Dir, "admins.json"))
+			}
+			for _, p := range paths {
+				if err := os.WriteFile(p, []byte("{}"), 0400); err != nil {
+					t.Fatal(err)
+				}
+				if os.Geteuid() == 0 {
+					if err := os.Chown(p, uid, 65532); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if os.Geteuid() == 0 {
+				if err := os.Chown(certs, uid, 65532); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := checkRoleInputs(in); err != nil {
+				t.Fatal(err)
+			}
+			if os.Geteuid() == 0 {
+				for _, p := range append(paths, filepath.Join(in.Dir, "compose.yml")) {
+					if err := os.Chown(p, 22222, 22222); err != nil {
+						t.Fatal(err)
+					}
+					if err := checkRoleInputs(in); err == nil {
+						t.Fatalf("unexpected owner accepted: %s", p)
+					}
+					if err := os.Chown(p, 0, 0); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestMonitoringInstallOverrideOnce(t *testing.T) {
+	in := reviewRole(t, "monitor")
+	override := "compose.override.yaml"
+	if err := os.WriteFile(filepath.Join(in.Dir, override), []byte("services: {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := prepareCompose(in.Dir, in.Dir, in.Role, in.Env); err != nil {
+			t.Fatal(err)
+		}
+		if got := in.Env.Get(keyComposeFile); got != "compose.yml:"+override {
+			t.Fatalf("repeated override: %s", got)
+		}
+	}
+}
+
+func TestMonitoringInstallBundleTrust(t *testing.T) {
+	in := reviewRole(t, "monitor")
+	b := newBundle(t, "monitor", "monitor")
+	path := filepath.Join(in.Dir, "monitor.sylph-certs")
+	data, err := b.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := loadBundle(path, in.Role, role.DefaultCoreName, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := loadBundle(path, in.Role, role.DefaultCoreName, time.Now()); err == nil {
+		t.Fatal("accepted writable certificate bundle")
 	}
 }

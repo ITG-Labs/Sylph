@@ -26,6 +26,9 @@ import (
 func extended(env *envfile.Env) bool { return env.Get("SYLPH_MONITOR_EXTENDED") == "true" }
 
 func installedTrust(in installed) error {
+	if in.Role.Name == "collector" {
+		return verifyBinding(filepath.Join(in.Dir, "binding"), in.Env)
+	}
 	if in.Role.Name == "monitor" && extended(in.Env) || in.Role.Name == "core" && in.Env.Get("SYLPH_WATCH_ENABLED") == "true" {
 		leaves, err := currentCerts(in.Dir, in.Role, role.DefaultCoreName, time.Now())
 		if err != nil {
@@ -119,26 +122,50 @@ func prepareCompose(dir, out string, r *role.Role, env *envfile.Env) error {
 func monitorData(dir string) string { return filepath.Join(dir, "data", "monitor") }
 func registryDir(dir string) string { return filepath.Join(monitorData(dir), "registry") }
 
-func changeRole(ctx context.Context, u *ui.UI, in installed, certs bool, apply func() error) (result error) {
+func runningServices(cs []compose.Container) []string {
+	var names []string
+	for _, c := range cs {
+		if (c.State == "running" || c.State == "restarting") && c.Service != "" && !slices.Contains(names, c.Service) {
+			names = append(names, c.Service)
+		}
+	}
+	return names
+}
+
+func resumeServices(ctx context.Context, dir string, services []string) error {
+	if len(services) == 0 {
+		return nil
+	}
+	args := []string{"compose", "up", "-d", "--no-deps", "--pull", "never", "--"}
+	_, err := compose.Exec(ctx, dir, append(args, services...)...)
+	return err
+}
+
+func changeRole(ctx context.Context, u *ui.UI, in installed, certs *bundle.Bundle, apply func() error) (result error) {
 	dir, r := in.Dir, in.Role
+	if err := checkRoleInputs(in); err != nil {
+		return err
+	}
+	if err := notInstalledElsewhere(ctx, r, dir); err != nil {
+		return err
+	}
 	previous := exists(filepath.Join(dir, ".env"))
 	var old *envfile.Env
-	var running bool
+	var running []string
 	if previous {
 		var err error
 		old, err = readEnv(dir)
 		if err != nil {
 			return err
 		}
+		if err := checkRoleInputs(installed{r, dir, old}); err != nil {
+			return err
+		}
 		cs, err := compose.Snapshot(ctx, dir)
 		if err != nil {
 			return err
 		}
-		for _, c := range cs {
-			if c.State == "running" || c.State == "restarting" {
-				running = true
-			}
-		}
+		running = runningServices(cs)
 	}
 	names := append(r.DeployFiles(), ".env")
 	switch r.Name {
@@ -148,23 +175,6 @@ func changeRole(ctx context.Context, u *ui.UI, in installed, certs bool, apply f
 		names = append(names, "admins.json")
 	case "node":
 		names = append(names, egressFile)
-	}
-	if certs {
-		if err := checkCertTree(filepath.Join(dir, "certs")); err != nil {
-			return err
-		}
-		for _, file := range bundle.Paths(r.Name) {
-			names = append(names, filepath.Join("certs", file))
-		}
-	}
-	for _, name := range names {
-		st, err := os.Lstat(filepath.Join(dir, name))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil || !st.Mode().IsRegular() {
-			return fmt.Errorf("недопустимый файл роли: %s", name)
-		}
 	}
 	saved := saveFiles(dir, names...)
 	for _, f := range saved {
@@ -176,46 +186,79 @@ func changeRole(ctx context.Context, u *ui.UI, in installed, certs bool, apply f
 		return err
 	}
 	var stopped, started bool
+	var exchanged certExchange
 	defer func() {
 		cleanup := context.WithoutCancel(ctx)
-		if result != nil {
-			if started {
-				if exists(filepath.Join(dir, "compose.yml")) && exists(filepath.Join(dir, ".env")) {
-					if previous {
-						_ = compose.Stop(cleanup, dir)
-					} else {
-						_, _ = compose.Exec(cleanup, dir, "compose", "down")
-					}
-				}
-				if err := restoreFiles(saved); err != nil {
-					result = errors.Join(result, err)
-					u.Fail("не удалось восстановить файлы роли")
-					return
-				}
-				if r.Admins && exists(filepath.Join(dir, "admins.json")) {
-					result = errors.Join(result, os.Chown(filepath.Join(dir, "admins.json"), panelUID, panelUID))
-				}
+		if result == nil {
+			if err := exchanged.finish(false); err != nil {
+				u.Warn(err.Error())
 			}
-			if running && (stopped || started) {
-				if err := compose.Up(compose.Offline(cleanup), dir); err != nil {
-					u.Fail("не удалось запустить прежнюю конфигурацию")
+			return
+		}
+		if started {
+			if exists(filepath.Join(dir, "compose.yml")) && exists(filepath.Join(dir, ".env")) {
+				if previous {
+					result = errors.Join(result, compose.Stop(cleanup, dir))
+				} else {
+					_, err := compose.Exec(cleanup, dir, "compose", "down")
 					result = errors.Join(result, err)
 				}
 			}
 		}
-		if result != nil {
-			result = errors.Join(result, refreshManifest(cleanup, "", ""))
+		certErr := exchanged.finish(true)
+		if certErr != nil {
+			u.Fail(certErr.Error())
+			result = errors.Join(result, certErr)
 		}
+		if started {
+			if err := restoreFiles(saved); err != nil {
+				result = errors.Join(result, err)
+				u.Fail("не удалось восстановить файлы роли")
+				return
+			}
+			if r.Admins && exists(filepath.Join(dir, "admins.json")) {
+				result = errors.Join(result, os.Chown(filepath.Join(dir, "admins.json"), panelUID, panelUID))
+			}
+		}
+		if certErr == nil && (stopped || started) {
+			if err := resumeServices(cleanup, dir, running); err != nil {
+				u.Fail("не удалось запустить прежнюю конфигурацию")
+				result = errors.Join(result, err)
+			}
+		}
+		result = errors.Join(result, refreshManifest(cleanup, "", ""))
 	}()
 	if previous && r.Name == "monitor" {
 		if err := prepareMonitorChange(ctx, u, installed{r, dir, old}, in.Env, &stopped); err != nil {
 			return err
 		}
-	} else if previous && certs {
+	} else if previous && certs != nil {
 		if err := compose.Stop(ctx, dir); err != nil {
 			return err
 		}
 		stopped = true
+	}
+	if !exists(dir) {
+		if err := os.Mkdir(dir, 0755); err != nil {
+			return err
+		}
+		if err := chownToSudoUser(dir); err != nil {
+			return err
+		}
+	}
+	if certs != nil {
+		if _, err := u.Step(ctx, "Сертификаты", func(context.Context, func(string)) (string, error) {
+			changed, err := exchanged.install(dir, certs)
+			if err != nil {
+				return "", err
+			}
+			if !changed {
+				return "без изменений", nil
+			}
+			return "записаны в certs/", nil
+		}); err != nil {
+			return shown(err)
+		}
 	}
 	started = true
 	if err := apply(); err != nil {

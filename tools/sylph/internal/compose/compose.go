@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ITG-Labs/sylph/tools/sylph/internal/envfile"
@@ -40,7 +41,63 @@ type Container struct {
 	RestartCount int
 }
 
+func CheckOwner(path string, st os.FileInfo, appUID int) error {
+	uid := int(st.Sys().(*syscall.Stat_t).Uid)
+	sudo, err := strconv.Atoi(os.Getenv("SUDO_UID"))
+	if uid != 0 && uid != os.Geteuid() && uid != appUID && (err != nil || uid != sudo) {
+		return fmt.Errorf("недоверенный владелец %s (uid %d)", path, uid)
+	}
+	if st.Mode().Perm()&0022 != 0 {
+		return fmt.Errorf("путь %s доступен для записи другим пользователям", path)
+	}
+	return nil
+}
+
+func CheckDir(dir string) error {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return fmt.Errorf("некорректный путь %s", dir)
+	}
+	for d := dir; d != "/"; d = filepath.Dir(d) {
+		st, err := os.Lstat(d)
+		if err != nil {
+			return err
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("нужен каталог без символических ссылок: %s", d)
+		}
+		if d != dir && st.Mode()&os.ModeSticky != 0 && st.Sys().(*syscall.Stat_t).Uid == 0 {
+			continue
+		}
+		if err := CheckOwner(d, st, -1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func CheckFile(path string) error {
+	if filepath.Clean(path) != path || strings.ContainsAny(path, "$\n\r") {
+		return fmt.Errorf("некорректный путь %s", path)
+	}
+	if err := CheckDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("нужен обычный файл: %s", path)
+	}
+	return CheckOwner(path, st, -1)
+}
+
 func RoleFiles(dir, role string, env *envfile.Env) []string {
+	if role != "monitor" && role != "collector" {
+		if value := env.Get("COMPOSE_FILE"); value != "" {
+			return strings.Split(value, ":")
+		}
+	}
 	files := []string{"compose.yml"}
 	if role == "collector" {
 		files = append(files, "host.yml")
@@ -53,45 +110,68 @@ func RoleFiles(dir, role string, env *envfile.Env) []string {
 		switch name {
 		case "", "compose.yml", "extended.yml", "host.yml":
 			continue
-		case "compose.override.yml":
+		case "compose.override.yaml", "compose.override.yml", "docker-compose.override.yaml", "docker-compose.override.yml":
 			override = true
 		}
 		files = append(files, name)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "compose.override.yml")); err == nil && !override {
-		files = append(files, "compose.override.yml")
+	if !override {
+		for _, file := range []string{"compose.override.yaml", "compose.override.yml", "docker-compose.override.yaml", "docker-compose.override.yml"} {
+			if _, err := os.Lstat(filepath.Join(dir, file)); !errors.Is(err, os.ErrNotExist) {
+				files = append(files, file)
+				break
+			}
+		}
 	}
 	return files
 }
 
-func implicitFiles(dir string) []string {
+func FilePath(dir, name string) string {
+	if filepath.IsAbs(name) {
+		return name
+	}
+	return dir + "/" + strings.TrimPrefix(name, "./")
+}
+
+func implicitFiles(dir string) (Files, error) {
+	f := Files{ProjectDir: dir, EnvFile: filepath.Join(dir, ".env")}
+	for _, name := range []string{f.EnvFile, filepath.Join(dir, "compose.yml")} {
+		if err := CheckFile(name); err != nil {
+			return Files{}, err
+		}
+	}
 	base, err := os.ReadFile(filepath.Join(dir, "compose.yml"))
 	if err != nil {
-		return nil
+		return Files{}, err
 	}
-	first, _, _ := strings.Cut(string(base), "\n")
-	name := strings.TrimPrefix(strings.TrimSpace(first), "name: sylph-")
-	if name != "monitor" && name != "collector" {
-		return nil
+	var name string
+	for line := range strings.SplitSeq(string(base), "\n") {
+		if n, ok := strings.CutPrefix(strings.TrimSpace(line), "name: sylph-"); ok {
+			name = strings.TrimSpace(n)
+			break
+		}
 	}
-	data, err := os.ReadFile(filepath.Join(dir, ".env"))
+	data, err := os.ReadFile(f.EnvFile)
 	if err != nil {
-		return nil
+		return Files{}, err
 	}
 	env, err := envfile.Parse(data)
 	if err != nil {
-		return nil
+		return Files{}, err
 	}
-	return RoleFiles(dir, name, env)
+	for _, file := range RoleFiles(dir, name, env) {
+		f.Files = append(f.Files, FilePath(dir, file))
+	}
+	return f, f.check()
 }
 
-func docker(ctx context.Context, dir string, args ...string) *exec.Cmd {
+func docker(ctx context.Context, dir string, args ...string) (*exec.Cmd, error) {
 	if dir != "" && len(args) > 1 && args[0] == "compose" && !strings.HasPrefix(args[1], "-") {
-		flags := []string{"compose"}
-		for _, file := range implicitFiles(dir) {
-			flags = append(flags, "-f", file)
+		f, err := implicitFiles(dir)
+		if err != nil {
+			return nil, err
 		}
-		args = append(flags, args[1:]...)
+		args = append(append([]string{"compose"}, f.flags()...), args[1:]...)
 	}
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Dir = dir
@@ -100,11 +180,18 @@ func docker(ctx context.Context, dir string, args ...string) *exec.Cmd {
 			cmd.Env = append(cmd.Env, s)
 		}
 	}
-	return cmd
+	if args[0] == "compose" && dir == "" {
+		cmd.Dir = "/"
+		cmd.Env = append(cmd.Env, "COMPOSE_DISABLE_ENV_FILE=1")
+	}
+	return cmd, nil
 }
 
 var Exec = func(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := docker(ctx, dir, args...)
+	cmd, err := docker(ctx, dir, args...)
+	if err != nil {
+		return nil, err
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -255,6 +342,21 @@ type Files struct {
 	Files      []string
 }
 
+func (f Files) check() error {
+	if err := CheckDir(f.ProjectDir); err != nil {
+		return err
+	}
+	if err := CheckFile(f.EnvFile); err != nil {
+		return err
+	}
+	for _, file := range f.Files {
+		if err := CheckFile(file); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (f Files) flags() []string {
 	args := []string{"--project-directory", f.ProjectDir, "--env-file", f.EnvFile}
 	for _, file := range f.Files {
@@ -264,7 +366,10 @@ func (f Files) flags() []string {
 }
 
 var ExecCombined = func(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := docker(ctx, dir, args...)
+	cmd, err := docker(ctx, dir, args...)
+	if err != nil {
+		return nil, err
+	}
 	return cmd.CombinedOutput()
 }
 
@@ -275,6 +380,9 @@ func Offline(ctx context.Context) context.Context { return context.WithValue(ctx
 func offline(ctx context.Context) bool { return ctx.Value(offlineKey{}) == true }
 
 func PullFiles(ctx context.Context, f Files) error {
+	if err := f.check(); err != nil {
+		return err
+	}
 	if offline(ctx) {
 		return localImages(ctx, f.ProjectDir, f.flags())
 	}
@@ -283,6 +391,9 @@ func PullFiles(ctx context.Context, f Files) error {
 }
 
 func Plan(ctx context.Context, f Files) ([]Service, error) {
+	if err := f.check(); err != nil {
+		return nil, err
+	}
 	out, err := Exec(ctx, f.ProjectDir, append(append([]string{"compose"}, f.flags()...), "config", "--format", "json")...)
 	if err != nil {
 		return nil, err
@@ -294,6 +405,9 @@ func Plan(ctx context.Context, f Files) ([]Service, error) {
 	args := append(append([]string{"compose", "--progress", "json"}, f.flags()...), "up", "-d", "--remove-orphans", "--dry-run")
 	if offline(ctx) {
 		args = append(args, "--pull", "never")
+	}
+	if err := f.check(); err != nil {
+		return nil, err
 	}
 	out, err = ExecCombined(ctx, f.ProjectDir, args...)
 	plan, perr := parsePlan(out, name, services)
