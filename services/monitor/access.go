@@ -282,6 +282,10 @@ func (api *API) registerRoute(mux *http.ServeMux, pattern, role string, handler 
 			writeAPIError(w, 429, "")
 			return
 		}
+		if enrollmentRoutes[pattern].action == "request" && !api.adminLimits.allow(api.reg.now, "request_audit", 120) {
+			writeAPIError(w, 429, "")
+			return
+		}
 		if role == enrollment && !api.adminLimits.allow(api.reg.now, "bootstrap", 2048) {
 			writeAPIError(w, 429, "")
 			return

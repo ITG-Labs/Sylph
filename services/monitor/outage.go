@@ -39,53 +39,59 @@ type pendingAlert struct {
 }
 
 func (rt *Runtime) baseline(ctx context.Context, s *session) error {
-	base := emergency{states: map[string]sourceState{}, muted: map[incidentKey]int64{}}
+	var base emergency
 	err := s.engine.write(ctx, func(tx *sql.Tx) error {
-		all, err := readRules(ctx, tx)
-		if err != nil {
-			return err
-		}
-		base.certificate = all["certificate"]
-		rows, err := tx.QueryContext(ctx, `SELECT source,at,complete,data FROM incident_snapshots
-			WHERE source IN ('core','core-link','registry') OR source GLOB 'probe:*'`)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var source string
-			st := newSourceState()
-			var raw []byte
-			if err := rows.Scan(&source, &st.at, &st.complete, &raw); err != nil {
-				return err
-			}
-			if err := json.Unmarshal(raw, &st); err != nil || st.Tracker == nil {
-				return errInvalidData
-			}
-			base.states[source] = st
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		rows, err = tx.QueryContext(ctx, `SELECT source,object,rule,muted_until FROM incidents WHERE closed_at IS NULL AND muted_until>0`)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var key incidentKey
-			var until int64
-			if err := rows.Scan(&key.source, &key.object, &key.rule, &until); err != nil {
-				return err
-			}
-			base.muted[key] = until
-		}
-		return rows.Err()
+		return base.load(ctx, tx)
 	})
 	if err == nil {
 		rt.outage = base
 	}
 	return err
+}
+
+func (base *emergency) load(ctx context.Context, tx *sql.Tx) error {
+	base.states = map[string]sourceState{}
+	base.muted = map[incidentKey]int64{}
+	all, err := readRules(ctx, tx)
+	if err != nil {
+		return err
+	}
+	base.certificate = all["certificate"]
+	rows, err := tx.QueryContext(ctx, `SELECT source,at,complete,data FROM incident_snapshots
+			WHERE source IN ('core','core-link','registry') OR source GLOB 'probe:*'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var source string
+		st := newSourceState()
+		var raw []byte
+		if err := rows.Scan(&source, &st.at, &st.complete, &raw); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(raw, &st); err != nil || st.Tracker == nil {
+			return errInvalidData
+		}
+		base.states[source] = st
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT source,object,rule,muted_until FROM incidents WHERE closed_at IS NULL AND muted_until>0`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key incidentKey
+		var until int64
+		if err := rows.Scan(&key.source, &key.object, &key.rule, &until); err != nil {
+			return err
+		}
+		base.muted[key] = until
+	}
+	return rows.Err()
 }
 
 func (rt *Runtime) fail(cause error) {
@@ -287,8 +293,13 @@ func (rt *Runtime) reconcile(ctx context.Context, s *session) error {
 		o.queue[0] = nil
 		o.queue = o.queue[1:]
 	}
+	list, err := s.runner.List(ctx)
+	if err != nil {
+		return err
+	}
+	var base emergency
 	now := rt.now().UTC()
-	err := s.engine.write(ctx, func(tx *sql.Tx) error {
+	err = s.engine.write(ctx, func(tx *sql.Tx) error {
 		if err := s.engine.observeTx(ctx, tx, Snapshot{Source: "registry", At: now, Complete: true}, false); err != nil {
 			return err
 		}
@@ -296,17 +307,23 @@ func (rt *Runtime) reconcile(ctx context.Context, s *session) error {
 		if o.lost > 0 {
 			outcome = "lost"
 		}
-		_, err := tx.ExecContext(ctx, insertAudit, now.Unix(), "monitor", "history_gap", "", outcome)
-		return err
+		if _, err := tx.ExecContext(ctx, insertAudit, now.Unix(), "monitor", "history_gap", "", outcome); err != nil {
+			return err
+		}
+		return base.load(ctx, tx)
 	})
 	if err != nil {
 		return err
 	}
+	s.runner.mu.Lock()
+	s.runner.installLocked(list)
+	s.runner.mu.Unlock()
 	rt.live.mu.Lock()
 	rt.live.gap = now
 	rt.live.lost += o.lost
 	rt.live.mu.Unlock()
 	rt.log.Info("registry_recovered", "lost", o.lost)
+	rt.outage = base
 	return nil
 }
 
@@ -342,6 +359,7 @@ func (rt *Runtime) checkRegistry(ctx context.Context) {
 		return
 	}
 	s.stopRunner()
+	defer s.startRunner(ctx, rt)
 	rt.delivery.Lock()
 	defer rt.delivery.Unlock()
 	rt.guard.Lock()
@@ -351,13 +369,6 @@ func (rt *Runtime) checkRegistry(ctx context.Context) {
 	if err := rt.reconcile(replay, s); err != nil {
 		return
 	}
-	if err := s.runner.reload(replay); err != nil {
-		return
-	}
-	if err := rt.baseline(replay, s); err != nil {
-		return
-	}
-	s.startRunner(ctx, rt)
 	s.api.offline.Store(false)
 	rt.requestRefresh()
 }

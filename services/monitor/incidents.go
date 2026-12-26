@@ -150,9 +150,29 @@ func (e *Engine) Cursor(ctx context.Context, source string) (int64, error) {
 	return cursor, err
 }
 
-func (e *Engine) apply(ctx context.Context, tx *sql.Tx, st *sourceState, s Snapshot, silent bool, absent map[string]string) error {
+func (s Snapshot) validate() (map[string]bool, error) {
 	if !validText(s.Source, 256) || s.At.IsZero() {
-		return errInvalidData
+		return nil, errInvalidData
+	}
+	if !s.Complete {
+		return nil, nil
+	}
+	t := Tracker{strict: true}
+	keys := make(map[string]bool, len(s.Problems))
+	for _, p := range s.Problems {
+		key := t.key(p)
+		if p.Key == "" || strings.ContainsRune(p.Category, 0) || p.Level < 1 || p.DelaySec < 0 || p.DelaySec > 365*86400 || keys[key] {
+			return nil, errInvalidData
+		}
+		keys[key] = true
+	}
+	return keys, nil
+}
+
+func (e *Engine) apply(ctx context.Context, tx *sql.Tx, st *sourceState, s Snapshot, silent bool, absent map[string]string) error {
+	keys, err := s.validate()
+	if err != nil {
+		return err
 	}
 	t := st.Tracker
 	gap := e.interval + e.interval/2
@@ -172,14 +192,6 @@ func (e *Engine) apply(ctx context.Context, tx *sql.Tx, st *sourceState, s Snaps
 	}
 	if s.Complete {
 		st.LastComplete = s.At.UTC()
-		keys := map[string]bool{}
-		for _, p := range s.Problems {
-			key := t.key(p)
-			if p.Key == "" || strings.ContainsRune(p.Category, 0) || p.Level < 1 || p.DelaySec < 0 || p.DelaySec > 365*86400 || keys[key] {
-				return errInvalidData
-			}
-			keys[key] = true
-		}
 		alerts := t.Step(s.At.UTC(), s.Problems)
 		for key, item := range t.entries {
 			if !keys[key] && item.SentLevel == 0 {

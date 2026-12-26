@@ -127,6 +127,90 @@ func TestAdminContracts(t *testing.T) {
 	}
 }
 
+func TestAdminContractsAgentBinding(t *testing.T) {
+	f := setupEnrollment(t)
+	ctx := t.Context()
+	runner := NewRunner(NewEngine(f.api.reg, nil, Config{}), nil)
+	live := &liveStatus{}
+	f.api.enableAdmin(runner.engine, runner, live)
+	cert, id := f.enroll(t, "")
+	f.api.SetSink(ingestWriter(func(context.Context, Identity, telemetry.Batch) error { return nil }))
+	batch := testMetrics(f.now)
+	container := &batch.Events[1]
+	container.ID, container.Container = "agent", "prod.agent.1"
+	container.Fields["service"], container.Fields["image"] = "agent", "sylph/agent:v1"
+	f.sendBatch(t, cert, batch, 200)
+	p, err := runner.Create(ctx, "operator", sampleProbe())
+	recoveryOK(t, err)
+	recoveryOK(t, runner.Reconcile(ctx, p.observe(Result{At: f.now, Status: "up"}), nil))
+	f.adminCall(t, "PATCH", "hosts/"+id.HostID, `{"role":"agent","cn":"edge-01","confirmed":true,"check_id":"`+p.ID+`"}`, 200)
+	for i, path := range []string{"services", "services?host_id=" + id.HostID} {
+		if i == 1 {
+			live.observeCore(f.now, &State{Problems: []Problem{}, Services: []Service{{Role: "panel", CertCN: "panel"}}}, nil)
+		}
+		var page struct {
+			Items []struct {
+				Role                                  string
+				CN                                    string `json:"cert_cn"`
+				Host                                  string `json:"host_id"`
+				Check                                 string `json:"check_id"`
+				Process, Heartbeat, Request, External observation
+			}
+		}
+		body := f.adminCall(t, "GET", path, "", 200)
+		recoveryOK(t, json.Unmarshal([]byte(body), &page))
+		if len(page.Items) != 1 {
+			t.Fatalf("missing confirmed agent: %s", body)
+		}
+		row := page.Items[0]
+		if row.Role != "agent" || row.CN != "edge-01" || row.Host != id.HostID || row.Check != p.ID {
+			t.Fatal(body)
+		}
+		if row.Process.Status != "running" || row.Process.Source != "docker" || row.Process.At == nil || !row.Process.At.Equal(f.now) {
+			t.Fatal("current process", body)
+		}
+		if row.Heartbeat.Status != "unknown" || row.Heartbeat.At != nil || row.Heartbeat.Reason != "no_heartbeat" || row.Request.Status != "unknown" {
+			t.Fatal("unexpected Core signal", body)
+		}
+		if row.External.Status != "up" || row.External.Source != "probe" || row.External.At == nil || !row.External.At.Equal(f.now) {
+			t.Fatal("external check", body)
+		}
+	}
+}
+
+func TestAdminContractsRequestAuditBudget(t *testing.T) {
+	f := setupEnrollment(t)
+	e := NewEngine(f.api.reg, nil, Config{})
+	f.api.enableAdmin(e, NewRunner(e, nil), &liveStatus{})
+	cert, id := f.enroll(t, "")
+	inv := f.invite(t, "")
+	f.now = f.now.Add(time.Minute)
+	count := func() int {
+		t.Helper()
+		var n int
+		recoveryOK(t, f.api.reg.db.QueryRow(`SELECT count(*) FROM audit WHERE action='request' AND actor='operator'`).Scan(&n))
+		return n
+	}
+	for range 60 {
+		f.adminCall(t, "GET", "requests/"+inv.ID, "", 200)
+		f.adminCall(t, "GET", "requests/"+testHostID, "", 410)
+	}
+	for _, key := range []string{testHostID, inv.ID, id.HostID, "bad"} {
+		f.adminCall(t, "GET", "requests/"+key, "", 429)
+	}
+	if n := count(); n != 120 {
+		t.Fatal("request audit writes", n)
+	}
+	f.api.SetSink(ingestWriter(func(context.Context, Identity, telemetry.Batch) error { return nil }))
+	f.sendBatch(t, cert, testMetrics(f.now), 200)
+	f.adminCall(t, "PATCH", "hosts/"+id.HostID, `{"name":"edge"}`, 200)
+	f.now = f.now.Add(time.Minute)
+	f.adminCall(t, "GET", "requests/"+inv.ID, "", 200)
+	if n := count(); n != 121 {
+		t.Fatal("request audit after reset", n)
+	}
+}
+
 func TestAdminContractsRetention(t *testing.T) {
 	f := setupEnrollment(t)
 	rt := testRuntime(t, f, &runtimeMessages{})

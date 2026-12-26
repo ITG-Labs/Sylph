@@ -193,12 +193,16 @@ func (r *Runner) reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	r.installLocked(list)
+	return nil
+}
+
+func (r *Runner) installLocked(list []ProbeState) {
 	clear(r.current)
 	for _, s := range list {
 		r.current[s.ID] = s
 	}
 	r.warm = nil
-	return nil
 }
 
 func (r *Runner) Create(ctx context.Context, actor string, p Probe) (ProbeState, error) {
@@ -461,12 +465,18 @@ func (r *Runner) finish(ctx context.Context, s ProbeState, result Result) {
 }
 
 func (r *Runner) Run(ctx context.Context) error {
+	return r.run(ctx, true)
+}
+
+func (r *Runner) run(ctx context.Context, reload bool) error {
 	if !r.running.CompareAndSwap(false, true) {
 		return errBusy
 	}
 	defer r.running.Store(false)
-	if err := r.reload(ctx); err != nil {
-		return err
+	if reload {
+		if err := r.reload(ctx); err != nil {
+			return err
+		}
 	}
 	var writers sync.WaitGroup
 	if r.write != nil {

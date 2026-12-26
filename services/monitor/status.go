@@ -57,6 +57,11 @@ type liveStatus struct {
 func (l *liveStatus) observeCore(at time.Time, st *State, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if err == errInvalidData {
+		l.core.link = observed("unknown", "monitor", at, "invalid_data")
+		l.core.incomplete = true
+		return
+	}
 	if err != nil || st == nil {
 		l.core.link = observed("down", "monitor", at, "unreachable")
 		l.core.incomplete = true
@@ -255,12 +260,22 @@ func (a *administration) services(ctx context.Context, inv inventory, core coreV
 		return nil, err
 	}
 	var out []object
-	services := slices.Clone(core.state.Services)
-	if core.state.Core.Version != "" {
-		services = append(services, Service{Role: "core", CertCN: "core", Version: core.state.Core.Version, CertNotAfter: core.state.Core.CertNotAfter})
+	services := make(map[binding]Service, len(inv.bindings)+len(core.state.Services))
+	for b := range inv.bindings {
+		services[b] = Service{Role: b.Role, CertCN: b.CN}
 	}
-	for _, s := range services {
-		host := inv.bindings[binding{s.Role, s.CertCN}]
+	for _, s := range core.state.Services {
+		services[binding{s.Role, s.CertCN}] = s
+	}
+	if core.state.Core.Version != "" {
+		b := binding{"core", "core"}
+		s := services[b]
+		s.Role, s.CertCN = b.Role, b.CN
+		s.Version, s.CertNotAfter = core.state.Core.Version, core.state.Core.CertNotAfter
+		services[b] = s
+	}
+	for b, s := range services {
+		host := inv.bindings[b]
 		if filter != "" && filter != host {
 			continue
 		}
@@ -288,6 +303,7 @@ func (a *administration) services(ctx context.Context, inv inventory, core coreV
 		}
 		out = append(out, item)
 	}
+	slices.SortFunc(out, func(a, b object) int { return strings.Compare(a["id"].(string), b["id"].(string)) })
 	return out, nil
 }
 

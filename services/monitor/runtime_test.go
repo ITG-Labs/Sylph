@@ -224,6 +224,226 @@ func TestRegistryOutageReadOnly(t *testing.T) {
 	}
 }
 
+const brokenBaseline = `INSERT INTO incident_snapshots VALUES('probe:broken',1,1,0,x'00')`
+
+func TestRegistryOutageFailedRecovery(t *testing.T) {
+	for _, stage := range []string{"reconcile", "reload", "baseline"} {
+		t.Run(stage, func(t *testing.T) {
+			f := setupEnrollment(t)
+			ctx := t.Context()
+			rt := testRuntime(t, f, &runtimeMessages{})
+			rt.now = func() time.Time { return f.now.Add(-time.Second) }
+			s, err := rt.attach(ctx, f.api)
+			recoveryOK(t, err)
+			p, err := s.runner.Create(ctx, "admin", sampleProbe())
+			recoveryOK(t, err)
+			started := make(chan struct{})
+			resumed := make(chan ProbeObservation, 1)
+			s.runner.lookup = func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+				select {
+				case <-started:
+					return nil, errors.New("unavailable")
+				default:
+					close(started)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+			}
+			warm := s.runner.OnWarm
+			s.runner.OnWarm = func(o ProbeObservation, err error) {
+				warm(o, err)
+				resumed <- o
+			}
+			s.startRunner(ctx, rt)
+			defer s.stopRunner()
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("initial probe did not start")
+			}
+			rt.fail(errors.New("offline"))
+			reg := f.api.reg
+			registryExec(t, reg, `DELETE FROM probes`)
+			switch stage {
+			case "reconcile":
+				registryExec(t, reg, `CREATE TEMP TRIGGER fail_gap BEFORE INSERT ON audit WHEN NEW.action='history_gap' BEGIN SELECT RAISE(ABORT,'offline'); END`)
+			case "reload":
+				registryExec(t, reg, `INSERT INTO probes VALUES('broken',x'00')`)
+			case "baseline":
+				registryExec(t, reg, brokenBaseline)
+			}
+			previous := s.done
+			rt.checkRegistry(ctx)
+			if !s.api.offline.Load() || !rt.outage.active || s.stop == nil || previous == s.done {
+				t.Fatal("failed recovery did not restart warm runner")
+			}
+			select {
+			case o := <-resumed:
+				if o.ID != p.ID || o.Result.Status != "down" {
+					t.Fatal(o)
+				}
+			case <-s.done:
+				t.Fatal("warm runner exited")
+			case <-time.After(3 * time.Second):
+				t.Fatal("last verified schedule did not execute")
+			}
+			switch stage {
+			case "reconcile":
+				registryExec(t, reg, `DROP TRIGGER fail_gap`)
+			case "reload":
+				registryExec(t, reg, `DELETE FROM probes`)
+			case "baseline":
+				registryExec(t, reg, `DELETE FROM incident_snapshots WHERE source='probe:broken'`)
+			}
+			rt.checkRegistry(ctx)
+			s.stopRunner()
+			if s.api.offline.Load() || len(s.runner.current) != 0 {
+				t.Fatal("successful recovery did not install fresh schedule")
+			}
+			var gaps int
+			recoveryOK(t, reg.db.QueryRow(`SELECT count(*) FROM audit WHERE action='history_gap'`).Scan(&gaps))
+			if gaps != 1 {
+				t.Fatal("recovery audit count", gaps)
+			}
+		})
+	}
+}
+
+func TestRegistryOutageInvalidCore(t *testing.T) {
+	t.Run("nil", func(t *testing.T) {
+		f := setupEnrollment(t)
+		ctx := t.Context()
+		msg := &runtimeMessages{}
+		rt := testRuntime(t, f, msg)
+		rt.now = func() time.Time { return f.now }
+		s, err := rt.attach(ctx, f.api)
+		recoveryOK(t, err)
+		rt.fail(errors.New("offline"))
+		for range 5 {
+			f.now = f.now.Add(30 * time.Second)
+			rt.recordCore(ctx, f.now, nil, nil)
+		}
+		rt.deliver(ctx)
+		if got := msg.take(); len(got) != 2 || !strings.Contains(got[0].text, "SQLite") || !strings.Contains(got[1].text, "SQLite") {
+			t.Error("invalid responses triggered a link warning", got)
+		}
+		rt.checkRegistry(ctx)
+		defer s.stopRunner()
+		if s.api.offline.Load() || rt.live.lost != 5 || incidentCount(t, s.engine, "source='core-link'") != 0 {
+			t.Fatal("invalid responses replayed as link failures", rt.live.lost)
+		}
+	})
+	p := Problem{Key: "phantom", Level: 2, Text: "phantom"}
+	for name, problems := range map[string][]Problem{
+		"duplicate": {p, p},
+		"level":     {p, {Key: "bad", Level: 0}},
+		"delay":     {p, {Key: "bad", Level: 1, DelaySec: -1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setupEnrollment(t)
+			ctx := t.Context()
+			msg := &runtimeMessages{}
+			rt := testRuntime(t, f, msg)
+			rt.now = func() time.Time { return f.now }
+			s, err := rt.attach(ctx, f.api)
+			recoveryOK(t, err)
+			valid := stateWith(Problem{Key: "existing", Level: 1, Text: "existing"})
+			rt.recordCore(ctx, f.now, valid, nil)
+			for range 5 {
+				f.now = f.now.Add(30 * time.Second)
+				rt.recordCore(ctx, f.now, nil, errors.New("timeout"))
+			}
+			rt.deliver(ctx)
+			if len(msg.take()) != 4 {
+				t.Fatal("expected open Core and link alarms for both chats")
+			}
+			rt.fail(errors.New("offline"))
+			f.now = f.now.Add(30 * time.Second)
+			rt.recordCore(ctx, f.now, stateWith(problems...), nil)
+			rt.deliver(ctx)
+			if got := msg.take(); len(got) != 2 || !strings.Contains(got[0].text, "SQLite") || !strings.Contains(got[1].text, "SQLite") {
+				t.Errorf("phantom transitions: %v", got)
+			}
+			if v := rt.live.view(f.now, rt.cfg.Interval); !v.incomplete || v.state != valid {
+				t.Error("invalid sample replaced the last verified Core view")
+			}
+			f.now = f.now.Add(30 * time.Second)
+			rt.recordCore(ctx, f.now, valid, nil)
+			rt.deliver(ctx)
+			if got := msg.take(); len(got) != 2 || !strings.Contains(got[0].text, "Починилось") || !strings.Contains(got[1].text, "Починилось") {
+				t.Error("expected only link recovery", got)
+			}
+			rt.checkRegistry(ctx)
+			defer s.stopRunner()
+			if s.api.offline.Load() || len(rt.outage.queue) != 0 || rt.live.lost != 1 {
+				t.Fatalf("replay blocked or loss unrecorded: offline=%t queued=%d lost=%d", s.api.offline.Load(), len(rt.outage.queue), rt.live.lost)
+			}
+			if incidentCount(t, s.engine, "source='core'") != 1 || incidentCount(t, s.engine, "object='existing' AND closed_at IS NULL") != 1 ||
+				incidentCount(t, s.engine, "source='core-link' AND closed_at IS NOT NULL") != 1 {
+				t.Fatal("invalid snapshot changed durable incidents")
+			}
+			if body := f.adminCall(t, "GET", "audit", "", 200); !strings.Contains(body, `"outcome":"lost"`) {
+				t.Fatal(body)
+			}
+		})
+	}
+}
+
+func TestRegistryOutageCoreCommit(t *testing.T) {
+	for _, source := range []string{"core", "core-link"} {
+		t.Run(source, func(t *testing.T) {
+			f := setupEnrollment(t)
+			ctx := t.Context()
+			msg := &runtimeMessages{}
+			rt := testRuntime(t, f, msg)
+			rt.now = func() time.Time { return f.now }
+			s, err := rt.attach(ctx, f.api)
+			recoveryOK(t, err)
+			var cause error
+			st := stateWith(Problem{Key: "db", Text: "database down", Level: 2})
+			step := func() {
+				f.now = f.now.Add(30 * time.Second)
+				rt.recordCore(ctx, f.now, st, cause)
+			}
+			if source == "core-link" {
+				st, cause = nil, errors.New("timeout")
+				for range 4 {
+					step()
+				}
+			}
+			reg := f.api.reg
+			registryExec(t, reg, brokenBaseline)
+			step()
+			if incidentCount(t, s.engine, "source='"+source+"' AND closed_at IS NULL") != 1 {
+				t.Fatal("transition did not commit")
+			}
+			path := filepath.Join(reg.dir, registryFile)
+			recoveryOK(t, os.Rename(path, path+".offline"))
+			rt.checkRegistry(ctx)
+			f.now = f.now.Add(10 * time.Second)
+			rt.recordCore(ctx, f.now, st, cause)
+			rt.deliver(ctx)
+			if got := msg.take(); len(got) != 2 || !strings.Contains(got[0].text, "SQLite") || !strings.Contains(got[1].text, "SQLite") {
+				t.Fatal("duplicate committed warning during outage", got)
+			}
+			recoveryOK(t, os.Rename(path+".offline", path))
+			registryExec(t, reg, `DELETE FROM incident_snapshots WHERE source='probe:broken'`)
+			rt.checkRegistry(ctx)
+			defer s.stopRunner()
+			rt.deliver(ctx)
+			counts := map[int64]int{}
+			for _, m := range msg.take() {
+				if !strings.Contains(m.text, "SQLite") {
+					counts[m.chat]++
+				}
+			}
+			if s.api.offline.Load() || counts[11] != 1 || counts[22] != 1 {
+				t.Fatal("pending durable warnings", counts)
+			}
+		})
+	}
+}
+
 func TestRegistryOutageProbeCommit(t *testing.T) {
 	for _, next := range []string{"down", "up"} {
 		t.Run(next, func(t *testing.T) {

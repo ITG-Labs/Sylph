@@ -201,9 +201,6 @@ func (rt *Runtime) attach(ctx context.Context, api *API) (*session, error) {
 		defer rt.guard.Unlock()
 		rt.remember(o.Snapshot, &o, nil)
 	}
-	if err := s.runner.reload(ctx); err != nil {
-		return nil, err
-	}
 	if err := rt.live.loadCore(ctx, api.reg); err != nil {
 		return nil, err
 	}
@@ -211,9 +208,13 @@ func (rt *Runtime) attach(ctx context.Context, api *API) (*session, error) {
 		if err := rt.reconcile(ctx, s); err != nil {
 			return nil, err
 		}
-	}
-	if err := rt.baseline(ctx, s); err != nil {
-		return nil, err
+	} else {
+		if err := s.runner.reload(ctx); err != nil {
+			return nil, err
+		}
+		if err := rt.baseline(ctx, s); err != nil {
+			return nil, err
+		}
 	}
 	rt.live.local = map[string]time.Time{"monitor-server": api.server.Leaf.NotAfter, "collector-ca": api.collectorCA.NotAfter}
 	api.SetSink(v)
@@ -235,7 +236,7 @@ func (s *session) startRunner(ctx context.Context, rt *Runtime) {
 	s.stop, s.done = cancel, make(chan struct{})
 	go func() {
 		defer close(s.done)
-		if err := s.runner.Run(run); err != nil && run.Err() == nil {
+		if err := s.runner.run(run, false); err != nil && run.Err() == nil {
 			rt.fail(err)
 		}
 	}()
@@ -296,22 +297,33 @@ func (rt *Runtime) recordCore(ctx context.Context, at time.Time, st *State, caus
 	if st == nil && cause == nil {
 		cause = errInvalidData
 	}
-	rt.live.observeCore(at, st, cause)
+	link, core := coreSnapshots(at, st, cause)
+	_, validationErr := core.validate()
+	invalid := validationErr != nil || errors.Is(cause, errInvalidData)
+	if invalid {
+		link = Snapshot{Source: "core-link", At: at}
+		core = Snapshot{Source: "core", At: at}
+		st, cause = nil, errInvalidData
+		rt.log.Warn("invalid_core_snapshot")
+	}
 	rt.guard.Lock()
 	defer rt.guard.Unlock()
+	rt.live.observeCore(at, st, cause)
 	s := rt.current.Load()
 	if s != nil && !rt.outage.active {
-		if err := s.engine.ObserveCore(ctx, at, st, cause); err == nil {
-			_ = rt.baseline(ctx, s)
+		err := s.engine.observeCorePair(ctx, link, core, st, rt.outage.states)
+		if err == nil {
 			return
-		} else if errors.Is(err, errInvalidData) || ctx.Err() != nil {
+		}
+		if errors.Is(err, errInvalidData) || ctx.Err() != nil {
 			rt.log.Warn("core_observation_failed")
 			return
-		} else {
-			rt.beginFailure(s)
 		}
+		rt.beginFailure(s)
 	}
-	link, core := coreSnapshots(at, st, cause)
+	if invalid {
+		rt.outage.lost++
+	}
 	rt.remember(link, nil, nil)
 	if s != nil {
 		rt.remember(core, nil, st)

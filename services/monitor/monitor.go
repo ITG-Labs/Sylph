@@ -103,12 +103,29 @@ func (e *Engine) ObserveCore(ctx context.Context, at time.Time, st *State, cause
 		return errInvalidData
 	}
 	link, core := coreSnapshots(at, st, cause)
-	return e.write(ctx, func(tx *sql.Tx) error {
+	return e.observeCorePair(ctx, link, core, st, nil)
+}
+
+func (e *Engine) observeCorePair(ctx context.Context, link, core Snapshot, st *State, baseline map[string]sourceState) error {
+	var linkState, coreState sourceState
+	err := e.write(ctx, func(tx *sql.Tx) error {
 		if err := e.observeTx(ctx, tx, link, false); err != nil {
 			return err
 		}
-		return e.observeCoreTx(ctx, tx, core, false, st)
+		if err := e.observeCoreTx(ctx, tx, core, false, st); err != nil || baseline == nil {
+			return err
+		}
+		var err error
+		if linkState, err = loadSource(ctx, tx, link.Source); err != nil {
+			return err
+		}
+		coreState, err = loadSource(ctx, tx, core.Source)
+		return err
 	})
+	if err == nil && baseline != nil {
+		baseline[link.Source], baseline[core.Source] = linkState, coreState
+	}
+	return err
 }
 
 func coreSnapshots(at time.Time, st *State, cause error) (Snapshot, Snapshot) {
