@@ -88,7 +88,7 @@ it("returns from login with the seeded flag and only non-secret filters, preserv
 
 it("opens independently of Core with cached active jobs, preserves filters through links and back", async () => {
   const { calls, router } = setup("/monitor?range=6h&resource=ram", true, url =>
-    url.pathname.endsWith("/hosts") ? list([host]) : undefined)
+    url.pathname.endsWith("/hosts") ? list([host]) : url.pathname.endsWith(`/hosts/${id}`) ? Response.json(host) : undefined)
   const link = await screen.findByRole("link", { name: /Омск/ })
   expect(link.textContent).toContain("0%")
   expect(link.getAttribute("href")).toBe(`/monitor/servers/${id}?range=6h&resource=ram`)
@@ -188,6 +188,7 @@ it("keeps local auth, navigation and independently loaded data when overview fai
 })
 
 function live(url: URL) {
+  if (url.pathname.endsWith(`/hosts/${id}`)) return Response.json(host)
   if (url.pathname.endsWith("/overview")) return Response.json({ ...overview, checks: 1 })
   if (url.pathname.endsWith("/hosts")) return list([host])
   if (url.pathname.endsWith("/checks")) return list([
@@ -225,7 +226,7 @@ it("marks offline polling paused after success, withholds current readings and n
 
 it.each([`servers/${id}`, "checks"])("marks the same stale source on the linked %s screen", async path => {
   let failing = false
-  setup(`/monitor/${path}`, true, url => failing && /\/(hosts|checks)$/.test(url.pathname)
+  setup(`/monitor/${path}`, true, url => failing && (url.pathname.endsWith(`/hosts/${id}`) || url.pathname.endsWith("/checks"))
     ? Response.json({ code: "service_unavailable" }, { status: 503 }) : live(url))
   const name = path === "checks" ? "Сайт" : "Омск"
   await screen.findByText(name)

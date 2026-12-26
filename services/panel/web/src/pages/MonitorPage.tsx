@@ -5,13 +5,17 @@ import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router"
 import { toast } from "sonner"
 import { PageHeader } from "@/components/layout/PageHeader"
 import { Overview } from "@/components/monitor/Overview"
-import { Alerts, CheckList, Containers, Hosts, Incidents, LogHosts, Services } from "@/components/monitor/Lists"
+import { Alerts, CheckList, Incidents, LogHosts } from "@/components/monitor/Lists"
+import { Servers } from "@/components/monitor/Servers"
+import { ContainerDetails } from "@/components/monitor/ContainerDetails"
+import { Services } from "@/components/monitor/Services"
 import { MonitorAlert, MonitorStatus, Pick, queryMessage, Segments } from "@/components/monitor/Shared"
 import { Button } from "@/components/ui/button"
 import { monitorSearch, moscow, periods, statusText, useMonitor, useMonitorFilters, useMonitorOnline, useVisible, type OverviewData } from "@/lib/monitor"
 import { useMe } from "@/lib/session"
 import { PlaceholderPage } from "./PlaceholderPage"
 import "@/components/monitor/monitor.css"
+import "@/components/monitor/infrastructure.css"
 
 const pages = { home: "Обзор", servers: "Серверы", services: "Сервисы", checks: "Проверки", incidents: "Инциденты", logs: "Журналы" }
 
@@ -92,10 +96,13 @@ function Monitor({ section }: { section: string }) {
       <MonitorAlert value={queryMessage(summary)}>
         <Routes>
           <Route index element={<Overview data={paused || summary.isError ? undefined : summary.data} />} />
-          <Route path="servers" element={<Hosts />} />
-          <Route path="servers/:id" element={<Hosts />} />
-          <Route path="servers/containers" element={<Containers />} />
-          <Route path="services/*" element={<Services />} />
+          <Route path="servers" element={<Servers />} />
+          <Route path="servers/:id" element={<Servers />} />
+          <Route path="servers/containers" element={<Servers />} />
+          <Route path="servers/:id/containers/:containerId" element={<ContainerDetails />} />
+          <Route path="services" element={<Services />} />
+          <Route path="services/:id" element={<Services />} />
+          <Route path="services/certificates" element={<Services />} />
           <Route path="checks" element={<CheckList />} />
           <Route path="incidents" element={<Incidents />} />
           <Route path="incidents/:id" element={<Incidents />} />

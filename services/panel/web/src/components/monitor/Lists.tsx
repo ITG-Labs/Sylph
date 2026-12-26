@@ -1,53 +1,8 @@
 import { useParams } from "react-router"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { qs } from "@/lib/api"
-import { currentItems, statusText, useMonitor, useMonitorFilters, useMonitorList, useMonitorOnline, type Check, type Host, type Incident, type Page } from "@/lib/monitor"
+import { currentItems, useMonitor, useMonitorFilters, useMonitorList, useMonitorOnline, type Check, type Host, type Incident, type Page } from "@/lib/monitor"
 import { Area, Availability, Empty, IncidentList, More, QueryStatus } from "./Shared"
-import { Traffic } from "./Traffic"
-
-export function Hosts() {
-  const { id } = useParams()
-  const { link } = useMonitorFilters()
-  const hosts = useMonitorList<Host>("hosts" + qs({ host_id: id }))
-  const stale = !currentItems(hosts, useMonitorOnline())
-  const rows = hosts.data?.items
-  return <>
-    <Area title="Серверы" action={<More to={link("servers/containers", { host_id: id ?? null })}>Контейнеры</More>}>
-      <QueryStatus query={hosts} />
-      {rows?.map(host => <div key={host.id} className="m-between">
-        <More to={id ? link("servers") : link(`servers/${host.id}`)}>{host.name}</More>
-        <span>Collector · {stale ? "Данные устарели" : statusText(host.collector.status)}</span>
-      </div>)}
-      {!rows?.length && hosts.data && <Empty>Серверы не найдены</Empty>}
-    </Area>
-    {id && rows?.length === 1 && <Traffic hosts={rows} stale={stale} />}
-  </>
-}
-
-export function Containers() {
-  const { params, link } = useMonitorFilters()
-  const containers = useMonitorList<{ id: string; host_id: string; fields: Record<string, string>; stale: boolean }>(
-    "containers" + qs({ host_id: params.get("host_id") }))
-  return <Area title="Контейнеры" action={<More to={link("servers")}>Все серверы</More>}>
-    <QueryStatus query={containers} />
-    {containers.data?.items.map(c => <div className="m-between" key={c.id}>
-      <More to={link(`servers/${c.host_id}`)}>{c.fields.name}</More>
-      <span>{c.stale ? "Данные устарели" : statusText(c.fields.state)}</span>
-    </div>)}
-    {containers.data && !containers.data.items.length && <Empty>Нет контейнеров</Empty>}
-  </Area>
-}
-
-export function Services() {
-  const services = useMonitorList<{ id: string; role: string; cert_cn: string; version: string; stale: boolean }>("services")
-  return <Area title="Сервисы">
-    <QueryStatus query={services} />
-    {services.data?.items.map(s => <div className="m-between" key={s.id}>
-      <b>{s.role} · {s.cert_cn}</b><span>{s.version} {s.stale && "Данные устарели"}</span>
-    </div>)}
-    {services.data && !services.data.items.length && <Empty>Нет данных о сервисах</Empty>}
-  </Area>
-}
 
 export function CheckList() {
   const { params, link } = useMonitorFilters()

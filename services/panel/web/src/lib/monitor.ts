@@ -13,9 +13,46 @@ export type Page<T> = { items: T[]; next_cursor: string; observed_at: string; st
 export type Point = { at: string; min: number | null; avg: number | null; max: number | null }
 export type Series = { label: string; points: Point[] }
 export type Sample = { metric: string; value: number; device?: string; container?: string }
+type Source = { at: string; container?: string; fields: { source: string; device?: string; status: string } }
 export type Host = {
   id: string; name: string; location: string; status: string; collector: Signal
   samples: Sample[] | null; stale: boolean; logs_allowed: boolean; observed_at: string | null
+  generation: number; bindings: { role: string; cn: string }[] | null; sources: Source[] | null
+  seen_at: string | null; inventory_at: string | null; inventory_stale: boolean; container_count: number
+  version?: string; os?: string; renewal?: string; expires_at?: string
+}
+export type Container = {
+  id: string; host_id: string; container: string; fields: Record<string, string>; observed_at: string
+  stale: boolean; samples?: Sample[] | null; logs_allowed: boolean
+}
+export type Service = {
+  id: string; role: string; cert_cn: string; host_id: string; version: string; observed_at: string | null
+  stale: boolean; uptime_sec?: number; cert_not_after: string | null; process: Signal; heartbeat: Signal
+  request: Signal; external: Signal; check_id?: string; external_stale?: boolean; availability?: number | null; coverage?: number
+}
+export type Certificate = {
+  id: string; host_id: string; issuer: string; expires_at: string; signal: Signal; stale: boolean
+}
+
+export const roles = ["core", "panel", "agent", "bot", "subs", "cron", "monitor", "collector"]
+
+export function canReadLogs(c: Container, host?: Host) {
+  return host?.id === c.host_id && host.status === "active" && !host.stale && !host.inventory_stale && host.logs_allowed &&
+    host.inventory_at === c.observed_at && !c.stale && c.logs_allowed && c.fields.trusted === "true" && c.fields.logs === "eligible" &&
+    roles.includes(c.fields.service) && c.fields.one_shot !== "true" && /^[0-9a-f]{64}$/.test(c.fields.instance)
+}
+
+export function reading(samples: Sample[] | null | undefined, metric: string) {
+  const values = samples?.filter(s => s.metric === metric).map(s => s.value)
+  return values?.length ? Math.max(...values) : undefined
+}
+
+export function validId(id?: string | null): id is string {
+  return !!id && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)
+}
+
+export function observed(at?: string | null) {
+  return at ? `${moscow(at, "long")} МСК` : "Нет данных"
 }
 export type OverviewData = {
   observed_at: string; stale: boolean; core: Signal; registry: Signal; core_observed_at: string | null
@@ -147,6 +184,9 @@ const statuses: Record<string, string> = {
   up: "На связи", down: "Недоступен", paused: "Пауза", unsupported: "Не поддерживается", unknown: "Неизвестно",
   stale: "Данные устарели", reenroll_required: "Требуется повторная регистрация", revoked: "Доступ отозван",
   pending: "Ожидает подключения", running: "Запущен", exited: "Завершён",
+  valid: "Действителен", expired: "Истёк", created: "Создан", restarting: "Перезапуск", removing: "Удаляется",
+  dead: "Остановлен с ошибкой", ok: "В норме", failed: "Ошибка", unavailable: "Недоступно",
+  disabled: "Отключено", shared: "Общая сеть", reset: "Сброс счётчика", untrusted: "Нет доверия",
 }
 
 export function statusText(status: string) {
