@@ -124,6 +124,10 @@ jobs:
             file: deploy/service.Dockerfile
             context: .
             service: monitor
+          - image: sylph-collector
+            file: deploy/service.Dockerfile
+            context: .
+            service: collector
           - image: sylph-panel
             file: deploy/panel/Dockerfile
             context: .

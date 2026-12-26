@@ -26,6 +26,7 @@ func cmdUpdate(ctx context.Context, u *ui.UI, args []string) error {
 	ver := fs.String("version", "", "тег образов вместо версии sylph (в этом случае sylph не обновляется)")
 	allowCoreDowngrade := fs.Bool("allow-core-downgrade", false, "разрешить понижение ядра без запроса: база должна быть восстановлена из копии, снятой до обновления")
 	noSelf := fs.Bool("no-self", false, "не загружать новый sylph: обновить роли до версии текущего sylph")
+	offline := fs.Bool("offline", false, "только локальные образы, без самообновления")
 	pos, err := parseWithArgs(fs, args)
 	if err != nil {
 		return err
@@ -40,7 +41,10 @@ func cmdUpdate(ctx context.Context, u *ui.UI, args []string) error {
 		return errors.New("без терминала обновление выполняется только с флагом --yes")
 	}
 	u.Banner("обновление", "sylph "+version.Version)
-	if *ver == "" && !*noSelf {
+	if *offline {
+		ctx = compose.Offline(ctx)
+	}
+	if *ver == "" && !*noSelf && !*offline {
 		if err := selfUpdate(ctx, u, append([]string{"update"}, args...)); err != nil {
 			return err
 		}
@@ -69,7 +73,7 @@ func cmdUpdate(ctx context.Context, u *ui.UI, args []string) error {
 		cur := in.Env.Get(role.KeyVersion)
 		mark := cur + " → " + target
 		switch {
-		case cur == target && maps.Equal(role.PinsOf(in.Env), in.Role.Pins()) && runningAt(ctx, in.Dir, target, in.Role.Pins()):
+		case cur == target && maps.Equal(role.PinsOf(in.Env), in.Role.Pins()) && deployCurrent(in) && runningAt(ctx, in.Dir, target, in.Role.Pins()):
 			mark = cur + ui.Dimmed(" (текущая)")
 		case older(target, cur):
 			mark += ui.Colored(ui.Yellow, " (понижение)")
@@ -110,7 +114,7 @@ func cmdUpdate(ctx context.Context, u *ui.UI, args []string) error {
 	u.Box("Обновление", ui.KV(rows)+"\n\n"+ui.Dimmed("при переходе на управляемые геобазы: согласованная копия → агенты всех нод → ядро → панель → бот и subs → монитор\nесли роли на одном сервере, обновляйте их по очереди через --dir"), ui.Accent)
 	if len(todo) == 0 {
 		u.OK("все роли уже на версии " + target)
-		return nil
+		return refreshManifest(ctx, "", "")
 	}
 	if downgrade {
 		u.Warn(downgradeWarning)
@@ -240,7 +244,20 @@ func updatedEnv(u *ui.UI, in installed, target string) (*envfile.Env, error) {
 	return env, nil
 }
 
+func checkMonitorTarget(r *role.Role, env *envfile.Env, target string) error {
+	if r.Name == "monitor" && extended(env) && older(target, env.Get(role.KeyVersion)) {
+		return errors.New("для понижения версии сначала выполните sylph monitor legacy с текущим образом")
+	}
+	return nil
+}
+
 func prepareUpdate(ctx context.Context, u *ui.UI, in installed, target string) (*rolePlan, error) {
+	if err := installedTrust(in); err != nil {
+		return nil, err
+	}
+	if err := checkMonitorTarget(in.Role, in.Env, target); err != nil {
+		return nil, err
+	}
 	env, err := updatedEnv(u, in, target)
 	if err != nil {
 		return nil, err
@@ -288,7 +305,7 @@ func stageRole(in installed, env *envfile.Env) (string, compose.Files, error) {
 	if _, err := writeDeployFiles(stage, in.Role); err != nil {
 		return stage, compose.Files{}, err
 	}
-	if err := prepareEgressIn(in.Dir, stage, in.Role, env); err != nil {
+	if err := prepareCompose(in.Dir, stage, in.Role, env); err != nil {
 		return stage, compose.Files{}, err
 	}
 	if err := writeEnv(stage, in.Role, env); err != nil {
@@ -320,9 +337,13 @@ func composeFiles(dir string, env *envfile.Env) []string {
 }
 
 func applyUpdate(ctx context.Context, u *ui.UI, p *rolePlan, target string) error {
+	return changeRole(ctx, u, installed{p.in.Role, p.in.Dir, p.env}, false, func() error { return applyPrepared(ctx, u, p, target) })
+}
+
+func applyPrepared(ctx context.Context, u *ui.UI, p *rolePlan, target string) error {
 	in, env := p.in, p.env
 	if _, err := u.Step(ctx, "Файлы роли", func(ctx context.Context, set func(string)) (string, error) {
-		if err := prepareEgress(in.Dir, in.Role, env); err != nil {
+		if err := prepareCompose(in.Dir, in.Dir, in.Role, env); err != nil {
 			return "", err
 		}
 		if err := writeEnv(in.Dir, in.Role, env); err != nil {
@@ -346,11 +367,24 @@ func applyUpdate(ctx context.Context, u *ui.UI, p *rolePlan, target string) erro
 		return shown(err)
 	}
 	if _, err := u.Step(ctx, "Запуск", func(ctx context.Context, set func(string)) (string, error) {
+		if err := prepareCollectorStart(ctx, in); err != nil {
+			return "", err
+		}
 		return "docker compose up -d · " + p.impact(), compose.Up(ctx, in.Dir)
 	}); err != nil {
 		return shown(err)
 	}
 	return waitHealthy(ctx, u, in.Dir)
+}
+
+func deployCurrent(in installed) bool {
+	for _, name := range in.Role.DeployFiles() {
+		data, err := in.Role.File(name)
+		if err != nil || !sameFile(filepath.Join(in.Dir, name), data) {
+			return false
+		}
+	}
+	return true
 }
 
 func older(a string, b string) bool {

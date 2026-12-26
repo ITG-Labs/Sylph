@@ -15,7 +15,7 @@ x-locked: &locked
 services:
   perms:
     <<: *locked
-    image: alpine:3.24.2
+    image: alpine:3.25.1
     user: "0:0"
     cap_add: [CHOWN, FOWNER, DAC_OVERRIDE]
     network_mode: none
@@ -37,6 +37,7 @@ services:
       io.sylph.logs: "true"
     image: ghcr.io/itg-labs/sylph-monitor:${SYLPH_VERSION:?set SYLPH_VERSION in .env}
     restart: unless-stopped
+    stop_grace_period: 30m
     environment:
       SYLPH_CORE_URL: ${SYLPH_CORE_URL:?set SYLPH_CORE_URL in .env}
       SYLPH_CORE_NAME: ${SYLPH_CORE_NAME:-core.sylph.internal}
@@ -48,6 +49,8 @@ services:
       SYLPH_MONITOR_PANEL_URL: ${SYLPH_MONITOR_PANEL_URL:-}
       SYLPH_MONITOR_TZ: ${SYLPH_MONITOR_TZ:-Europe/Moscow}
       SYLPH_MONITOR_STATE_PATH: /data/state.json
+      SYLPH_MONITOR_INTERVAL: ${SYLPH_MONITOR_INTERVAL:-}
+      SYLPH_TELEGRAM_API: ${SYLPH_TELEGRAM_API:-}
       SYLPH_LOG_LEVEL: ${SYLPH_LOG_LEVEL:-info}
     volumes:
       - ./certs:/certs:ro

@@ -73,6 +73,12 @@ func (w Wizard) Input(title string, description string, validate func(string) er
 	return strings.TrimSpace(v), err
 }
 
+func (w Wizard) Secret(title string) (string, error) {
+	var v string
+	err := w.run(huh.NewGroup(huh.NewInput().Title(title).EchoMode(huh.EchoModeNone).Value(&v)))
+	return strings.TrimSpace(v), err
+}
+
 func (w Wizard) Pause(title string, description string) error {
 	return w.run(huh.NewGroup(huh.NewNote().Title(title).Description(description).Next(true).NextLabel("Готово")))
 }
@@ -157,6 +163,10 @@ func (w Wizard) Ask(req Request) (*Answers, error) {
 	}
 
 	bundleInput := ""
+	bundleHint := "На компьютере с CA: `sylph certs bundle " + r.Name + "`."
+	if r.Name == "monitor" || r.Name == "core" {
+		bundleHint += " Для расширенного мониторинга добавьте `--monitoring`."
+	}
 	newCerts := req.CertsUntil == ""
 	if !newCerts {
 		groups = append(groups, huh.NewGroup(huh.NewSelect[bool]().Title("Сертификаты роли").Options(
@@ -166,7 +176,8 @@ func (w Wizard) Ask(req Request) (*Answers, error) {
 	}
 	groups = append(groups, huh.NewGroup(huh.NewInput().
 		Title("Пакет сертификатов: вставьте строку").
-		Description("строку выводит команда `sylph certs bundle " + r.Name + "` на компьютере с CA (sylph-certs:…); можно указать путь к файлу .sylph-certs").
+		Description(bundleHint+" Вставьте строку sylph-certs:… или путь к файлу .sylph-certs").
+		EchoMode(huh.EchoModePassword).
 		CharLimit(1<<16).
 		Value(&bundleInput).
 		Validate(req.CheckBundle)).WithHideFunc(func() bool { return !newCerts }))

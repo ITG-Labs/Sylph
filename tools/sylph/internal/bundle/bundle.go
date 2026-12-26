@@ -58,6 +58,7 @@ type Leaf struct {
 	Role     string
 	Serial   string
 	NotAfter time.Time
+	spki     string
 }
 
 func pairs(role string) []pair {
@@ -384,6 +385,13 @@ func (b *Bundle) Verify(role string, coreName string, now time.Time) ([]Leaf, er
 		if revoked[leaf.Serial] {
 			return nil, fmt.Errorf("%s: сертификат %s отозван в revoked.json этого пакета", p.cert, leaf.Name)
 		}
+		if p.name != "" {
+			for _, primary := range leaves {
+				if primary.spki == leaf.spki {
+					return nil, fmt.Errorf("%s и %s должны использовать разные ключи", primary.Path, p.cert)
+				}
+			}
+		}
 		leaves = append(leaves, leaf)
 	}
 	return leaves, nil
@@ -413,7 +421,7 @@ func verifyPair(b *Bundle, p pair, roots *x509.CertPool, coreName string, now ti
 	if !ok || !pub.Equal(&key.PublicKey) {
 		return Leaf{}, fmt.Errorf("%s не соответствует сертификату %s", p.key, p.cert)
 	}
-	leaf := Leaf{Path: p.cert, Name: cert.Subject.CommonName, Serial: cert.SerialNumber.String(), NotAfter: cert.NotAfter}
+	leaf := Leaf{Path: p.cert, Name: cert.Subject.CommonName, Serial: cert.SerialNumber.String(), NotAfter: cert.NotAfter, spki: string(cert.RawSubjectPublicKeyInfo)}
 	if p.name != "" && leaf.Name != p.name {
 		return Leaf{}, fmt.Errorf("%s: имя сертификата %s, требуется %s", p.cert, leaf.Name, p.name)
 	}

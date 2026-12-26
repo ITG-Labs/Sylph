@@ -1,0 +1,55 @@
+x-store: &store
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  stop_grace_period: 2m
+  networks: [storage]
+  cpus: 1
+  mem_limit: 512m
+  memswap_limit: 512m
+  tmpfs: [/tmp:size=16m]
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+
+services:
+  monitor:
+    networks: [default, storage]
+    ports:
+      - "${SYLPH_MONITOR_PORT:-9443}:9443"
+    environment:
+      SYLPH_MONITOR_EXTENDED: "true"
+      SYLPH_MONITOR_LISTEN: ":9443"
+      SYLPH_MONITOR_REGISTRY_DIR: /data/registry
+      SYLPH_MONITOR_METRICS_URL: http://vm:8428
+      SYLPH_MONITOR_LOGS_URL: http://vl:9428
+  vm:
+    <<: *store
+    image: victoriametrics/victoria-metrics:v1.159.0
+    volumes: [metrics:/data]
+    command:
+      - -storageDataPath=/data
+      - -retentionPeriod=90d
+      - -storage.minFreeDiskSpaceBytes=5GiB
+      - -memory.allowedBytes=256MiB
+      - -search.disableCache
+      - -loggerLevel=WARN
+  vl:
+    <<: *store
+    image: victoriametrics/victoria-logs:v1.56.0
+    volumes: [logs:/data]
+    command:
+      - -storageDataPath=/data
+      - -retentionPeriod=14d
+      - -storage.minFreeDiskSpaceBytes=5GiB
+      - -memory.allowedBytes=256MiB
+      - -loggerLevel=WARN
+
+networks:
+  default:
+  storage:
+    internal: true
+volumes:
+  metrics:
+  logs:

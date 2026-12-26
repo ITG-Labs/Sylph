@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/netip"
+	"strconv"
 	"strings"
 
 	"github.com/ITG-Labs/sylph/deploy/prod"
@@ -125,8 +126,12 @@ var all = []*Role{
 			Name:        "yookassa",
 			Title:       "Подключить оплату ЮKassa?",
 			Description: "без неё ядро работает, но оплата в боте недоступна",
-		}},
+		}, {Name: "alerts", Title: "Разрешить ядру отправлять алерты в Telegram?", Description: "только для обратного контроля; копия токена даёт полные права бота"}},
 		Fields: []Field{
+			{Key: "SYLPH_WATCH_ENABLED", Title: "Включить обратный контроль Monitor?", Kind: Bool, Description: "нужен пакет core --monitoring"},
+			{Key: "SYLPH_WATCH_URL", Title: "HTTPS-адрес Monitor для обратного контроля", Optional: true, Validate: CoreURL},
+			{Key: "SYLPH_WATCH_BOT_TOKEN", Title: "Токен бота алертов", Kind: Secret, Toggle: "alerts", Validate: BotToken},
+			{Key: "SYLPH_WATCH_CHAT_IDS", Title: "Получатели алертов", Toggle: "alerts", Validate: ChatIDs},
 			{Key: "SYLPH_YOOKASSA_SHOP_ID", Title: "ЮKassa: shop ID", Description: "в личном кабинете ЮKassa, раздел «Интеграция»", Toggle: "yookassa", Validate: ShopID},
 			{Key: "SYLPH_YOOKASSA_SECRET_KEY", Title: "ЮKassa: секретный ключ", Description: "live_… для рабочего магазина, test_… для тестового", Kind: Secret, Toggle: "yookassa", Validate: SecretKey},
 			{Key: "SYLPH_YOOKASSA_RETURN_URL", Title: "ЮKassa: адрес возврата", Description: "куда перенаправить пользователя после оплаты, например https://t.me/<бот>", Toggle: "yookassa", Validate: HTTPSURL},
@@ -145,6 +150,7 @@ var all = []*Role{
 		Admins:      true,
 		Fields: []Field{
 			domain("SYLPH_PANEL_DOMAIN", "Домен панели", "DNS-запись указывает на этот сервер; сертификат выпустит Caddy"),
+			{Key: "SYLPH_MONITOR_URL", Title: "HTTPS-адрес Monitor", Description: "оставьте пустым, чтобы скрыть раздел мониторинга", Optional: true, Validate: CoreURL},
 			coreURL,
 			{Key: "SYLPH_PANEL_SESSION_HOURS", Title: "Сессия после входа, часов", Description: "от 1 до 168", Validate: Hours},
 			coreName, subnet, caddyIP, httpsPort, logLevel,
@@ -198,6 +204,8 @@ var all = []*Role{
 		TokenKey:    "SYLPH_MONITOR_BOT_TOKEN",
 		CertReaders: []string{"monitor"},
 		Fields: []Field{
+			{Key: "SYLPH_MONITOR_EXTENDED", Kind: Bool, Title: "Включить расширенный мониторинг?", Description: "HTTPS, реестр, VictoriaMetrics и VictoriaLogs; нужен пакет monitor --monitoring"},
+			{Key: "SYLPH_MONITOR_PORT", Title: "Внешний порт Monitor", Advanced: true, Validate: Port},
 			coreURL,
 			{Key: "SYLPH_MONITOR_BOT_TOKEN", Title: "Токен бота мониторинга", Description: "отдельный бот, созданный в @BotFather, не клиентский", Kind: Secret, Validate: BotToken},
 			{Key: "SYLPH_MONITOR_CHAT_IDS", Title: "Получатели уведомлений", Description: "Telegram ID через запятую; каждый получатель должен отправить боту /start", Validate: ChatIDs},
@@ -206,6 +214,7 @@ var all = []*Role{
 			coreName, logLevel,
 		},
 	},
+	{Name: "collector", Title: "collector — сбор метрик и разрешённых журналов", CertReaders: []string{"collector"}},
 }
 
 func All() []*Role {
@@ -218,7 +227,7 @@ func Get(name string) (*Role, error) {
 			return r, nil
 		}
 	}
-	return nil, fmt.Errorf("роль %q не существует: допустимы core, panel, bot, subs, node и monitor", name)
+	return nil, fmt.Errorf("роль %q не существует: допустимы %s", name, strings.Join(Names(), ", "))
 }
 
 func Names() []string {
@@ -235,6 +244,9 @@ func (r *Role) File(name string) ([]byte, error) {
 
 func (r *Role) DeployFiles() []string {
 	files := []string{"compose.yml"}
+	if r.Name == "monitor" {
+		files = append(files, "extended.yml")
+	}
 	if _, err := fs.Stat(prod.Files, r.Name+"/Caddyfile"); err == nil {
 		files = append(files, "Caddyfile")
 	}
@@ -365,6 +377,22 @@ func (f Field) Check(v string) error {
 }
 
 func checkCore(env *envfile.Env) []error {
+	if env.Get("SYLPH_WATCH_ENABLED") == "true" {
+		if env.Get("SYLPH_WATCH_URL") == "" {
+			return []error{errors.New("укажите SYLPH_WATCH_URL")}
+		}
+		for _, id := range strings.Split(env.Get("SYLPH_WATCH_CHAT_IDS"), ",") {
+			if env.Get("SYLPH_WATCH_CHAT_IDS") == "" {
+				continue
+			}
+			n, err := strconv.ParseInt(strings.TrimSpace(id), 10, 64)
+			if err != nil || n == 0 {
+				return []error{errors.New("недопустимый SYLPH_WATCH_CHAT_IDS")}
+			}
+		}
+	} else if env.Get("SYLPH_WATCH_BOT_TOKEN") != "" || env.Get("SYLPH_WATCH_CHAT_IDS") != "" {
+		return []error{errors.New("для алертов ядра включите обратный контроль или уберите токен и получателей")}
+	}
 	if err := ValidPassword(env.Get(KeyPassword)); err != nil {
 		return []error{fmt.Errorf("%s: %w", KeyPassword, err)}
 	}

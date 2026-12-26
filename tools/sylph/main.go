@@ -21,6 +21,12 @@ const usage = `sylph — установка и обслуживание роле
 
 На сервере роли (от root):
   sudo ./sylph install [роль]   мастер установки: настройки, сертификаты, запуск, проверка состояния
+  sudo ./sylph install monitor --extended
+  sudo ./sylph monitor backup|restore <файл>
+  sudo ./sylph monitor legacy   вернуться к Telegram с текущим состоянием
+  sudo ./sylph install collector --monitor <url> --server-name <имя> --ca-fingerprint <pin>
+  sudo ./sylph collector refresh
+  sudo ./sylph remove collector
   sudo ./sylph update           обновить sylph и роли сервера до последнего релиза
   sudo ./sylph status           состояние ролей сервера
   sudo ./sylph start [роль]     запустить роль и дождаться готовности
@@ -37,7 +43,7 @@ const usage = `sylph — установка и обслуживание роле
 
   ./sylph version               версия бинаря и образов
 
-Роли: core, panel, bot, subs, node, monitor.
+Роли: core, panel, bot, subs, node, monitor, collector.
 Справка по флагам: sylph <команда> -h`
 
 func main() {
@@ -70,6 +76,23 @@ func dispatch(ctx context.Context, u *ui.UI, args []string) int {
 
 func command(ctx context.Context, u *ui.UI, args []string) (int, error) {
 	switch args[0] {
+	case "install", "update", "start", "stop", "remove", "monitor", "collector", "ip":
+		if os.Geteuid() == 0 {
+			lock, err := os.OpenFile("/run/sylph-install.lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+			if err != nil {
+				return 1, err
+			}
+			defer lock.Close()
+			if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+				return 1, errors.New("уже выполняется другая операция sylph")
+			}
+		}
+	}
+	switch args[0] {
+	case "monitor":
+		return 0, cmdMonitor(ctx, u, args[1:])
+	case "remove", "collector":
+		return 0, cmdCollector(ctx, u, args)
 	case "install":
 		return 0, cmdInstall(ctx, u, args[1:])
 	case "update":

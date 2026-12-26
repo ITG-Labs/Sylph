@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ITG-Labs/sylph/tools/sylph/internal/envfile"
 )
 
 type Project struct {
@@ -37,9 +40,71 @@ type Container struct {
 	RestartCount int
 }
 
-var Exec = func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+func RoleFiles(dir, role string, env *envfile.Env) []string {
+	files := []string{"compose.yml"}
+	if role == "collector" {
+		files = append(files, "host.yml")
+	}
+	if role == "monitor" && env.Get("SYLPH_MONITOR_EXTENDED") == "true" {
+		files = append(files, "extended.yml")
+	}
+	override := false
+	for _, name := range strings.Split(env.Get("COMPOSE_FILE"), ":") {
+		switch name {
+		case "", "compose.yml", "extended.yml", "host.yml":
+			continue
+		case "compose.override.yml":
+			override = true
+		}
+		files = append(files, name)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "compose.override.yml")); err == nil && !override {
+		files = append(files, "compose.override.yml")
+	}
+	return files
+}
+
+func implicitFiles(dir string) []string {
+	base, err := os.ReadFile(filepath.Join(dir, "compose.yml"))
+	if err != nil {
+		return nil
+	}
+	first, _, _ := strings.Cut(string(base), "\n")
+	name := strings.TrimPrefix(strings.TrimSpace(first), "name: sylph-")
+	if name != "monitor" && name != "collector" {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(dir, ".env"))
+	if err != nil {
+		return nil
+	}
+	env, err := envfile.Parse(data)
+	if err != nil {
+		return nil
+	}
+	return RoleFiles(dir, name, env)
+}
+
+func docker(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	if dir != "" && len(args) > 1 && args[0] == "compose" && !strings.HasPrefix(args[1], "-") {
+		flags := []string{"compose"}
+		for _, file := range implicitFiles(dir) {
+			flags = append(flags, "-f", file)
+		}
+		args = append(flags, args[1:]...)
+	}
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Dir = dir
+	for _, s := range os.Environ() {
+		if !strings.HasPrefix(s, "COMPOSE_") && !strings.HasPrefix(s, "SYLPH_") && !strings.HasPrefix(s, "POSTGRES_PASSWORD=") && !strings.HasPrefix(s, "CADDY_VERSION=") && !strings.HasPrefix(s, "XRAY_VERSION=") && !strings.HasPrefix(s, "PWD=") {
+			cmd.Env = append(cmd.Env, s)
+		}
+	}
+	return cmd
+}
+
+var Exec = func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := docker(ctx, dir, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -199,12 +264,20 @@ func (f Files) flags() []string {
 }
 
 var ExecCombined = func(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "docker", args...)
-	cmd.Dir = dir
+	cmd := docker(ctx, dir, args...)
 	return cmd.CombinedOutput()
 }
 
+type offlineKey struct{}
+
+func Offline(ctx context.Context) context.Context { return context.WithValue(ctx, offlineKey{}, true) }
+
+func offline(ctx context.Context) bool { return ctx.Value(offlineKey{}) == true }
+
 func PullFiles(ctx context.Context, f Files) error {
+	if offline(ctx) {
+		return localImages(ctx, f.ProjectDir, f.flags())
+	}
 	_, err := Exec(ctx, f.ProjectDir, append(append([]string{"compose"}, f.flags()...), "pull", "--policy", "missing", "--quiet")...)
 	return err
 }
@@ -218,7 +291,11 @@ func Plan(ctx context.Context, f Files) ([]Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	out, err = ExecCombined(ctx, f.ProjectDir, append(append([]string{"compose", "--progress", "json"}, f.flags()...), "up", "-d", "--remove-orphans", "--dry-run")...)
+	args := append(append([]string{"compose", "--progress", "json"}, f.flags()...), "up", "-d", "--remove-orphans", "--dry-run")
+	if offline(ctx) {
+		args = append(args, "--pull", "never")
+	}
+	out, err = ExecCombined(ctx, f.ProjectDir, args...)
 	plan, perr := parsePlan(out, name, services)
 	if perr != nil {
 		return nil, perr
@@ -366,12 +443,32 @@ func applyInspect(containers []Container, out []byte) {
 }
 
 func Pull(ctx context.Context, dir string) error {
+	if offline(ctx) {
+		return localImages(ctx, dir, nil)
+	}
 	_, err := Exec(ctx, dir, "compose", "pull", "--policy", "missing", "--quiet")
 	return err
 }
 
+func localImages(ctx context.Context, dir string, flags []string) error {
+	out, err := Exec(ctx, dir, append(append([]string{"compose"}, flags...), "config", "--images")...)
+	if err != nil {
+		return err
+	}
+	for _, image := range strings.Fields(string(out)) {
+		if !ImageExists(ctx, image) {
+			return fmt.Errorf("нет локального образа %s", image)
+		}
+	}
+	return nil
+}
+
 func Up(ctx context.Context, dir string) error {
-	_, err := Exec(ctx, dir, "compose", "up", "-d", "--remove-orphans")
+	args := []string{"compose", "up", "-d", "--remove-orphans"}
+	if offline(ctx) {
+		args = append(args, "--pull", "never")
+	}
+	_, err := Exec(ctx, dir, args...)
 	return err
 }
 
@@ -404,7 +501,11 @@ func PullImage(ctx context.Context, image string) error {
 }
 
 func Run(ctx context.Context, image string, args ...string) ([]byte, error) {
-	base := []string{"run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", image}
+	base := []string{"run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true"}
+	if offline(ctx) {
+		base = append(base, "--pull", "never")
+	}
+	base = append(base, image)
 	return Exec(ctx, "", append(base, args...)...)
 }
 

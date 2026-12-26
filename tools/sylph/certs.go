@@ -94,13 +94,23 @@ func certsBundle(ctx context.Context, u *ui.UI, args []string) error {
 		return err
 	}
 	now := time.Now()
+	renew := "sylph certs renew " + certArgs(r.Name, leafName, *monitoring)
+	if *monitoring {
+		has, err := castore.HasLeaf(*caDir, names[len(names)-1])
+		if err != nil {
+			return err
+		}
+		if !has {
+			renew = "sylph certs renew " + r.Name + "`, затем `sylph certs bundle " + r.Name + " --monitoring"
+		}
+	}
 	for _, n := range names {
 		has, err := castore.HasLeaf(*caDir, n)
 		if err != nil {
 			return err
 		}
 		if has {
-			warn, err := checkLeaf(*caDir, n, "sylph certs renew "+certArgs(r.Name, leafName, *monitoring), now)
+			warn, err := checkLeaf(*caDir, n, renew, now)
 			if err != nil {
 				return err
 			}
@@ -204,6 +214,9 @@ func resolveLeafName(u *ui.UI, r *role.Role, name string) (string, error) {
 }
 
 func certNames(roleName, leafName string, monitoring bool) ([]string, error) {
+	if roleName == "collector" {
+		return nil, errors.New("для Collector нужен одноразовый токен из панели")
+	}
 	names := bundle.LeafNames(roleName, leafName, role.DefaultCoreName)
 	if !monitoring {
 		return names, nil

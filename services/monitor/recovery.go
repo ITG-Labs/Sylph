@@ -257,6 +257,38 @@ func externalPath(dir, path string) (string, error) {
 	return abs, checkSidecars(abs)
 }
 
+func ExportLegacy(ctx context.Context, dir, dst string) error {
+	reg, err := openRegistry(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer reg.Close()
+	dst, err = externalPath(reg.dir, dst)
+	if err != nil {
+		return err
+	}
+	parent := filepath.Dir(dst)
+	stage, err := os.MkdirTemp(parent, ".legacy-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	path := filepath.Join(stage, "state.json")
+	if err := NewEngine(reg, nil, Config{}).ExportLegacy(ctx, path); err != nil {
+		return err
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		return err
+	}
+	if err := syncPath(path); err != nil {
+		return err
+	}
+	if err := os.Rename(path, dst); err != nil {
+		return err
+	}
+	return syncPath(parent)
+}
+
 func Backup(ctx context.Context, dir, dst string) error {
 	reg, err := openRegistry(ctx, dir, false)
 	if err != nil {

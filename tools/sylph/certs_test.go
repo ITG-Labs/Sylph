@@ -158,6 +158,28 @@ func TestBundleRefusesExpiredLeafAndPointsToRenew(t *testing.T) {
 	}
 }
 
+func TestMonitoringInstallExpiredLegacy(t *testing.T) {
+	for _, name := range []string{"monitor", "core"} {
+		t.Run(name, func(t *testing.T) {
+			past := time.Now().Add(-2 * certTTL)
+			dir := newCA(t, past)
+			for _, leaf := range bundle.LeafNames(name, name, role.DefaultCoreName) {
+				usage, kind := mtls.ClientUsage, leaf
+				if leaf == role.DefaultCoreName {
+					usage, kind = mtls.ServerUsage, ""
+				}
+				if err := castore.Issue(dir, leaf, usage, kind, certTTL, past); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := runCerts(t, "bundle", name, "--ca", dir, "--monitoring", "--file", "--out", t.TempDir())
+			if err == nil || !strings.Contains(err.Error(), "certs renew "+name+"`") || !strings.Contains(err.Error(), "certs bundle "+name+" --monitoring") {
+				t.Fatalf("unusable legacy recovery hint: %v", err)
+			}
+		})
+	}
+}
+
 func TestCheckLeafWarnsAboutExpiringCert(t *testing.T) {
 	now := time.Now()
 	ca := newCA(t, now)

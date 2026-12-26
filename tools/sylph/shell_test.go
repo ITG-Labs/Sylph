@@ -30,10 +30,10 @@ func TestRootShellHidesCertCommands(t *testing.T) {
 
 func TestSplitArgs(t *testing.T) {
 	cases := map[string][]string{
-		"install panel":                 {"install", "panel"},
+		"install panel":                  {"install", "panel"},
 		`install panel --admin "Иван П"`: {"install", "panel", "--admin", "Иван П"},
 		"  bundle   node --name 'a b' ":  {"bundle", "node", "--name", "a b"},
-		`x ""`:                          {"x", ""},
+		`x ""`:                           {"x", ""},
 	}
 	for in, want := range cases {
 		got, err := splitArgs(in)
@@ -62,8 +62,12 @@ func TestSuggestions(t *testing.T) {
 		t.Fatalf("/stop offers installed roles: %+v", got)
 	}
 	m.input.SetValue("/install co")
-	if got := m.suggestions(); len(got) != 1 || got[0].value != "/install core" || got[0].desc == "" {
+	if got := m.suggestions(); len(got) != 2 || got[0].value != "/install core" || got[0].desc == "" || got[1].value != "/install collector" {
 		t.Fatalf("/install co = %+v", got)
+	}
+	m.input.SetValue("/bundle co")
+	if got := m.suggestions(); len(got) != 1 || got[0].value != "/bundle core" {
+		t.Fatalf("CA should not issue collector credentials: %+v", got)
 	}
 	m.input.SetValue("/install core --dir")
 	if got := m.suggestions(); got != nil {

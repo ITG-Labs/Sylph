@@ -4,6 +4,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"os"
 	"path/filepath"
 	"slices"
@@ -79,6 +82,32 @@ func TestMonitorExtras(t *testing.T) {
 			if err := b.AddMonitoring(dir); err != nil {
 				t.Fatal(err)
 			}
+			t.Run("sameSPKI", func(t *testing.T) {
+				ca, err := castore.Load(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bad := roundTrip(t, b)
+				base := pairs(tc.role)[0]
+				key, err := mtls.ParseKeyPEM(b.Files[base.key])
+				if err != nil {
+					t.Fatal(err)
+				}
+				extra := monitorPair(tc.role)
+				template, err := mtls.ParseCertPEM(b.Files[extra.cert])
+				if err != nil {
+					t.Fatal(err)
+				}
+				der, err := x509.CreateCertificate(rand.Reader, template, ca.Cert, &key.PublicKey, ca.Key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bad.Files[extra.cert] = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+				bad.Files[extra.key] = b.Files[base.key]
+				if _, err := roundTrip(t, bad).Verify(tc.role, coreName, now); err == nil {
+					t.Fatal("accepted reused primary SPKI")
+				}
+			})
 			if _, err := roundTrip(t, b).Verify(tc.role, coreName, now); err != nil {
 				t.Fatal(err)
 			}

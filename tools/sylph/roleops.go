@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/ITG-Labs/sylph/tools/sylph/internal/compose"
@@ -13,12 +14,13 @@ import (
 )
 
 var stopWarnings = map[string]string{
-	"core":    "ядро и база данных будут остановлены: панель, бот, subs и ноды потеряют связь с ядром, ноды продолжат обслуживать клиентов по кэшу",
-	"node":    "клиенты этой ноды будут отключены",
-	"panel":   "панель будет недоступна",
-	"bot":     "бот перестанет отвечать, уведомления ЮKassa не будут доставлены; оплаты обработает cron",
-	"subs":    "клиенты не смогут обновить подписку",
-	"monitor": "уведомления мониторинга перестанут приходить",
+	"core":      "ядро и база данных будут остановлены: панель, бот, subs и ноды потеряют связь с ядром, ноды продолжат обслуживать клиентов по кэшу",
+	"node":      "клиенты этой ноды будут отключены",
+	"panel":     "панель будет недоступна",
+	"bot":       "бот перестанет отвечать, уведомления ЮKassa не будут доставлены; оплаты обработает cron",
+	"subs":      "клиенты не смогут обновить подписку",
+	"monitor":   "уведомления мониторинга перестанут приходить",
+	"collector": "сбор данных на этой машине будет остановлен",
 }
 
 func cmdStop(ctx context.Context, u *ui.UI, args []string) error {
@@ -56,6 +58,7 @@ func cmdStop(ctx context.Context, u *ui.UI, args []string) error {
 func cmdStart(ctx context.Context, u *ui.UI, args []string) error {
 	fs := newFlags(u, "start", "sudo ./sylph start [роль] [флаги]")
 	dir := fs.String("dir", "", "каталог роли")
+	offline := fs.Bool("offline", false, "только локальные образы")
 	pos, err := parseWithArgs(fs, args)
 	if err != nil {
 		return err
@@ -64,12 +67,34 @@ func cmdStart(ctx context.Context, u *ui.UI, args []string) error {
 	if err != nil {
 		return err
 	}
+	if *offline {
+		ctx = compose.Offline(ctx)
+	}
+	if err := installedTrust(in); err != nil {
+		return err
+	}
+	if in.Role.Name == "monitor" && extended(in.Env) {
+		reg := registryDir(in.Dir)
+		if !exists(filepath.Join(reg, "registry.db")) || exists(filepath.Join(reg, ".restoring")) {
+			return errors.New("проверьте реестр и завершите sylph monitor restore до запуска")
+		}
+	}
+	if in.Role.Name == "collector" {
+		if err := prepareCollectorStart(ctx, in); err != nil {
+			return err
+		}
+	} else if err := refreshManifest(ctx, "", in.Role.Name); err != nil {
+		return err
+	}
 	if _, err := u.Step(ctx, "Запуск "+in.Role.Name, func(ctx context.Context, set func(string)) (string, error) {
 		return "docker compose up -d", compose.Up(ctx, in.Dir)
 	}); err != nil {
 		return shown(err)
 	}
-	return waitHealthy(ctx, u, in.Dir)
+	if err := waitHealthy(ctx, u, in.Dir); err != nil {
+		return err
+	}
+	return refreshManifest(ctx, "", "")
 }
 
 func pickRole(ctx context.Context, u *ui.UI, pos []string, dir string) (installed, error) {
@@ -85,6 +110,11 @@ func pickRole(ctx context.Context, u *ui.UI, pos []string, dir string) (installe
 	}
 	if len(roles) == 0 {
 		return installed{}, errors.New("роли sylph на сервере не найдены (поиск через docker compose ls); укажите каталог роли через --dir")
+	}
+	if dir != "" {
+		if err := notInstalledElsewhere(ctx, roles[0].Role, roles[0].Dir); err != nil {
+			return installed{}, err
+		}
 	}
 	if len(pos) == 1 {
 		for _, in := range roles {

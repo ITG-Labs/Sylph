@@ -24,14 +24,17 @@ import (
 )
 
 type shellCommand struct {
-	name   string
-	args   string
-	desc   string
+	name      string
+	args      string
+	desc      string
 	caCommand bool
 }
 
 var shellCommands = []shellCommand{
 	{"install", "[роль]", "установить или перенастроить роль", false},
+	{"monitor", "backup|restore|legacy", "обслуживание Monitor", false},
+	{"collector", "refresh", "обновить список контейнеров", false},
+	{"remove", "collector", "удалить Collector", false},
 	{"update", "", "обновить sylph и роли сервера до последнего релиза", false},
 	{"status", "", "подробное состояние ролей сервера", false},
 	{"start", "[роль]", "запустить роль и дождаться готовности", false},
@@ -431,13 +434,19 @@ func (m *shell) suggestions() []suggestion {
 	switch name {
 	case "install", "bundle", "renew":
 		names = role.Names()
+	case "collector":
+		names = []string{"refresh"}
+	case "remove":
+		names = []string{"collector"}
+	case "monitor":
+		names = []string{"backup", "restore", "legacy"}
 	case "start", "stop":
 		names = m.installed
 	case "ip":
 		names = []string{"list", "add", "remove"}
 	}
 	for _, n := range names {
-		if !strings.HasPrefix(n, rest) {
+		if !strings.HasPrefix(n, rest) || n == "collector" && (name == "bundle" || name == "renew") {
 			continue
 		}
 		desc := ""
@@ -496,7 +505,7 @@ func (m *shell) execute(line string) tea.Cmd {
 		if len(args) == 1 || strings.HasPrefix(args[1], "-") {
 			args = append([]string{"certs", "list"}, args[1:]...)
 		}
-	case "install", "update", "status", "start", "stop", "version", "ip":
+	case "install", "update", "status", "start", "stop", "version", "ip", "monitor", "collector", "remove":
 	default:
 		m.log = append(m.log, ui.StepLine(line, "", fmt.Errorf("неизвестная команда, введите /help")))
 		return nil

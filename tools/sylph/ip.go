@@ -411,7 +411,11 @@ func restoreFiles(files []savedFile) error {
 	return errors.Join(errs...)
 }
 
-func applyEgress(ctx context.Context, u *ui.UI, in installed, ips []string) error {
+func applyEgress(ctx context.Context, u *ui.UI, in installed, ips []string) (result error) {
+	if err := refreshManifest(ctx, "", "node"); err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, refreshManifest(context.WithoutCancel(ctx), "", "")) }()
 	env := in.Env.Clone()
 	env.Set(keyEgressIPs, strings.Join(ips, ","))
 	saved := saveFiles(in.Dir, ".env", egressFile)

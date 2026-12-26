@@ -1,0 +1,39 @@
+name: sylph-collector
+
+x-locked: &locked
+  image: ghcr.io/itg-labs/sylph-collector:${SYLPH_VERSION:?set SYLPH_VERSION in .env}
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "5"}
+
+services:
+  adapter:
+    <<: *locked
+    user: "65531:65532"
+    group_add: ["${SYLPH_DOCKER_GID:?set SYLPH_DOCKER_GID in .env}"]
+    network_mode: none
+    command: [adapter]
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        read_only: true
+        bind: {create_host_path: false}
+      - ./socket:/run/sylph
+      - ./manifest:/etc/sylph:ro
+  collector:
+    <<: *locked
+    user: "65532:65532"
+    labels:
+      io.sylph.logs: "true"
+    command: [run, "-interfaces=${SYLPH_INTERFACES:-}", "-filesystems=root"]
+    depends_on: [adapter]
+    volumes:
+      - ./socket:/run/sylph:ro
+      - ./manifest:/etc/sylph:ro
+      - ./binding/keys:/var/lib/sylph/keys
+      - ./binding/spool:/var/lib/sylph/spool

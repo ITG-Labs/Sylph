@@ -3,13 +3,114 @@ package prod
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io/fs"
 	"os"
+	"os/exec"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
+
+func TestMonitoringCompose(t *testing.T) {
+	type service struct {
+		Ports []struct {
+			Published string
+			Target    int
+		}
+		Volumes []struct {
+			Source, Target string
+			ReadOnly       bool `json:"read_only"`
+		}
+		Network     string `json:"network_mode"`
+		Networks    map[string]any
+		Command     []string
+		Image, User string
+		Labels      map[string]string
+		ReadOnly    bool     `json:"read_only"`
+		CapDrop     []string `json:"cap_drop"`
+		Environment map[string]string
+	}
+	render := func(role string, files ...string) map[string]service {
+		t.Helper()
+		args := []string{"compose"}
+		for _, file := range files {
+			if _, err := Files.ReadFile(role + "/" + file); err != nil {
+				t.Fatal(err)
+			}
+			args = append(args, "-f", file)
+		}
+		cmd := exec.Command("docker", append(args, "config", "--format", "json")...)
+		cmd.Dir = role
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "SYLPH_VERSION=local", "SYLPH_CORE_URL=https://example.com", "SYLPH_MONITOR_BOT_TOKEN=synthetic", "SYLPH_MONITOR_CHAT_IDS=1", "SYLPH_DOCKER_GID=998", "POSTGRES_PASSWORD=fixture", "SYLPH_PANEL_DOMAIN=example.com"}
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var config struct {
+			Services map[string]service
+			Networks map[string]struct{ Internal bool }
+		}
+		if err := json.Unmarshal(out, &config); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"vm", "vl"} {
+			if s, ok := config.Services[name]; ok {
+				if len(s.Networks) != 1 || !s.ReadOnly || !slices.Contains(s.CapDrop, "ALL") {
+					t.Fatal("storage privileges")
+				}
+				for n := range s.Networks {
+					if !config.Networks[n].Internal {
+						t.Fatal("external storage network")
+					}
+				}
+			}
+		}
+		return config.Services
+	}
+	ports := func(services map[string]service) []int {
+		var result []int
+		for _, s := range services {
+			for _, p := range s.Ports {
+				v, _ := strconv.Atoi(p.Published)
+				result = append(result, v)
+			}
+		}
+		return result
+	}
+	legacy := render("monitor", "compose.yml")
+	if legacyPublishedPorts := len(ports(legacy)); legacyPublishedPorts != 0 || len(legacy) != 2 {
+		t.Fatal("legacy mode changed")
+	}
+	ext := render("monitor", "compose.yml", "extended.yml")
+	if extendedPublicPorts := ports(ext); !slices.Equal(extendedPublicPorts, []int{9443}) || len(ext["monitor"].Networks) != 2 || ext["monitor"].Environment["SYLPH_MONITOR_EXTENDED"] != "true" {
+		t.Fatal("extended network")
+	}
+	if !slices.Contains(ext["vm"].Command, "-retentionPeriod=90d") || !slices.Contains(ext["vl"].Command, "-retentionPeriod=14d") {
+		t.Fatal("retention")
+	}
+	c := render("collector", "compose.yml")
+	collectorDockerSocket := false
+	for _, v := range c["collector"].Volumes {
+		collectorDockerSocket = collectorDockerSocket || strings.Contains(v.Source, "docker.sock")
+	}
+	if adapterNetwork := c["adapter"].Network; adapterNetwork != "none" || collectorDockerSocket || len(ports(c)) != 0 || len(c) != 2 {
+		t.Fatal("collector isolation")
+	}
+	for _, s := range c {
+		if s.User == "" || strings.HasPrefix(s.User, "0:") || !s.ReadOnly || !slices.Contains(s.CapDrop, "ALL") {
+			t.Fatal("collector privileges")
+		}
+	}
+	if c["collector"].Image != c["adapter"].Image || c["collector"].Labels["io.sylph.logs"] != "true" || c["adapter"].Labels["io.sylph.logs"] != "" {
+		t.Fatal("image or log eligibility")
+	}
+	if render("core", "compose.yml")["core"].Environment["SYLPH_WATCH_BOT_TOKEN"] != "" || render("panel", "compose.yml")["panel"].Environment["SYLPH_MONITOR_URL"] != "" {
+		t.Fatal("implicit enablement")
+	}
+}
 
 func TestFilesCarryEveryRole(t *testing.T) {
 	for _, role := range []string{"core", "panel", "bot", "subs", "node", "monitor"} {
