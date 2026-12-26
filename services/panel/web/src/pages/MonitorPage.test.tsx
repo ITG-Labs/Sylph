@@ -264,6 +264,49 @@ it.each(["hosts", "checks"])("keeps independent results after a later 503 for %s
   }
 })
 
+function deferredResponse() {
+  let resolve!: (response: Response) => void
+  const promise = new Promise<Response>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+it("announces one outage as sources fail in sequence before the deferred overview", async () => {
+  const requests = new Map(["overview", "hosts", "checks", "incidents"].map(path => [root + path, deferredResponse()]))
+  const { calls } = setup("/monitor", true, url => requests.get(url.pathname)?.promise)
+  await waitFor(() => expect(calls).toEqual(expect.arrayContaining([...requests.keys()])))
+  const ui = within(document.querySelector<HTMLElement>(".m-root")!)
+  const fail = async (path: string, remaining: number) => {
+    requests.get(root + path)!.resolve(Response.json({ code: "monitor_unavailable" }, { status: 502 }))
+    await waitFor(() => expect(ui.queryAllByText("Загрузка…")).toHaveLength(remaining))
+    expect(ui.getAllByRole("alert")).toHaveLength(1)
+    return ui.getByRole("alert")
+  }
+  const alert = await fail("checks", 3)
+  expect(alert.textContent).toContain("Мониторинг недоступен")
+  expect(await fail("incidents", 2)).toBe(alert)
+  expect(await fail("hosts", 1)).toBe(alert)
+  expect(await fail("overview", 0)).toBe(alert)
+  expect(ui.queryAllByText("Данные недоступны")).toHaveLength(0)
+})
+
+it("keeps a partial outage visible when the delayed overview succeeds", async () => {
+  const summary = deferredResponse()
+  setup("/monitor", true, url => {
+    if (url.pathname === root + "overview") return summary.promise
+    if (url.pathname === root + "checks") return Response.json({ code: "monitor_unavailable" }, { status: 502 })
+    return live(url)
+  })
+  const alert = await screen.findByRole("alert")
+  expect(alert.textContent).toContain("Мониторинг недоступен")
+  await screen.findByRole("slider")
+  summary.resolve(Response.json(overview))
+  await screen.findByText("Все на связи")
+  expect(screen.getByRole("alert")).toBe(alert)
+  expect(screen.getByText("94%")).toBeTruthy()
+  expect(screen.getByText("Данные недоступны")).toBeTruthy()
+  expect(screen.queryByText("Нет проверок")).toBeNull()
+})
+
 it("shows one outage alert across failed retries, keeps the session and recovers in place", async () => {
   let down = true
   const errors = vi.spyOn(toast, "error")

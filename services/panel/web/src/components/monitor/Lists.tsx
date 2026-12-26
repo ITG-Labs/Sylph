@@ -69,8 +69,7 @@ export function Incidents() {
   return <Area title={filters.status === "active" ? "Активные инциденты" : "Инциденты"}
     action={<More to={link("incidents", { status: null, host_id: null, check_id: null, from: null, to: null })}>Все инциденты</More>}>
     {id ? <>
-      {one.error && <div role="alert">{one.error.message}</div>}
-      {one.isPending && "Загрузка…"}
+      <QueryStatus query={one} />
       {one.data && <><b>{one.data.problem.text}</b><span>{one.data.source} · {one.data.object}</span></>}
     </> : <>
       <QueryStatus query={list} />

@@ -1,11 +1,12 @@
-import { createContext, useContext, type ReactNode } from "react"
+import { createContext, useContext, useSyncExternalStore, type ReactNode } from "react"
+import { useQueryClient } from "@tanstack/react-query"
 import { Link } from "react-router"
 import { ArrowRight, ChevronRight, CircleCheck, Server, TriangleAlert } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Card } from "@/components/ui/card"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { describeError } from "@/lib/errors"
+import { describeError, MonitorError } from "@/lib/errors"
 import { fmtUptime } from "@/lib/format"
 import { moscow, statusText, useMonitorFilters, type Check, type Host, type Incident } from "@/lib/monitor"
 import { blue, number, violet } from "./Graph"
@@ -38,9 +39,28 @@ export function Empty({ children }: { children: ReactNode }) {
   return <div className="m-empty">{children}</div>
 }
 
-type Result = { error: Error | null; isPending: boolean; isPaused: boolean; data?: { stale?: boolean } }
+type Result = { error: Error | null; isPending: boolean; isPaused: boolean; data?: object }
 
 export const MonitorAlert = createContext<string | null>(null)
+
+function isOutage(error: Error | null) {
+  return error instanceof MonitorError && error.status === 502 && error.code !== "bad_reply"
+}
+
+export function MonitorStatus({ summary }: { summary: Result }) {
+  const cache = useQueryClient().getQueryCache()
+  const message = useSyncExternalStore(cache.subscribe, () => {
+    const failed = cache.find({
+      queryKey: ["monitor"], exact: false, type: "active",
+      predicate: q => q.state.fetchStatus !== "paused" && isOutage(q.state.error),
+    })
+    return failed ? describeError(failed.state.error) : null
+  })
+  return <>
+    {message && <div className="text-warning" role="alert">{message}</div>}
+    {(summary.isPaused || (summary.error && !isOutage(summary.error))) && <QueryStatus query={summary} />}
+  </>
+}
 
 export function queryMessage(query: Result) {
   if (query.isPaused) return "Пауза · нет сети"
@@ -52,10 +72,13 @@ export function QueryStatus({ query }: { query: Result }) {
   const message = queryMessage(query)
   if (message) {
     if (message === globalAlert) return query.data ? <small>Данные устарели</small> : null
+    if (!query.isPaused && isOutage(query.error)) {
+      return <small>{query.data ? "Данные устарели" : "Данные недоступны"}</small>
+    }
     return <div className="text-warning" role={query.isPaused ? "status" : "alert"}>{message} {query.data && "Данные устарели."}</div>
   }
   if (query.isPending) return <div role="status" className="m-small">Загрузка…</div>
-  return query.data?.stale ? <div className="text-warning">Данные устарели</div> : null
+  return query.data && "stale" in query.data && query.data.stale ? <div className="text-warning">Данные устарели</div> : null
 }
 
 export function Flag({ location }: { location: string }) {

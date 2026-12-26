@@ -6,7 +6,7 @@ import { toast } from "sonner"
 import { PageHeader } from "@/components/layout/PageHeader"
 import { Overview } from "@/components/monitor/Overview"
 import { Alerts, CheckList, Containers, Hosts, Incidents, LogHosts, Services } from "@/components/monitor/Lists"
-import { MonitorAlert, Pick, queryMessage, QueryStatus, Segments } from "@/components/monitor/Shared"
+import { MonitorAlert, MonitorStatus, Pick, queryMessage, Segments } from "@/components/monitor/Shared"
 import { Button } from "@/components/ui/button"
 import { monitorSearch, moscow, periods, statusText, useMonitor, useMonitorFilters, useMonitorOnline, useVisible, type OverviewData } from "@/lib/monitor"
 import { useMe } from "@/lib/session"
@@ -87,7 +87,7 @@ function Monitor({ section }: { section: string }) {
     <div className="m-nav"><Segments label="Раздел мониторинга" value={section} onChange={go} items={pages} /></div>
     <div className="m-mobile-nav"><Pick label="Раздел мониторинга" value={section} onChange={go} items={pages} /></div>
     <div className="m-stack">
-      {(summary.isError || summary.isPaused) && <QueryStatus query={summary} />}
+      <MonitorStatus summary={summary} />
       {summary.data && !paused && !summary.isError && <Health data={summary.data} />}
       <MonitorAlert value={queryMessage(summary)}>
         <Routes>
