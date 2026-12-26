@@ -42,6 +42,8 @@ func (s *session) checkStorage(ctx context.Context, stream string) {
 	}
 }
 
+const collectorBatchSize = 10
+
 func (s *session) collectors(ctx context.Context) error {
 	if err := s.collectorScanReady(ctx); err != nil {
 		return err
@@ -70,18 +72,31 @@ func (s *session) collectors(ctx context.Context) error {
 	if start > 0 && start < len(ids) {
 		ids = slices.Concat(ids[start:], ids[:start])
 	}
+	limit := s.collectorLimit
+	if limit == 0 {
+		limit = collectorBatchSize
+	}
 	var firstErr error
-	for batch := range slices.Chunk(ids, 10) {
+	committed := false
+	for len(ids) > 0 {
+		n := min(len(ids), limit)
+		batch := ids[:n:n]
+		ids = ids[n:]
 		for len(batch) > 0 {
-			if err := s.collectorScanReady(ctx); err != nil {
-				return errors.Join(firstErr, err)
-			}
 			failed, err := s.collectorBatch(ctx, batch)
 			if err == nil {
 				s.collectorAfter = batch[len(batch)-1]
+				if committed || ctx.Err() != nil {
+					s.collectorLimit = 0
+				}
+				committed = true
+				limit = collectorBatchSize
 				break
 			}
 			if failed < 0 || ctx.Err() != nil || s.api.offline.Load() {
+				if !committed && ctx.Err() != nil && !s.api.offline.Load() {
+					s.collectorLimit = max(1, len(batch)/2)
+				}
 				return errors.Join(firstErr, err)
 			}
 			if firstErr == nil {
@@ -90,6 +105,7 @@ func (s *session) collectors(ctx context.Context) error {
 			batch = slices.Delete(batch, failed, failed+1)
 		}
 	}
+	s.collectorLimit = 0
 	return firstErr
 }
 
@@ -101,6 +117,9 @@ func (s *session) collectorScanReady(ctx context.Context) error {
 }
 
 func (s *session) collectorBatch(ctx context.Context, ids []string) (int, error) {
+	if err := s.collectorScanReady(ctx); err != nil {
+		return -1, err
+	}
 	failed := -1
 	err := s.engine.write(ctx, func(tx *sql.Tx) error {
 		for i, id := range ids {

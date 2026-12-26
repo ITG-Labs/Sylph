@@ -37,6 +37,7 @@ type session struct {
 	stop           context.CancelFunc
 	done           chan struct{}
 	collectorAfter string
+	collectorLimit int
 }
 
 func NewRuntime(cfg *Config, source Source, msg Messenger, heartbeat func(context.Context), log *slog.Logger) *Runtime {

@@ -131,6 +131,78 @@ func TestCollectorScanInterruptedBatch(t *testing.T) {
 	}
 }
 
+func TestCollectorScanRepeatedInterruptions(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		hosts, poison, interrupt, passes int
+	}{
+		{"interrupted-retry", 10, 9, 12, 13},
+		{"short-budget", 10, 0, 4, 13},
+		{"short-budget-with-fault", 24, 9, 5, 27},
+		{"later-batch", 24, 19, 12, 27},
+		{"single-host-budget", 10, 0, 2, 13},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, now := scanFixture(t, tc.hosts)
+			reg := s.api.reg
+			want := tc.hosts
+			source := "collector:" + scanHost(tc.poison)
+			if tc.poison != 0 {
+				registryExec(t, reg, `INSERT INTO incident_snapshots VALUES(?,1,1,0,X'00')`, source)
+				want--
+			}
+			for range tc.passes {
+				ctx, cancel := context.WithCancel(t.Context())
+				writes := 0
+				scanHooks(t, s, nil, func(change sqlite.SQLitePreUpdateData) {
+					if change.TableName == "incident_snapshots" {
+						writes++
+						if writes == tc.interrupt {
+							cancel()
+						}
+					}
+				})
+				err := s.collectors(ctx)
+				cancel()
+				scanHooks(t, s, nil, nil)
+				if err == nil && (tc.poison != 0 || writes >= tc.interrupt) {
+					t.Fatal("lost interruption or host error")
+				}
+				*now = now.Add(3 * time.Second)
+			}
+			if got := incidentCount(t, s.engine, "rule='silence' AND closed_at IS NULL"); got != want {
+				t.Fatalf("after %d passes interrupted at write %d reached %d/%d healthy hosts", tc.passes, tc.interrupt, got, want)
+			}
+			if tc.poison != 0 {
+				if incidentCount(t, s.engine, "source='"+source+"'") != 0 {
+					t.Fatal("committed a partial decision for the poisoned host")
+				}
+				registryExec(t, reg, `DELETE FROM incident_snapshots WHERE source=?`, source)
+			}
+			for pass := range 2 {
+				commits := 0
+				scanHooks(t, s, func() int32 {
+					commits++
+					return 0
+				}, nil)
+				err := s.collectors(t.Context())
+				scanHooks(t, s, nil, nil)
+				recoveryOK(t, err)
+				if commits > (tc.hosts+9)/10+1-pass {
+					t.Fatalf("unrestricted pass %d took %d commits for %d hosts", pass+1, commits, tc.hosts)
+				}
+				var checked, pairs, total int
+				recoveryOK(t, reg.db.QueryRow(`SELECT (SELECT count(*) FROM incident_snapshots WHERE at=?),
+					count(DISTINCT incident_id || ':' || chat),count(*) FROM outbox`, now.UnixNano()).Scan(&checked, &pairs, &total))
+				if checked != tc.hosts || pairs != 2*tc.hosts || total != pairs {
+					t.Fatalf("checked=%d delivery pairs=%d total=%d", checked, pairs, total)
+				}
+				*now = now.Add(3 * time.Second)
+			}
+		})
+	}
+}
+
 func TestCollectorScanIsolatesFaults(t *testing.T) {
 	for _, fault := range []string{"snapshot", "FAIL", "ROLLBACK"} {
 		t.Run(fault, func(t *testing.T) {
