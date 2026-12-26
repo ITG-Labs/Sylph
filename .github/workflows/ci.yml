@@ -51,6 +51,23 @@ jobs:
       - run: go test -race -count=1 ./... ./services/core/... ./services/agent/... ./services/cron/... ./services/subs/... ./services/bot/... ./services/panel/... ./services/monitor/... ./services/collector/... ./tools/sylph/...
       - run: make test-node
       - run: make test-subs
+  monitoring:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.work
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: services/panel/web/package-lock.json
+      - run: npm ci
+        working-directory: services/panel/web
+      - run: google-chrome --version
+      - run: make test-monitor
   lint:
     runs-on: ubuntu-latest
     strategy:
@@ -92,7 +109,7 @@ jobs:
       - run: go build ./... ./services/core/... ./services/agent/... ./services/cron/... ./services/subs/... ./services/bot/... ./services/panel/... ./services/monitor/... ./services/collector/... ./tools/sylph/...
   images:
     if: github.event_name == 'push'
-    needs: [test, lint, web, build]
+    needs: [test, monitoring, lint, web, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read

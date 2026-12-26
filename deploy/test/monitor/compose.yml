@@ -1,0 +1,26 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: sylph_test
+      POSTGRES_USER: sylph
+      POSTGRES_PASSWORD: ${LAB_PASSWORD:?}
+    ports: ["127.0.0.1::5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "sylph", "-d", "sylph_test"]
+      interval: 1s
+      timeout: 3s
+      retries: 45
+  vm:
+    extends:
+      file: storage.yml
+      service: vm
+    command: ["-storageDataPath=/data", "-retentionPeriod=90d", "-search.disableCache", "-loggerLevel=WARN", "-storage.minFreeDiskSpaceBytes=${LAB_VM_RESERVE:-10MiB}"]
+  vl:
+    extends:
+      file: storage.yml
+      service: vl
+    command: ["-storageDataPath=/data", "-retentionPeriod=14d", "-loggerLevel=WARN", "-storage.minFreeDiskSpaceBytes=${LAB_VL_RESERVE:-10MiB}"]
+volumes:
+  vm:
+  vl:

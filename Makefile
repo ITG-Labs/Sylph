@@ -1,4 +1,4 @@
-.PHONY: build test vet lint ca-init cert revoke proto test-db-up test-db-down test-db xray-image test-xray-up test-xray-down test-xray test-node test-subs
+.PHONY: build test vet lint ca-init cert revoke proto test-db-up test-db-down test-db xray-image test-xray-up test-xray-down test-xray test-node test-subs test-monitor test-monitor-load
 
 XRAY_VERSION := $(shell sed -n 's/^XRAY_VERSION=//p' deploy/prod/node/.env.example)
 XRAY_IMAGE := ghcr.io/xtls/xray-core:$(XRAY_VERSION)
@@ -16,6 +16,12 @@ vet:
 
 lint:
 	golangci-lint run $(PKGS)
+
+test-monitor:
+	bash deploy/test/monitor/run.sh acceptance
+
+test-monitor-load:
+	bash deploy/test/monitor/run.sh load
 
 ca-init:
 	go run ./tools/sylphca init --dir ca
