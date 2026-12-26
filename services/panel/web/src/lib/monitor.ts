@@ -1,0 +1,150 @@
+import { useMemo, useSyncExternalStore } from "react"
+import { useSearchParams } from "react-router"
+import { useQuery, type QueryClient, type UseQueryResult } from "@tanstack/react-query"
+import { monitorRequest, qs } from "./api"
+import { MonitorError } from "./errors"
+
+export type Range = "1h" | "6h" | "24h" | "7d" | "30d"
+export const periods: Record<Range, string> = { "1h": "1 ч", "6h": "6 ч", "24h": "24 ч", "7d": "7 дн", "30d": "30 дн" }
+const hours: Record<Range, number> = { "1h": 1, "6h": 6, "24h": 24, "7d": 168, "30d": 720 }
+
+export type Signal = { status: string; source: string; observed_at: string | null; reason: string }
+export type Page<T> = { items: T[]; next_cursor: string; observed_at: string; stale: boolean }
+export type Point = { at: string; min: number | null; avg: number | null; max: number | null }
+export type Series = { label: string; points: Point[] }
+export type Sample = { metric: string; value: number; device?: string; container?: string }
+export type Host = {
+  id: string; name: string; location: string; status: string; collector: Signal
+  samples: Sample[] | null; stale: boolean; logs_allowed: boolean; observed_at: string | null
+}
+export type OverviewData = {
+  observed_at: string; stale: boolean; core: Signal; registry: Signal; core_observed_at: string | null
+  hosts?: number; containers?: number; checks?: number; active_incidents?: number
+  storage?: Record<string, { signal: Signal }> | null; history_gap?: string | null
+  lost_transitions?: number; probe_history_losses?: number
+}
+export type Incident = {
+  id: string; status: "resolved" | "open" | "working"; source: string; object: string; rule: string
+  host_id?: string; check_id?: string; opened_at: string; duration_sec: number; problem: { text: string }
+}
+export type Check = {
+  id: string; name: string; kind: string; signal: Signal; availability: number | null; coverage: number; stale: boolean
+  days: { from: string; successful: number; executed: number; covered_sec: number }[]
+}
+
+const publicFilters = ["range", "resource", "host_id", "check_id", "status", "service", "level", "from", "to", "sort", "q", "tab"]
+type Filters = Record<string, string | null>
+
+export function monitorSearch(search: string, changes: Filters = {}) {
+  const params = new URLSearchParams(search)
+  for (const [k, v] of Object.entries(changes)) {
+    if (v) params.set(k, v)
+    else params.delete(k)
+  }
+  for (const key of [...params.keys()]) if (!publicFilters.includes(key)) params.delete(key)
+  return params.size ? `?${params}` : ""
+}
+
+export function useMonitorFilters() {
+  const [params, setParams] = useSearchParams()
+  const candidate = params.get("range") ?? ""
+  const range: Range = Object.hasOwn(periods, candidate) ? candidate as Range : "1h"
+  const link = (path: string, changes?: Filters) => `/monitor${path ? `/${path}` : ""}${monitorSearch(params.toString(), changes)}`
+  const change = (changes: Filters) => setParams(monitorSearch(params.toString(), changes))
+  return { range, params, link, change }
+}
+
+export function chartWindow(range: Range, end = Date.now()) {
+  return { from: new Date(end - hours[range] * 3600000).toISOString(), to: new Date(end).toISOString() }
+}
+
+function onVisibility(change: () => void) {
+  document.addEventListener("visibilitychange", change)
+  return () => document.removeEventListener("visibilitychange", change)
+}
+
+export function useVisible() {
+  return useSyncExternalStore(onVisibility, () => document.visibilityState === "visible")
+}
+
+export function useMonitorQuery<T>(key: readonly unknown[], load: (signal: AbortSignal) => Promise<T>, enabled = true): UseQueryResult<T, Error> {
+  const visible = useVisible()
+  return useQuery({
+    queryKey: ["monitor", ...key],
+    queryFn: ({ signal }) => load(signal),
+    enabled: visible && enabled,
+    staleTime: 10000,
+    refetchInterval: 10000,
+    retry: false,
+    gcTime: 0,
+  })
+}
+
+function usePathKey(path: string) {
+  return useMemo(() => /^\/?logs[?/]/.test(path) ? `logs:${crypto.randomUUID()}` : path, [path])
+}
+
+export function useMonitor<T>(path: string, enabled = true): UseQueryResult<T, Error> {
+  const key = usePathKey(path)
+  return useMonitorQuery([key], signal => monitorRequest<T>("GET", path, undefined, signal), enabled)
+}
+
+async function collect<T>(read: (cursor: string) => Promise<Page<T>>, key: (item: T) => string, maxPages: number) {
+  const items = new Map<string, T>()
+  const cursors = new Set<string>()
+  let stale = false
+  let cursor = ""
+  let page: Page<T>
+  do {
+    if (cursors.has(cursor) || cursors.size >= maxPages) throw new MonitorError(502, "bad_reply")
+    cursors.add(cursor)
+    page = await read(cursor)
+    stale ||= page.stale
+    for (const item of page.items) items.set(key(item), item)
+    cursor = page.next_cursor
+  } while (cursor)
+  return { ...page, stale, items: [...items.values()] }
+}
+
+export function useMonitorList<T extends { id: string }>(path: string, enabled = true) {
+  const key = usePathKey(path)
+  return useMonitorQuery(["list", key], signal => collect<T>(cursor => {
+    signal.throwIfAborted()
+    const suffix = cursor ? (path.includes("?") ? "&" : "?") + new URLSearchParams({ cursor }) : ""
+    return monitorRequest("GET", path + suffix, undefined, signal)
+  }, item => item.id, 100), enabled)
+}
+
+export type SeriesFilter = { host_id: string; metric: string; from: string; to: string; container?: string }
+
+export function readSeries(client: QueryClient, filter: SeriesFilter, signal: AbortSignal) {
+  return collect<Series>(cursor => {
+    signal.throwIfAborted()
+    const path = "series" + qs({ ...filter, cursor })
+    return client.fetchQuery({
+      queryKey: ["monitor", path],
+      queryFn: () => monitorRequest<Page<Series>>("GET", path, undefined, signal),
+      staleTime: 0, gcTime: 0, retry: false,
+    })
+  }, series => series.label, 64)
+}
+
+const statuses: Record<string, string> = {
+  up: "На связи", down: "Недоступен", paused: "Пауза", unsupported: "Не поддерживается", unknown: "Неизвестно",
+  stale: "Данные устарели", reenroll_required: "Требуется повторная регистрация", revoked: "Доступ отозван",
+  pending: "Ожидает подключения", running: "Запущен", exited: "Завершён",
+}
+
+export function statusText(status: string) {
+  return statuses[status] ?? status
+}
+
+export function moscow(at: string, format: "time" | "date" | "short" | "long" | "clock" = "short") {
+  const date = format !== "time" && format !== "clock"
+  const time = format !== "date"
+  return new Date(at).toLocaleString("ru-RU", {
+    timeZone: "Europe/Moscow", day: date ? "2-digit" : undefined, month: date ? "2-digit" : undefined,
+    hour: time ? "2-digit" : undefined, minute: time ? "2-digit" : undefined,
+    second: format === "long" || format === "clock" ? "2-digit" : undefined,
+  })
+}

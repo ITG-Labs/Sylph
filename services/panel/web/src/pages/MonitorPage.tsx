@@ -1,0 +1,102 @@
+import { useEffect, useState, type ReactElement } from "react"
+import { useQueryClient } from "@tanstack/react-query"
+import { Bell, RefreshCw } from "lucide-react"
+import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router"
+import { toast } from "sonner"
+import { PageHeader } from "@/components/layout/PageHeader"
+import { Overview } from "@/components/monitor/Overview"
+import { Alerts, CheckList, Containers, Hosts, Incidents, LogHosts, Services } from "@/components/monitor/Lists"
+import { Pick, QueryStatus, Segments } from "@/components/monitor/Shared"
+import { Button } from "@/components/ui/button"
+import { monitorSearch, moscow, periods, statusText, useMonitor, useMonitorFilters, useVisible, type OverviewData } from "@/lib/monitor"
+import { useMe } from "@/lib/session"
+import { PlaceholderPage } from "./PlaceholderPage"
+import "@/components/monitor/monitor.css"
+
+const pages = { home: "Обзор", servers: "Серверы", services: "Сервисы", checks: "Проверки", incidents: "Инциденты", logs: "Журналы" }
+
+export function MonitorPage(): ReactElement {
+  const me = useMe()
+  const { pathname, search } = useLocation()
+  if (!me.data?.monitor_enabled) return <PlaceholderPage title="Страница не найдена" />
+  const safe = monitorSearch(search)
+  if (safe !== search) return <Navigate to={pathname + safe} replace />
+  const section = pathname.split("/")[2] || "home"
+  if (!Object.hasOwn(pages, section)) return <PlaceholderPage title="Страница не найдена" />
+  return <Monitor section={section} />
+}
+
+function Health({ data }: { data: OverviewData }) {
+  const offline = data.registry?.status === "down"
+  const coreTime = data.core_observed_at && `${moscow(data.core_observed_at)} МСК`
+  return <div className="m-health text-warning">
+    {offline && <div>Реестр недоступен</div>}
+    {data.stale && <div>Core: {statusText(data.core.status)} · {coreTime
+      ? `${offline && data.core.status === "up" ? "последние данные" : "данные устарели"}, ${coreTime}` : "нет данных"}</div>}
+    {Object.entries(data.storage ?? {}).map(([key, { signal }]) => signal.status !== "up" &&
+      <div key={key}>Хранилище {key === "metrics" ? "метрик" : "журналов"}: {signal.status === "warning" ? "отклоняет записи" : "недоступно"}</div>)}
+    {data.history_gap && <div>Пропуск в истории · {moscow(data.history_gap)} МСК</div>}
+    {!!data.lost_transitions && <div>Потерянные события: {data.lost_transitions}</div>}
+    {!!data.probe_history_losses && <div>Потери истории проверок: {data.probe_history_losses}</div>}
+  </div>
+}
+
+function Monitor({ section }: { section: string }) {
+  const { link, range, change } = useMonitorFilters()
+  const navigate = useNavigate()
+  const client = useQueryClient()
+  const visible = useVisible()
+  const summary = useMonitor<OverviewData>("overview")
+  const [alerts, setAlerts] = useState(false)
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    if (!visible) void client.cancelQueries({ queryKey: ["monitor"] })
+  }, [client, visible])
+  const go = (key: string) => navigate(link(key === "home" ? "" : key))
+  const refresh = async () => {
+    setBusy(true)
+    try {
+      await client.refetchQueries({ queryKey: ["monitor"], type: "active" }, { throwOnError: true, cancelRefetch: false })
+      if (client.getQueryData(["me"])) toast.success("Данные обновлены")
+    } catch {
+      toast.error("Не все данные мониторинга обновлены")
+    } finally {
+      setBusy(false)
+    }
+  }
+  const time = summary.data && `${moscow(summary.data.observed_at, "clock")} МСК`
+  return <div className="m-root">
+    <PageHeader title="Мониторинг" description={<span className="m-live">
+      <i className="m-dot" data-error={!visible || summary.isError || !time} />
+      {!visible ? "Пауза" : time ? `${summary.error ? "Устарело" : "Обновлено в"} ${time}` : summary.error ? "Ошибка обновления" : "Загрузка…"}
+    </span>} actions={<>
+      {(section === "home" || section === "servers") && <Pick label="Период графиков" value={range}
+        onChange={range => change({ range })} items={periods} className="w-auto rounded-full" />}
+      <Button size="icon" variant="outline" aria-label="Обновить" title="Обновить" disabled={busy || !visible} onClick={refresh}>
+        <RefreshCw className={busy ? "animate-spin" : ""} />
+      </Button>
+      <Button variant="outline" aria-label="Оповещения" title="Оповещения" onClick={() => setAlerts(true)}>
+        <Bell /><span>Оповещения</span>
+      </Button>
+    </>} />
+    <div className="m-nav"><Segments label="Раздел мониторинга" value={section} onChange={go} items={pages} /></div>
+    <div className="m-mobile-nav"><Pick label="Раздел мониторинга" value={section} onChange={go} items={pages} /></div>
+    <div className="m-stack">
+      {summary.isError && <QueryStatus query={summary} />}
+      {summary.data && <Health data={summary.data} />}
+      <Routes>
+        <Route index element={<Overview data={summary.data} />} />
+        <Route path="servers" element={<Hosts />} />
+        <Route path="servers/:id" element={<Hosts />} />
+        <Route path="servers/containers" element={<Containers />} />
+        <Route path="services/*" element={<Services />} />
+        <Route path="checks" element={<CheckList />} />
+        <Route path="incidents" element={<Incidents />} />
+        <Route path="incidents/:id" element={<Incidents />} />
+        <Route path="logs" element={<LogHosts />} />
+        <Route path="*" element={<PlaceholderPage title="Страница не найдена" />} />
+      </Routes>
+    </div>
+    {alerts && <Alerts onClose={() => setAlerts(false)} />}
+  </div>
+}

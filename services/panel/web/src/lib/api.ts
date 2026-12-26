@@ -1,11 +1,40 @@
-import { ApiError } from "./errors"
+import { ApiError, MonitorError } from "./errors"
 
-type Method = "GET" | "POST" | "PATCH" | "PUT" | "DELETE"
+export type Method = "GET" | "POST" | "PATCH" | "PUT" | "DELETE"
+export type Session = { name: string; monitor_enabled: boolean }
 
 let onUnauthorized: (() => void) | null = null
 
-export function setUnauthorizedHandler(fn: () => void) {
+export function setUnauthorizedHandler(fn: (() => void) | null) {
   onUnauthorized = fn
+}
+
+export async function monitorRequest<T>(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const suffix = path.replace(/^\//, "")
+  if (!/^[a-z0-9-]+(?:\/[a-z0-9-]+)*$/.test(suffix.split("?")[0])) throw new MonitorError(400)
+  const headers: Record<string, string> = { "X-Sylph-Panel": "1" }
+  if (body !== undefined) headers["Content-Type"] = "application/json"
+  let res: Response
+  let data: unknown
+  try {
+    res = await fetch(`/api/monitor/v1/admin/${suffix}`, {
+      method, headers, signal, cache: "no-store", credentials: "same-origin", redirect: "error",
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    if (res.status === 204) return undefined as T
+    data = await res.json()
+  } catch (error) {
+    if (signal?.aborted) throw new DOMException("Отменено", "AbortError")
+    if (error instanceof SyntaxError) throw new MonitorError(502, "bad_reply")
+    throw new MonitorError(0, "network")
+  }
+  if (!res.ok) {
+    const e = data as { code?: string; field?: string } | null
+    if (res.status === 401 && e?.code === "unauthorized") onUnauthorized?.()
+    throw new MonitorError(res.status, e?.code, e?.field)
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new MonitorError(502, "bad_reply")
+  return data as T
 }
 
 async function request<T>(method: Method, url: string, body?: unknown): Promise<T> {
@@ -59,9 +88,9 @@ export const core = {
 }
 
 export const auth = {
-  me: () => request<{ name: string }>("GET", "/auth/me"),
+  me: () => request<Session>("GET", "/auth/me"),
   login: (name: string, password: string, code: string) =>
-    request<{ name: string }>("POST", "/auth/login", { name, password, code }),
+    request<Session>("POST", "/auth/login", { name, password, code }),
   logout: () => request<{ ok: boolean }>("POST", "/auth/logout"),
 }
 
