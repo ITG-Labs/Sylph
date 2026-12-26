@@ -117,7 +117,7 @@ func (e *engineReader) readLogs(ctx context.Context, r *dockerResult, c dockerCo
 		r.Cursors[c.ID] = cursor
 		return "eligible", true
 	}
-	path := "/containers/" + c.ID + "/logs?stdout=1&stderr=1&timestamps=1&since=" + dockerTimestamp(cursor.At) + "&until=" + dockerTimestamp(now)
+	path := "/containers/" + c.ID + "/logs?stdout=1&timestamps=1&since=" + dockerTimestamp(cursor.At) + "&until=" + dockerTimestamp(now)
 	if !e.verified(ctx, c, q.PolicyUntil) {
 		return "unavailable", false
 	}
@@ -165,7 +165,14 @@ func parseFrames(body io.Reader, id installedContainer, cursor LogCursor, now ti
 		}
 		stamp, line, found := bytes.Cut(frame, []byte(" "))
 		at, err := time.Parse(time.RFC3339Nano, string(stamp))
-		if !found || err != nil || at.Before(pos.At) {
+		if !found || err != nil {
+			return nil, cursor, false
+		}
+		if header[0] == 2 {
+			consumed += len(header) + size
+			continue
+		}
+		if at.Before(pos.At) {
 			return nil, cursor, false
 		}
 		if at.After(now) {

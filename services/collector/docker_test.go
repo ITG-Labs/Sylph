@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,6 +37,7 @@ type engineFixture struct {
 	reads, inspects map[string]int
 	onInspect       func(*fixtureContainer, int)
 	onLogs          func(*fixtureContainer)
+	logQuery        url.Values
 	logs            []byte
 	requests, tick  int
 	fail, redirect  bool
@@ -117,7 +119,8 @@ func (f *engineFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				f.onLogs(c)
 			}
 			q := r.URL.Query()
-			if q.Get("timestamps") != "1" || q.Get("stdout") != "1" || q.Get("stderr") != "1" || q.Get("since") == "" || q.Get("until") == "" || q.Get("follow") != "" {
+			f.logQuery = q
+			if q.Get("timestamps") != "1" || q.Get("stdout") != "1" || q.Has("stderr") || q.Get("since") == "" || q.Get("until") == "" || q.Get("follow") != "" {
 				http.Error(w, "unsafe", http.StatusBadRequest)
 				return
 			}

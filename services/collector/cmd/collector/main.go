@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/signal"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ITG-Labs/sylph/pkg/logging"
 	"github.com/ITG-Labs/sylph/pkg/telemetry"
 	"github.com/ITG-Labs/sylph/services/collector"
 )
@@ -49,15 +51,32 @@ func run(args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 {
-		return fmt.Errorf("run accepts no positional arguments")
+	return runWithLogs(os.Stdout, func() error {
+		if flags.NArg() != 0 {
+			return fmt.Errorf("run accepts no positional arguments")
+		}
+		return collect(*keys, *spool, names(*interfaces), names(*filesystems))
+	})
+}
+
+func runWithLogs(out io.Writer, fn func() error) error {
+	logger := logging.NewWithWriter("collector", "info", out)
+	logger.Info("starting")
+	if err := fn(); err != nil {
+		logger.Error("fatal")
+		return err
 	}
-	client, err := telemetry.LoadClient(*keys)
+	logger.Info("stopped")
+	return nil
+}
+
+func collect(keys, spool string, interfaces, filesystems []string) error {
+	client, err := telemetry.LoadClient(keys)
 	if err != nil {
 		return err
 	}
 	c := client.Credential()
-	q, err := collector.OpenSpool(*spool, c.HostID, c.Generation)
+	q, err := collector.OpenSpool(spool, c.HostID, c.Generation)
 	if err != nil {
 		return err
 	}
@@ -67,7 +86,7 @@ func run(args []string) error {
 		Docker: &collector.DockerSource{Socket: "/run/sylph/adapter.sock"},
 		Sampler: &collector.Sampler{
 			Proc: os.DirFS("/host/proc"), Sys: os.DirFS("/host/sys"),
-			Interfaces: names(*interfaces), Filesystems: names(*filesystems), Disk: diskUsage,
+			Interfaces: interfaces, Filesystems: filesystems, Disk: diskUsage,
 		},
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

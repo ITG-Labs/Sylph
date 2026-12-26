@@ -37,12 +37,101 @@ func installFixture(t *testing.T, path string, allow bool, cs ...fixtureContaine
 func fixtureFrames(lines ...string) []byte {
 	var data []byte
 	for _, line := range lines {
-		payload := dockerTime.Add(-time.Second).Format(time.RFC3339Nano) + " " + line + "\n"
-		data = append(data, 1, 0, 0, 0)
-		data = binary.BigEndian.AppendUint32(data, uint32(len(payload)))
-		data = append(data, payload...)
+		data = append(data, fixtureFrame(1, dockerTime.Add(-time.Second), line)...)
 	}
 	return data
+}
+
+func fixtureFrame(stream byte, at time.Time, line string) []byte {
+	payload := at.Format(time.RFC3339Nano) + " " + line + "\n"
+	header := binary.BigEndian.AppendUint32([]byte{stream, 0, 0, 0}, uint32(len(payload)))
+	return append(header, payload...)
+}
+
+func TestLogIdentityStdoutQuery(t *testing.T) {
+	c := containerFixture("a", "collector")
+	f, s, manifest := startFixture(t, c)
+	installFixture(t, manifest, true, c)
+	s.PolicyUntil = dockerTime.Add(time.Hour)
+	since := dockerTime.Add(-time.Second)
+	s.Cursors = map[string]LogCursor{c.id: {At: since}}
+	if _, _, _, err := s.Read(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.edit(func() {
+		q := f.logQuery
+		if q.Get("stdout") != "1" || q.Get("timestamps") != "1" || q.Has("stderr") ||
+			q.Get("since") != fmt.Sprintf("%d.123456789", since.Unix()) || q.Get("until") != fmt.Sprintf("%d.123456789", dockerTime.Unix()) {
+			t.Fatal("unexpected log query", q)
+		}
+	})
+}
+
+func TestLogIdentityMixedStreams(t *testing.T) {
+	c := containerFixture("a", "collector")
+	f, s, manifest := startFixture(t, c)
+	installFixture(t, manifest, true, c)
+	s.PolicyUntil = dockerTime.Add(time.Hour)
+	const start = `{"time":"2026-12-22T11:59:58Z","level":"INFO","msg":"starting","service":"collector","error":"canary"}`
+	const stop = `{"time":"2026-12-22T11:59:59Z","level":"INFO","msg":"stopped","service":"collector"}`
+	at := dockerTime.Add(-time.Second)
+	read := func(t *testing.T, diagnostic []byte) []telemetry.Record {
+		t.Helper()
+		f.edit(func() {
+			f.logs = bytes.Join([][]byte{fixtureFrames(start), diagnostic, fixtureFrames(stop)}, nil)
+		})
+		_, _, logs, err := s.Read(t.Context())
+		if err != nil || len(logs) != 2 || logs[0].Message != "starting" || logs[1].Message != "stopped" ||
+			len(logs[0].Fields) != 0 || logs[0].ID == logs[1].ID || !s.NextCursors[c.id].At.Equal(dockerTime) {
+			t.Fatalf("unexpected page: %v %v %v", err, logs, s.NextCursors)
+		}
+		return logs
+	}
+	original := read(t, nil)
+	for name, diagnostic := range map[string][]byte{
+		"earlier": fixtureFrame(2, at.Add(-time.Microsecond), "diagnostic"),
+		"json":    fixtureFrame(2, at, start),
+	} {
+		t.Run(name, func(t *testing.T) {
+			replay := read(t, diagnostic)
+			if replay[0].ID != original[0].ID || replay[1].ID != original[1].ID {
+				t.Fatal("stderr changed stdout IDs", replay)
+			}
+		})
+	}
+}
+
+func TestLogIdentityDiagnosticBudget(t *testing.T) {
+	id := installedContainer{Instance: strings.Repeat("a", 64), Service: "core"}
+	at := dockerTime.Add(-time.Second)
+	cursor := LogCursor{At: at}
+	line := fixtureFrames(`{"time":"2026-12-22T11:59:58Z","level":"INFO","msg":"starting","service":"core"}`)
+	diagnostic := fixtureFrame(2, at, strings.Repeat("x", 64000))
+	flood := bytes.Repeat(diagnostic, 70)
+	body := bytes.NewReader(bytes.Join([][]byte{line, flood, line}, nil))
+	page, pos, ok := parseFrames(body, id, cursor, dockerTime, 500)
+	if !ok || len(page) != 1 || pos != (LogCursor{At: at, Offset: 1}) || body.Len() <= len(line) {
+		t.Fatal("diagnostics exceeded budget or advanced cursor", ok, pos, body.Len())
+	}
+	tail, next, ok := parseFrames(bytes.NewReader(bytes.Join([][]byte{line, line}, nil)), id, pos, dockerTime, 500)
+	if !ok || len(tail) != 1 || tail[0].ID == page[0].ID || !next.At.Equal(dockerTime) {
+		t.Fatal("lost same-timestamp stdout after diagnostics", ok, tail, next)
+	}
+}
+
+func TestLogIdentityMalformedFrames(t *testing.T) {
+	at := dockerTime.Add(-time.Second)
+	cursor := LogCursor{At: at.Add(-time.Second)}
+	diagnostic := fixtureFrame(2, at, "diagnostic")
+	badStamp := bytes.Clone(diagnostic)
+	badStamp[8] = 'x'
+	for _, bad := range [][]byte{diagnostic[:5], diagnostic[:len(diagnostic)-1], badStamp, fixtureFrame(3, at, "unknown"), fixtureFrame(1, cursor.At, "earlier")} {
+		frames := append(fixtureFrames("filtered"), bad...)
+		_, next, ok := parseFrames(bytes.NewReader(frames), installedContainer{}, cursor, dockerTime, 500)
+		if ok || next != cursor {
+			t.Fatal("accepted malformed frame", bad, next)
+		}
+	}
 }
 
 func TestLogIdentity(t *testing.T) {
