@@ -55,6 +55,12 @@ func (rt *Runtime) Run(parent context.Context) error {
 		return err
 	}
 	defer listener.Close()
+	return rt.serve(parent, front, listener, 10*time.Second, func(ctx context.Context) error {
+		return rt.open(ctx, true)
+	})
+}
+
+func (rt *Runtime) serve(parent context.Context, front *API, listener net.Listener, grace time.Duration, initial func(context.Context) error) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	defer func() {
@@ -66,11 +72,38 @@ func (rt *Runtime) Run(parent context.Context) error {
 			rt.lock.Close()
 		}
 	}()
-	if err := rt.open(ctx, true); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return err
+	lock, lockErr := lockRegistry(ctx, rt.cfg.RegistryDir, true)
+	if errors.Is(lockErr, syscall.EWOULDBLOCK) {
+		return lockErr
+	}
+	rt.lock = lock
+	var workers sync.WaitGroup
+	ready := make(chan struct{})
+	workers.Go(func() {
+		err := lockErr
+		if err == nil {
+			err = initial(ctx)
 		}
-		rt.fail(err)
+		if err != nil && ctx.Err() == nil {
+			rt.fail(err)
+		}
+		close(ready)
+		periodic(ctx, time.Second, func() { rt.checkRegistry(ctx) })
+	})
+	select {
+	case <-ready:
+	case <-time.After(grace):
+		rt.guard.Lock()
+		if ctx.Err() == nil && rt.current.Load() == nil && !rt.outage.active {
+			rt.log.Warn("registry_unavailable", "cause", "registry startup still pending")
+			rt.beginFailure(nil)
+		}
+		rt.guard.Unlock()
+	case <-ctx.Done():
+	}
+	if ctx.Err() != nil {
+		workers.Wait()
+		return nil
 	}
 	cold := front.Handler()
 	server := &http.Server{
@@ -91,14 +124,12 @@ func (rt *Runtime) Run(parent context.Context) error {
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second,
 		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10,
 	}
-	var workers sync.WaitGroup
 	serverErr := make(chan error, 1)
 	workers.Go(func() { serverErr <- server.ServeTLS(listener, "", "") })
 	commands := &Monitor{src: rt.source, msg: rt.msg, chats: rt.cfg.ChatIDs, loc: rt.cfg.Location, log: rt.log, now: rt.now}
 	workers.Go(func() { commands.Poll(ctx) })
 	workers.Go(func() { rt.heartbeat(ctx) })
 	workers.Go(func() { rt.pollCore(ctx) })
-	workers.Go(func() { periodic(ctx, time.Second, func() { rt.checkRegistry(ctx) }) })
 	workers.Go(func() { periodic(ctx, 2*time.Second, func() { rt.deliver(ctx) }) })
 	schedule := func(every, budget time.Duration, run func(*session, context.Context)) {
 		workers.Go(func() {
@@ -118,6 +149,7 @@ func (rt *Runtime) Run(parent context.Context) error {
 	}
 	schedule(3*time.Second, 5*time.Second, (*session).collectors)
 	schedule(time.Minute, 15*time.Second, (*session).maintain)
+	var err error
 	select {
 	case <-ctx.Done():
 	case err = <-serverErr:
@@ -149,6 +181,9 @@ func periodic(ctx context.Context, every time.Duration, work func()) {
 }
 
 func (rt *Runtime) open(ctx context.Context, initialize bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if rt.lock == nil {
 		lock, err := lockRegistry(ctx, rt.cfg.RegistryDir, initialize)
 		if err != nil {
@@ -190,10 +225,6 @@ func (rt *Runtime) attach(ctx context.Context, api *API) (*session, error) {
 	if err = e.ImportLegacy(ctx, rt.cfg.StatePath); err != nil {
 		return nil, err
 	}
-	rt.delivery.Lock()
-	defer rt.delivery.Unlock()
-	rt.guard.Lock()
-	defer rt.guard.Unlock()
 	s := &session{api: api, engine: e, runner: NewRunner(e, v)}
 	s.runner.OnWarm = func(o ProbeObservation, cause error) {
 		rt.fail(cause)
@@ -204,17 +235,33 @@ func (rt *Runtime) attach(ctx context.Context, api *API) (*session, error) {
 	if err := rt.live.loadCore(ctx, api.reg); err != nil {
 		return nil, err
 	}
-	if rt.outage.active {
+	rt.guard.Lock()
+	cold := rt.outage.active
+	rt.guard.Unlock()
+	var base emergency
+	if !cold {
+		if err := s.runner.reload(ctx); err != nil {
+			return nil, err
+		}
+		base, err = s.readBaseline(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	rt.delivery.Lock()
+	defer rt.delivery.Unlock()
+	rt.guard.Lock()
+	defer rt.guard.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	recovering := rt.outage.active
+	if recovering {
 		if err := rt.reconcile(ctx, s); err != nil {
 			return nil, err
 		}
 	} else {
-		if err := s.runner.reload(ctx); err != nil {
-			return nil, err
-		}
-		if err := rt.baseline(ctx, s); err != nil {
-			return nil, err
-		}
+		rt.outage = base
 	}
 	rt.live.local = map[string]time.Time{"monitor-server": api.server.Leaf.NotAfter, "collector-ca": api.collectorCA.NotAfter}
 	api.SetSink(v)
@@ -228,6 +275,9 @@ func (rt *Runtime) attach(ctx context.Context, api *API) (*session, error) {
 	}
 	s.handler = api.Handler()
 	rt.current.Store(s)
+	if recovering {
+		rt.requestRefresh()
+	}
 	return s, nil
 }
 

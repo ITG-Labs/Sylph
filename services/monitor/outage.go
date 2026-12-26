@@ -38,11 +38,16 @@ type pendingAlert struct {
 	confirmed []int64
 }
 
-func (rt *Runtime) baseline(ctx context.Context, s *session) error {
+func (s *session) readBaseline(ctx context.Context) (emergency, error) {
 	var base emergency
 	err := s.engine.write(ctx, func(tx *sql.Tx) error {
 		return base.load(ctx, tx)
 	})
+	return base, err
+}
+
+func (rt *Runtime) baseline(ctx context.Context, s *session) error {
+	base, err := s.readBaseline(ctx)
 	if err == nil {
 		rt.outage = base
 	}
@@ -330,9 +335,7 @@ func (rt *Runtime) reconcile(ctx context.Context, s *session) error {
 func (rt *Runtime) checkRegistry(ctx context.Context) {
 	s := rt.current.Load()
 	if s == nil {
-		if err := rt.open(ctx, false); err == nil {
-			rt.requestRefresh()
-		}
+		_ = rt.open(ctx, false)
 		return
 	}
 	call, cancel := context.WithTimeout(ctx, 4*time.Second)

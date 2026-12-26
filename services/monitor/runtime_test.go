@@ -2,16 +2,20 @@ package monitor
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -87,6 +91,270 @@ func TestExtendedRuntime(t *testing.T) {
 	}
 	if body := f.adminCall(t, "GET", "overview", "", 200); !strings.Contains(body, `"stale":true`) || !strings.Contains(body, f.now.Format(time.RFC3339)) {
 		t.Fatal(body)
+	}
+}
+
+type startupSource struct {
+	reads atomic.Int32
+}
+
+func (s *startupSource) State(context.Context) (*State, error) {
+	s.reads.Add(1)
+	return &State{Problems: []Problem{}}, nil
+}
+
+func TestExtendedRuntimeStartupLock(t *testing.T) {
+	f := setupEnrollment(t)
+	msg := &runtimeMessages{}
+	rt := testRuntime(t, f, msg)
+	rt.cfg.RegistryDir = f.api.reg.dir
+	source := &startupSource{}
+	rt.source = source
+	var beats atomic.Int32
+	rt.heartbeat = func(context.Context) { beats.Add(1) }
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := rt.Run(ctx); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatal("expected registry lock conflict", err)
+	}
+	if msg.pollers.Load() != 0 || beats.Load() != 0 || source.reads.Load() != 0 || len(msg.take()) != 0 || rt.current.Load() != nil {
+		t.Fatal("competing Monitor started")
+	}
+}
+
+type startupRun struct {
+	rt       *Runtime
+	msg      runtimeMessages
+	source   startupSource
+	beats    atomic.Int32
+	addr     string
+	cancel   context.CancelFunc
+	unblock  func()
+	canceled chan struct{}
+	result   chan error
+	done     chan struct{}
+}
+
+func blockStartup(t *testing.T, f *enrollmentFixture, grace time.Duration) *startupRun {
+	t.Helper()
+	run := &startupRun{canceled: make(chan struct{}), result: make(chan error, 1), done: make(chan struct{})}
+	rt := testRuntime(t, f, &run.msg)
+	run.rt = rt
+	rt.cfg.RegistryDir = f.api.reg.dir
+	rt.cfg.ChatIDs = []int64{11}
+	recoveryOK(t, f.api.reg.Close())
+	front, err := newFrontend(rt.cfg)
+	recoveryOK(t, err)
+	listener, err := net.Listen("tcp", rt.cfg.Listen)
+	recoveryOK(t, err)
+	t.Cleanup(func() { listener.Close() })
+	run.addr = "https://" + listener.Addr().String()
+	rt.source = &run.source
+	rt.heartbeat = func(ctx context.Context) {
+		run.beats.Add(1)
+		<-ctx.Done()
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	run.unblock = sync.OnceFunc(func() { close(release) })
+	initial := func(ctx context.Context) error {
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			close(run.canceled)
+			<-release
+		}
+		err := rt.open(ctx, true)
+		run.result <- err
+		return err
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	run.cancel = cancel
+	var runErr error
+	go func() {
+		defer close(run.done)
+		runErr = rt.serve(ctx, front, listener, grace, initial)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		run.unblock()
+		select {
+		case <-run.done:
+			recoveryOK(t, runErr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("shutdown stalled")
+		}
+	})
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("initial open did not start")
+	}
+	run.assertLocked(t)
+	return run
+}
+
+func (run *startupRun) assertLocked(t *testing.T) {
+	t.Helper()
+	lock, err := lockRegistry(t.Context(), run.rt.cfg.RegistryDir, false)
+	if lock != nil {
+		lock.Close()
+	}
+	if !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatal("registry lock not held", err)
+	}
+}
+
+func (run *startupRun) wait(t *testing.T, what string, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	for !ready() {
+		if time.Now().After(deadline) {
+			t.Fatalf("waiting for %s: pollers=%d heartbeat=%d Core reads=%d", what, run.msg.pollers.Load(), run.beats.Load(), run.source.reads.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func (run *startupRun) workersStarted() bool {
+	return run.msg.pollers.Load() > 0 && run.beats.Load() > 0 && run.source.reads.Load() > 0
+}
+
+func TestExtendedRuntimeStartup(t *testing.T) {
+	t.Run("fast", func(t *testing.T) {
+		run := blockStartup(t, setupEnrollment(t), 10*time.Second)
+		run.unblock()
+		run.wait(t, "workers", run.workersStarted)
+		run.rt.live.mu.Lock()
+		defer run.rt.live.mu.Unlock()
+		if run.rt.current.Load() == nil || !run.rt.live.gap.IsZero() {
+			t.Fatal("healthy startup reported an outage")
+		}
+		for _, m := range run.msg.take() {
+			if strings.Contains(m.text, "SQLite") {
+				t.Fatal("spurious registry notification", m)
+			}
+		}
+	})
+	t.Run("attach", func(t *testing.T) {
+		f := setupEnrollment(t)
+		registryExec(t, f.api.reg, "INSERT INTO incident_snapshots VALUES('core-view',1,1,0,?)", []byte(`{"problems":[]}`))
+		run := blockStartup(t, f, time.Second)
+		run.rt.live.mu.Lock()
+		defer run.rt.live.mu.Unlock()
+		run.unblock()
+		run.wait(t, "heartbeat during cache load", func() bool { return run.beats.Load() > 0 })
+		if run.rt.current.Load() != nil {
+			t.Fatal("published incomplete session")
+		}
+	})
+	for mode, grace := range map[string]time.Duration{"cancel": 10 * time.Millisecond, "cancel-during-grace": 10 * time.Second} {
+		t.Run(mode, func(t *testing.T) {
+			run := blockStartup(t, setupEnrollment(t), grace)
+			if mode == "cancel" {
+				run.wait(t, "workers", run.workersStarted)
+			}
+			run.cancel()
+			select {
+			case <-run.canceled:
+			case <-time.After(3 * time.Second):
+				t.Fatal("open did not receive cancellation")
+			}
+			run.assertLocked(t)
+			select {
+			case <-run.done:
+				t.Fatal("returned before open finished")
+			default:
+			}
+			run.unblock()
+			select {
+			case <-run.done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("shutdown stalled")
+			}
+			if run.rt.current.Load() != nil || mode == "cancel-during-grace" && (run.beats.Load() != 0 || run.msg.pollers.Load() != 0 || run.source.reads.Load() != 0 || len(run.msg.take()) != 0) {
+				t.Fatal("started after cancellation")
+			}
+			lock, err := lockRegistry(t.Context(), run.rt.cfg.RegistryDir, false)
+			recoveryOK(t, err)
+			recoveryOK(t, lock.Close())
+		})
+	}
+	for _, mode := range []string{"slow", "retry"} {
+		t.Run(mode, func(t *testing.T) {
+			f := setupEnrollment(t)
+			cert, identity := f.enroll(t, "")
+			run := blockStartup(t, f, 10*time.Millisecond)
+			rt, msg := run.rt, &run.msg
+			run.wait(t, "workers", run.workersStarted)
+			var alarm []sent
+			run.wait(t, "emergency delivery", func() bool {
+				alarm = msg.take()
+				return len(alarm) > 0
+			})
+			if len(alarm) != 1 || alarm[0].chat != 11 || !strings.Contains(alarm[0].text, "SQLite") || rt.current.Load() != nil {
+				t.Fatal("invalid cold startup", alarm)
+			}
+			client := http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{
+				RootCAs: rootPool(f.api.sylphCA), ServerName: "monitor.sylph.internal", MinVersion: tls.VersionTLS12,
+			}}}
+			defer client.CloseIdleConnections()
+			for _, path := range []string{"/v1/watch/status", "/v1/admin/overview"} {
+				resp, err := client.Get(run.addr + path)
+				recoveryOK(t, err)
+				resp.Body.Close()
+				if resp.StatusCode != 503 {
+					t.Fatal(path, resp.StatusCode)
+				}
+			}
+			issuer := filepath.Join(rt.cfg.RegistryDir, issuerFile)
+			if mode == "retry" {
+				recoveryOK(t, os.Rename(issuer, issuer+".offline"))
+			}
+			run.unblock()
+			select {
+			case err := <-run.result:
+				if mode == "retry" {
+					if err == nil || rt.current.Load() != nil {
+						t.Fatal("accepted missing issuer")
+					}
+					run.assertLocked(t)
+					recoveryOK(t, os.Rename(issuer+".offline", issuer))
+				} else {
+					recoveryOK(t, err)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("initial validation stalled")
+			}
+			run.wait(t, "recovery and Core refresh", func() bool { return rt.current.Load() != nil && run.source.reads.Load() >= 2 })
+			run.assertLocked(t)
+			reg := rt.current.Load().api.reg
+			got, err := reg.Active(t.Context(), cert)
+			recoveryOK(t, err)
+			if got != identity || msg.pollers.Load() != 1 || run.beats.Load() != 1 || run.source.reads.Load() != 2 {
+				t.Fatal("changed identity or duplicate workers", got, msg.pollers.Load(), run.beats.Load(), run.source.reads.Load())
+			}
+			var gaps, resolved int
+			recoveryOK(t, reg.db.QueryRow("SELECT count(*) FROM audit WHERE action='history_gap'").Scan(&gaps))
+			recoveryOK(t, reg.db.QueryRow("SELECT count(*) FROM incidents WHERE source='registry' AND closed_at IS NOT NULL").Scan(&resolved))
+			if gaps != 1 || resolved != 1 {
+				t.Fatal("missing or duplicate outage replay", gaps, resolved)
+			}
+			rt.deliver(t.Context())
+			var recovered int
+			for _, m := range msg.take() {
+				if strings.Contains(m.text, "SQLite") {
+					if !strings.Contains(m.text, "Починилось") {
+						t.Fatal("replayed confirmed alarm", m)
+					}
+					recovered++
+				}
+			}
+			if recovered != 1 {
+				t.Fatal("recovery messages", recovered)
+			}
+		})
 	}
 }
 
