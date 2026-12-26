@@ -115,6 +115,54 @@ it("keeps export disabled until reconnect authorization and clears paused rows o
   expect(reads).toBe(1)
 })
 
+it.each([false, true])("withholds paused rows until fresh authorization after a short hide (allowed=%s)", async allowed => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible")
+  const pages: string[] = []
+  let hold = false
+  let release: ((response: Response) => void) | undefined
+  setup(path, (route, _, params) => {
+    if (hold && route === "hosts") return new Promise(resolve => { release = resolve })
+    if (route === "logs") {
+      pages.push(params.toString())
+      return params.has("cursor") ? list([{ ...entry, message: "Страница на паузе" }]) : list([entry], cursor)
+    }
+  })
+  await screen.findByText(message)
+  click("Более ранние")
+  await screen.findByText("Страница на паузе")
+  click("Пауза")
+  fireEvent.click(screen.getByText("Страница на паузе"))
+  expect(button("Скопировать")).toBeTruthy()
+  hold = true
+  visibility.mockReturnValue("hidden")
+  fireEvent(document, new Event("visibilitychange"))
+  expect(screen.queryByRole("dialog")).toBeNull()
+  expect(release).toBeUndefined()
+  visibility.mockReturnValue("visible")
+  fireEvent(document, new Event("visibilitychange"))
+  expect(download().matches(":disabled")).toBe(true)
+  await waitFor(() => expect(release).toBeDefined())
+  expect(screen.queryByText("Страница на паузе")).toBeNull()
+  expect(screen.queryByRole("button", { name: "Скопировать" })).toBeNull()
+  expect(download().matches(":disabled")).toBe(true)
+  expect(pages).toHaveLength(2)
+  await act(async () => release!(list([{ ...host, logs_allowed: allowed }])))
+  if (!allowed) {
+    await screen.findByText("Доступ к журналам отключён")
+    expect(screen.queryByText("Страница на паузе")).toBeNull()
+    expect(download().matches(":disabled")).toBe(true)
+    expect(pages).toHaveLength(2)
+    return
+  }
+  await screen.findByText("Страница на паузе")
+  expect(download().matches(":disabled")).toBe(false)
+  expect(pages).toHaveLength(2)
+  click("Продолжить")
+  await waitFor(() => expect(pages).toHaveLength(3))
+  expect(new URLSearchParams(pages[1]).get("cursor")).toBe(cursor)
+  expect(pages[2]).toBe(pages[1])
+})
+
 it("reports an empty result and rejects invalid search and overlong windows", async () => {
   const reads: string[] = []
   const { router } = setup(path, (route, _, params) => {

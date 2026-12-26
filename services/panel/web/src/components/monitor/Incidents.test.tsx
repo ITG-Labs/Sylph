@@ -1,6 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
-import { expect, it } from "vitest"
-import { at, click, fill, hostId, id, list, setup } from "./operationsTest"
+import { expect, it, vi } from "vitest"
+import { at, click, fill, host, hostId, id, list, setup } from "./operationsTest"
 
 const incident = {
   id, source: "core-link", object: "core", rule: "connectivity", opened_at: at, duration_sec: 65,
@@ -121,4 +121,31 @@ it("does not grant logs from mismatched inventory on a container incident", asyn
   })
   await screen.findByText("Нет измерений")
   expect(screen.queryByRole("link", { name: "Журналы" })).toBeNull()
+})
+
+it("withholds the incident log link after visibility resumes until the host grant is checked", async () => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible")
+  let hold = false
+  let release: ((response: Response) => void) | undefined
+  const { client } = setup(path, route => {
+    if (route === path) return Response.json(closed)
+    if (route === `containers/${cid}`) return Response.json(container)
+    if (hold && route === `hosts/${hostId}`) return new Promise(resolve => { release = resolve })
+  })
+  const logs = () => screen.queryByRole("link", { name: "Журналы" })
+  await screen.findByRole("link", { name: "Журналы" })
+  visibility.mockReturnValue("hidden")
+  fireEvent(document, new Event("visibilitychange"))
+  hold = true
+  vi.setSystemTime(new Date("2026-12-22T12:01:00Z"))
+  visibility.mockReturnValue("visible")
+  fireEvent(document, new Event("visibilitychange"))
+  await waitFor(() => {
+    expect(release).toBeDefined()
+    expect(client.isFetching()).toBe(1)
+  })
+  expect(logs()).toBeNull()
+  await act(async () => release!(Response.json({ ...host, name: "Сервер без доступа", logs_allowed: false })))
+  await screen.findByRole("link", { name: "Сервер без доступа" })
+  expect(logs()).toBeNull()
 })

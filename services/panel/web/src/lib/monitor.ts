@@ -170,12 +170,22 @@ export function useMonitorConnection() {
     let generation = 0
     return {
       snapshot: () => generation,
-      subscribe: (change: () => void) => onlineManager.subscribe(online => {
-        if (online) {
+      subscribe: (change: () => void) => {
+        const invalidate = () => {
           generation++
           change()
         }
-      }),
+        const disconnect = onlineManager.subscribe(online => {
+          if (online) invalidate()
+        })
+        const unwatch = onVisibility(() => {
+          if (document.visibilityState !== "visible") invalidate()
+        })
+        return () => {
+          disconnect()
+          unwatch()
+        }
+      },
     }
   }, [])
   const generation = useSyncExternalStore(store.subscribe, store.snapshot)

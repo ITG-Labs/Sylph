@@ -176,6 +176,34 @@ it.each([
   await waitFor(() => expect(client.isFetching()).toBe(0))
 })
 
+it.each([
+  [containerPath, `hosts/${id}`],
+  [`services/${sid}`, "hosts"],
+])("rechecks the host before exposing logs after a short hide on %s", async (route, delayed) => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible")
+  let hold = false
+  let release: (() => void) | undefined
+  setup(route, path => {
+    if (hold && path === delayed) return new Promise(resolve => {
+      release = () => resolve(path === "hosts" ? list([boundHost]) : Response.json(host))
+    })
+    if (path === "hosts") return list([boundHost])
+    if (path === "services") return list([boundService], true)
+  })
+  await screen.findByRole("link", { name: "Открыть журнал" })
+  hold = true
+  visibility.mockReturnValue("hidden")
+  fireEvent(document, new Event("visibilitychange"))
+  expect(release).toBeUndefined()
+  visibility.mockReturnValue("visible")
+  fireEvent(document, new Event("visibilitychange"))
+  expect(journal()).toBeNull()
+  await waitFor(() => expect(release).toBeDefined())
+  expect(journal()).toBeNull()
+  await act(async () => release!())
+  await screen.findByRole("link", { name: "Открыть журнал" })
+})
+
 it("keeps the grant during ordinary polling but ignores late pre-disconnect success if the grant is revoked", async () => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
   const pending: ((res: Response) => void)[] = []
