@@ -161,10 +161,6 @@ func install(ctx context.Context, u *ui.UI, o installOpts) error {
 	if err := p.load(imgVer); err != nil {
 		return err
 	}
-	if o.extended {
-		p.env.Set("SYLPH_MONITOR_EXTENDED", "true")
-	}
-
 	now := time.Now()
 	curLeaves, curErr := currentCerts(p.dir, p.r, p.coreName(), now)
 	certsUntil := ""
@@ -173,45 +169,16 @@ func install(ctx context.Context, u *ui.UI, o installOpts) error {
 		p.leaves = curLeaves
 	}
 
-	bundleIn := ""
+	var ask func(wizard.Request) (*wizard.Answers, error)
 	if interactive {
-		_, examples, err := p.r.Template()
-		if err != nil {
-			return err
-		}
-		exampleEnv, err := envfile.Parse(examples)
-		if err != nil {
-			return err
-		}
-		ans, err := wz.Ask(wizard.Request{
-			Role:           p.r,
-			Env:            p.env,
-			Examples:       exampleEnv,
-			FirstInstall:   p.firstInstall,
-			CertsUntil:     certsUntil,
-			ExistingAdmins: p.adminNames,
-			CheckBundle: func(s string) error {
-				_, _, err := loadBundle(s, p.r, p.coreName(), time.Now())
-				return err
-			},
-		})
-		if err != nil {
-			return err
-		}
-		p.env, bundleIn, p.newAdmins = ans.Env, ans.Bundle, ans.NewAdmins
-	} else {
-		if o.envFile != "" {
-			if err := p.fromFile(o, imgVer); err != nil {
-				return err
-			}
-		}
-		bundleIn = o.certs
-		if bundleIn == "" && curErr != nil {
-			return errors.New("укажите пакет сертификатов: --certs <файл или строка sylph-certs:…>")
-		}
+		ask = wz.Ask
 	}
-	if o.extended {
-		p.env.Set("SYLPH_MONITOR_EXTENDED", "true")
+	bundleIn, err := p.configure(o, imgVer, certsUntil, ask)
+	if err != nil {
+		return err
+	}
+	if !interactive && bundleIn == "" && curErr != nil {
+		return errors.New("укажите пакет сертификатов: --certs <файл или строка sylph-certs:…>")
 	}
 	if p.r.Admins && len(p.adminNames) == 0 && len(p.newAdmins) == 0 {
 		return errors.New("у панели нет администраторов: добавьте хотя бы одного")
@@ -325,6 +292,45 @@ func (p *plan) load(imgVer string) error {
 		}
 	}
 	return nil
+}
+
+func (p *plan) configure(o installOpts, imgVer, certsUntil string, ask func(wizard.Request) (*wizard.Answers, error)) (string, error) {
+	if o.envFile != "" {
+		if err := p.fromFile(o, imgVer); err != nil {
+			return "", err
+		}
+	}
+	if o.extended {
+		p.env.Set("SYLPH_MONITOR_EXTENDED", "true")
+	}
+	if ask == nil {
+		return o.certs, nil
+	}
+	_, examples, err := p.r.Template()
+	if err != nil {
+		return "", err
+	}
+	exampleEnv, err := envfile.Parse(examples)
+	if err != nil {
+		return "", err
+	}
+	ans, err := ask(wizard.Request{
+		Role:           p.r,
+		Env:            p.env,
+		Examples:       exampleEnv,
+		FirstInstall:   p.firstInstall,
+		CertsUntil:     certsUntil,
+		ExistingAdmins: p.adminNames,
+		CheckBundle: func(s string) error {
+			_, _, err := loadBundle(s, p.r, p.coreName(), time.Now())
+			return err
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	p.env, p.newAdmins = ans.Env, ans.NewAdmins
+	return ans.Bundle, nil
 }
 
 func (p *plan) fromFile(o installOpts, imgVer string) error {

@@ -27,7 +27,35 @@ import (
 	"github.com/ITG-Labs/sylph/tools/sylph/internal/envfile"
 	"github.com/ITG-Labs/sylph/tools/sylph/internal/role"
 	"github.com/ITG-Labs/sylph/tools/sylph/internal/ui"
+	"github.com/ITG-Labs/sylph/tools/sylph/internal/wizard"
 )
+
+func TestMonitorWizardDeclinesExtendedFlag(t *testing.T) {
+	r, _ := role.Get("monitor")
+	p := plan{r: r, dir: t.TempDir()}
+	if err := p.load("local"); err != nil {
+		t.Fatal(err)
+	}
+	o := installOpts{role: "monitor", extended: true}
+	_, err := p.configure(o, "local", "", func(req wizard.Request) (*wizard.Answers, error) {
+		if !extended(req.Env) {
+			t.Fatal("flag missing from wizard defaults")
+		}
+		env := req.Env.Clone()
+		env.Set("SYLPH_MONITOR_EXTENDED", "false")
+		return &wizard.Answers{Env: env}, nil
+	})
+	if err != nil || extended(p.env) {
+		t.Fatalf("decline ignored: %v", err)
+	}
+	o.envFile = filepath.Join(p.dir, "script.env")
+	if err := os.WriteFile(o.envFile, []byte("SYLPH_MONITOR_EXTENDED=false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.configure(o, "local", "", nil); err != nil || !extended(p.env) {
+		t.Fatalf("script flag ignored: %v", err)
+	}
+}
 
 func TestMonitoringInstall(t *testing.T) {
 	dir := t.TempDir()
