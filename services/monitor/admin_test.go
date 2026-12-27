@@ -97,6 +97,7 @@ func TestAdminContracts(t *testing.T) {
 		f.adminCall(t, "PUT", "rules", body, 200)
 		f.adminCall(t, "PUT", "rules", body, 409)
 	}
+	f.now = f.now.Add(time.Second)
 	recoveryOK(t, e.Observe(ctx, Snapshot{"host:" + id.HostID, f.now, true, []Problem{{Key: "prod.core.1", Category: "oom", Level: 2, Text: "OOM"}}}))
 	var incidents struct{ Items []struct{ ID string } }
 	recoveryOK(t, json.Unmarshal([]byte(get("incidents?host_id="+id.HostID+"&status=open")), &incidents))
