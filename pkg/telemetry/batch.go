@@ -15,6 +15,7 @@ const (
 	MaxDecoded      = 4 << 20
 	MaxSamples      = 4096
 	MaxRecords      = 500
+	MaxFragments    = 128
 	MetricRetention = 90 * 24 * time.Hour
 	LogRetention    = 14 * 24 * time.Hour
 )
@@ -26,6 +27,7 @@ type Batch struct {
 	ID         string    `json:"id"`
 	Stream     string    `json:"stream"`
 	At         time.Time `json:"at"`
+	Fragment   *Fragment `json:"fragment,omitempty"`
 	Samples    []Sample  `json:"samples,omitempty"`
 	Events     []Event   `json:"events,omitempty"`
 	Logs       []Record  `json:"logs,omitempty"`
@@ -72,13 +74,23 @@ var (
 )
 
 func Validate(b Batch, now time.Time) error {
+	if f := b.Fragment; f != nil {
+		if b.Stream != "metrics" || !token.MatchString(f.ID) || f.Count < 2 || f.Count > MaxFragments ||
+			f.Index < 0 || f.Index >= f.Count || b.Seq <= uint64(f.Index) || b.ID != f.ID+"-"+strconv.Itoa(f.Index) {
+			return errors.New("invalid measurement fragment")
+		}
+	}
+	return validate(b, now, 1)
+}
+
+func validate(b Batch, now time.Time, parts int) error {
 	if b.Version != 1 || b.Generation == 0 || b.Seq == 0 || !token.MatchString(b.ID) {
 		return errors.New("invalid batch header")
 	}
 	retention := MetricRetention
 	switch b.Stream {
 	case "metrics":
-		if len(b.Logs) != 0 || len(b.Samples)+len(b.Events) == 0 || len(b.Samples) > MaxSamples || len(b.Events) > MaxRecords {
+		if len(b.Logs) != 0 || len(b.Samples)+len(b.Events) == 0 || len(b.Samples) > parts*MaxSamples || len(b.Events) > parts*MaxRecords {
 			return errors.New("invalid metrics batch")
 		}
 	case "logs":

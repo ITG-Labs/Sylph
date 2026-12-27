@@ -272,16 +272,16 @@ func TestDockerScopeLargeInventory(t *testing.T) {
 	_, s, _ := startFixture(t, containers...)
 	samples, events, _, err := s.Read(t.Context())
 	count := 0
-	partial := false
+	complete := false
 	for _, e := range events {
 		if e.Kind == "container" {
 			count++
 		}
-		if e.Kind == "docker_snapshot" && e.Fields["status"] == "partial" {
-			partial = true
+		if e.Kind == "docker_snapshot" && e.Fields["status"] == "complete" {
+			complete = true
 		}
 	}
-	if err != nil || count != 501 || len(samples) < 501 || !partial {
-		t.Fatal(err, count, len(samples), partial)
+	if err != nil || count != 501 || len(samples) < 501 || !complete {
+		t.Fatal(err, count, len(samples), complete)
 	}
 }

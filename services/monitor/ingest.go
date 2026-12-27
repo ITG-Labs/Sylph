@@ -396,6 +396,10 @@ func (s CollectorState) lastContact(contact sql.NullInt64) time.Time {
 }
 
 func (reg *Registry) pruneReceipts(ctx context.Context, tx *sql.Tx, now time.Time) (int64, error) {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM collector_parts WHERE rowid IN
+		(SELECT rowid FROM collector_parts WHERE at<? ORDER BY at LIMIT 256)`, now.Add(-30*time.Second).UnixNano()); err != nil {
+		return 0, err
+	}
 	args := []any{now.UnixNano()}
 	for _, limits := range []*ingestLimits{&reg.metrics, &reg.logs} {
 		limits.mu.Lock()
@@ -453,6 +457,13 @@ func (engine *Engine) updateCollector(ctx context.Context, tx *sql.Tx, id Identi
 	cutoff := now.Add(-30 * time.Second)
 	if b.Stream != "metrics" || b.At.Before(cutoff) {
 		return nil
+	}
+	if b.Fragment != nil {
+		measurement, err := assembleMetrics(ctx, tx, id, b, now)
+		if err != nil || measurement == nil {
+			return err
+		}
+		b = *measurement
 	}
 	var state CollectorState
 	var data []byte

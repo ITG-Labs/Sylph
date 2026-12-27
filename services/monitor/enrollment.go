@@ -138,7 +138,8 @@ func invalidateHost(ctx context.Context, tx *sql.Tx, host, status string, now ti
 	} else if n == 0 {
 		return errGone
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM collector_contact WHERE host_id=?", host); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM collector_contact WHERE host_id=?1;
+		DELETE FROM collector_parts WHERE host_id=?1`, host); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE credentials SET revoked_at=? WHERE host_id=? AND revoked_at IS NULL`, now.Unix(), host); err != nil {

@@ -161,7 +161,8 @@ func (s *Sender) manifest() installation {
 
 func (s *Sender) flush(ctx context.Context, stream string) (bool, error) {
 	q := s.Spool
-	for i := 0; i < 3 && ctx.Err() == nil; i++ {
+	fresh := true
+	for i := 0; (i < 3 || fresh && i < telemetry.MaxFragments) && ctx.Err() == nil; i++ {
 		var st spoolState
 		if stream == "logs" {
 			st = q.policy(s.manifest().LogsAllowed)
@@ -169,10 +170,11 @@ func (s *Sender) flush(ctx context.Context, stream string) (bool, error) {
 				return false, nil
 			}
 		}
-		p, err := q.next(stream, i == 0)
+		p, err := q.next(stream, fresh)
 		if err != nil || p.id == "" {
 			return false, err
 		}
+		fresh = p.more
 		send, cancel := ctx, func() {}
 		if stream == "logs" {
 			send, cancel = q.logContext(ctx, st)
@@ -325,51 +327,14 @@ func mergeEvents(r *dockerResult, st spoolState, now time.Time) ([]string, bool)
 }
 
 func (s *Sender) queueMetrics(now time.Time, generation uint64, samples []telemetry.Sample, host, docker []telemetry.Event) error {
-	var overflow []telemetry.Event
-	live := host[:1:1]
-	for _, e := range docker {
-		if e.Kind == "docker_snapshot" || e.Kind == "source_status" && e.Fields["source"] == "docker" {
-			live = append(live, e)
-		}
-	}
-	for _, e := range docker {
-		if e.Kind == "container" {
-			live = append(live, e)
-		}
-	}
-	if len(live) > telemetry.MaxRecords {
-		for _, e := range live {
-			if e.Kind == "docker_snapshot" {
-				e.Fields["status"] = "partial"
-			}
-		}
-		overflow = live[telemetry.MaxRecords:]
-		live = live[:telemetry.MaxRecords:telemetry.MaxRecords]
-	}
-	overflow = append(overflow, host[1:]...)
-	for _, e := range docker {
-		if e.Kind != "container" && e.Kind != "docker_snapshot" && (e.Kind != "source_status" || e.Fields["source"] != "docker") {
-			overflow = append(overflow, e)
-		}
-	}
-	n := min(telemetry.MaxRecords-len(live), len(overflow))
-	live = append(live, overflow[:n]...)
-	overflow = overflow[n:]
 	s.Spool.mu.Lock()
 	defer s.Spool.mu.Unlock()
-	put := func(points []telemetry.Sample, events []telemetry.Event) error {
-		return s.Spool.put(telemetry.Batch{Version: 1, Generation: generation, Stream: "metrics", At: now, Samples: points, Events: events})
-	}
-	rest := samples[min(len(samples), telemetry.MaxSamples):]
-	for len(rest) > 0 || len(overflow) > 0 {
-		ns, ne := min(len(rest), telemetry.MaxSamples), min(len(overflow), telemetry.MaxRecords)
-		if err := put(rest[:ns], overflow[:ne]); err != nil {
+	b := telemetry.Batch{Version: 1, Generation: generation, Seq: s.Spool.state.Seq + 1,
+		Stream: "metrics", At: now, Samples: samples, Events: append(host, docker...)}
+	for _, part := range telemetry.SplitMetrics(b) {
+		if err := s.Spool.put(part); err != nil {
 			return err
 		}
-		rest, overflow = rest[ns:], overflow[ne:]
-	}
-	if err := put(samples[:min(len(samples), telemetry.MaxSamples)], live); err != nil {
-		return err
 	}
 	return s.Spool.save()
 }

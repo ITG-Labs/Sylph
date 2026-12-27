@@ -482,6 +482,7 @@ func stageRestore(ctx context.Context, dir, src string, generation int64) error 
 	if _, err := tx.ExecContext(ctx, `PRAGMA application_id=0;
 		DELETE FROM bindings;
 		DELETE FROM collector_contact;
+		DELETE FROM collector_parts;
 		UPDATE credentials SET revoked_at=?1 WHERE revoked_at IS NULL;
 		UPDATE requests SET status='revoked', token_hash=NULL, secret_hash=NULL
 			WHERE status IN ('pending','claimed','approved') OR token_hash IS NOT NULL OR secret_hash IS NOT NULL;

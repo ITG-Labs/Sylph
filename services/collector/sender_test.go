@@ -228,7 +228,7 @@ func TestSenderIsolationSplit(t *testing.T) {
 		t.Fatal(err)
 	}
 	var counts = map[string]int{}
-	for i := range 2 {
+	for range 2 {
 		p, err := s.next("metrics", true)
 		if err != nil {
 			t.Fatal(err)
@@ -239,8 +239,8 @@ func TestSenderIsolationSplit(t *testing.T) {
 		}
 		for _, e := range b.Events {
 			counts[e.Kind]++
-			if e.Kind == "docker_snapshot" && (i != 0 || e.Fields["status"] != "partial") {
-				t.Fatal("split marked complete or not fresh")
+			if e.Kind == "docker_snapshot" && e.Fields["status"] != "complete" {
+				t.Fatal("split discarded Docker completeness")
 			}
 		}
 		counts["samples"] += len(b.Samples)
@@ -250,6 +250,25 @@ func TestSenderIsolationSplit(t *testing.T) {
 	}
 	if counts["samples"] != 4097 || counts["container"] != 501 || counts["collector"] != 1 || counts["docker_snapshot"] != 1 {
 		t.Fatal(counts)
+	}
+	for _, id := range []string{"backlog1", "backlog2"} {
+		if err := s.Put(metricPacket(id, now.Add(-time.Hour))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result.event(now, "oom", "c500", nil)
+	if err := sender.queueMetrics(now, 7, samples, host, result.Events); err != nil {
+		t.Fatal(err)
+	}
+	var sent []telemetry.Batch
+	sender.Client = testSession{upload: func(_ context.Context, _ string, data []byte) (telemetry.Ack, int, error) {
+		b := decodePacket(t, data)
+		sent = append(sent, b)
+		return telemetry.Ack{ID: b.ID, PolicyUntil: now.Add(time.Hour)}, 200, nil
+	}}
+	if retry, err := sender.flush(t.Context(), "metrics"); retry || err != nil || len(sent) != 3 ||
+		!sent[0].At.Equal(now) || !sent[1].At.Equal(now) || sent[2].ID != "backlog1" {
+		t.Fatal("fresh measurement split by backlog", retry, err, len(sent))
 	}
 }
 

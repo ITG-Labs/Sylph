@@ -8,6 +8,38 @@ import (
 	"time"
 )
 
+func TestMeasurementLimits(t *testing.T) {
+	now := time.Now().UTC()
+	b := Batch{Version: 1, ID: "a", Stream: "metrics", Generation: 1, At: now, Seq: 1}
+	for i := range MaxRecords + 1 {
+		b.Events = append(b.Events, Event{ID: fmt.Sprintf("e%d", i), Kind: "oom", Container: "svc", At: now})
+	}
+	parts := SplitMetrics(b)
+	if len(parts) != 2 || Validate(b, now) == nil {
+		t.Fatal("wire limit bypassed")
+	}
+	for _, p := range parts {
+		if err := Validate(p, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := JoinMetrics(parts, now); err != nil {
+		t.Fatal(err)
+	}
+	parts[1].Events[0].ID = "e0"
+	if _, err := JoinMetrics(parts, now); err == nil {
+		t.Fatal("duplicate across parts")
+	}
+	parts[1].Fragment.Count = 10000
+	if Validate(parts[1], now) == nil {
+		t.Fatal("unbounded fragment count")
+	}
+	parts[0].Fragment.Index = -1
+	if Validate(parts[0], now) == nil {
+		t.Fatal("invalid index")
+	}
+}
+
 func TestBatchLimits(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	metrics := func() Batch {

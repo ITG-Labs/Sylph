@@ -1,9 +1,7 @@
 package collector
 
 import (
-	"bytes"
 	"cmp"
-	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -41,6 +39,7 @@ type segment struct {
 	seq              uint64
 	size             int64
 	data             []byte
+	more             bool
 }
 
 type Spool struct {
@@ -272,25 +271,11 @@ func (s *Spool) put(b telemetry.Batch) error {
 	if b.ID == "" {
 		b.ID = rand.Text()
 	}
-	if err := telemetry.Validate(b, s.now()); err != nil {
+	data, err := telemetry.EncodeBatch(b, s.now())
+	if err != nil {
 		return err
 	}
-	raw, err := json.Marshal(b)
-	if err != nil || len(raw) > telemetry.MaxDecoded {
-		return errors.New("invalid batch size")
-	}
-	var buf bytes.Buffer
-	z := gzip.NewWriter(&buf)
-	if _, err := z.Write(raw); err != nil {
-		return err
-	}
-	if err := z.Close(); err != nil {
-		return err
-	}
-	if buf.Len() > telemetry.MaxCompressed {
-		return errors.New("compressed batch too large")
-	}
-	p := segment{stream: b.Stream, id: b.ID, seq: b.Seq, data: buf.Bytes(), size: charge(int64(buf.Len()))}
+	p := segment{stream: b.Stream, id: b.ID, seq: b.Seq, data: data, size: charge(int64(len(data)))}
 	p.name = p.filename(s.state)
 	if err := s.makeRoom(p.size); err != nil {
 		return err
@@ -321,6 +306,10 @@ func (s *Spool) next(stream string, fresh bool) (segment, error) {
 			i = len(q) - 1
 		}
 		p := q[i]
+		if fresh && stream == "metrics" && i > 0 {
+			group, _, split := strings.Cut(p.id, "-")
+			p.more = split && strings.HasPrefix(q[i-1].id, group+"-")
+		}
 		data, err := os.ReadFile(s.path(p.name))
 		if err != nil {
 			return segment{}, err

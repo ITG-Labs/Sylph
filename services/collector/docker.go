@@ -295,9 +295,6 @@ func (e *engineReader) collect(ctx context.Context, q dockerRequest) (r dockerRe
 	current := map[string]dockerStats{}
 	r.Cursors = map[string]LogCursor{}
 	snapshot, status = "complete", "ok"
-	if len(rows) >= telemetry.MaxRecords {
-		snapshot = "partial"
-	}
 	slices.SortFunc(rows, func(a, b containerRef) int { return strings.Compare(a.ID, b.ID) })
 	start := 0
 	for start < len(rows) && rows[start].ID <= e.lastLogFirst {
