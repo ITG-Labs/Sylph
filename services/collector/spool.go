@@ -1,13 +1,16 @@
 package collector
 
 import (
+	"bytes"
 	"cmp"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -32,6 +35,12 @@ type spoolState struct {
 	Cursors                            map[string]LogCursor
 	Since                              time.Time
 	Recent                             []string
+	Pending                            *pendingMeasurement `json:",omitempty"`
+}
+
+type pendingMeasurement struct {
+	First, Last uint64
+	At          time.Time
 }
 
 type segment struct {
@@ -294,6 +303,43 @@ func (s *Spool) next(stream string, fresh bool) (segment, error) {
 	return s.nextSegment(stream, fresh, 0)
 }
 
+func (s *Spool) resumeMeasurement() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, q := s.state.Pending, s.queues["metrics"]
+	if m == nil || len(q) == 0 || q[len(q)-1].seq <= m.Last || m.At.Before(s.now().Add(-30*time.Second)) {
+		return 0
+	}
+	i, found := slices.BinarySearchFunc(q, m.Last, func(p segment, seq uint64) int { return cmp.Compare(p.seq, seq) })
+	if !found {
+		i--
+	}
+	if i < 0 || q[i].seq < m.First {
+		return 0
+	}
+	return q[i].seq
+}
+
+func (s *Spool) beginMeasurement(p segment) error {
+	z, err := gzip.NewReader(bytes.NewReader(p.data))
+	if err != nil {
+		return err
+	}
+	defer z.Close()
+	var header struct {
+		At       time.Time
+		Fragment *telemetry.Fragment
+	}
+	if err := json.NewDecoder(io.LimitReader(z, telemetry.MaxDecoded)).Decode(&header); err != nil {
+		return err
+	}
+	if header.Fragment == nil || header.At.Before(s.now().Add(-30*time.Second)) {
+		return nil
+	}
+	s.state.Pending = &pendingMeasurement{First: p.seq - uint64(header.Fragment.Index), Last: p.seq, At: header.At}
+	return s.save()
+}
+
 func (s *Spool) nextSegment(stream string, fresh bool, part uint64) (segment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -328,6 +374,11 @@ func (s *Spool) nextSegment(stream string, fresh bool, part uint64) (segment, er
 		}
 		p.data = data
 		if p.filename(s.state) == p.name {
+			if part == 0 && p.nextPart != 0 {
+				if err := s.beginMeasurement(p); err != nil {
+					return segment{}, err
+				}
+			}
 			return p, nil
 		}
 		if err := s.lose(p.seq); err != nil {
@@ -352,6 +403,9 @@ func (s *Spool) ack(p segment, permanent bool) error {
 			continue
 		}
 		if permanent {
+			if m := s.state.Pending; m != nil && entry.seq >= m.First && entry.seq <= m.Last {
+				s.state.Pending = nil
+			}
 			s.state.Permanent++
 			return s.lose(entry.seq)
 		}

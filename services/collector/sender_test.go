@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -287,6 +288,116 @@ func TestSenderIsolationSplit(t *testing.T) {
 	}
 	if retry, err := sender.flush(t.Context(), "metrics"); retry || err != nil || len(sent) != 8 || sent[7].ID != "backlog2" {
 		t.Fatal("four-part inventory starved historical traffic", retry, err, len(sent))
+	}
+}
+
+func TestSenderResumesFreshMeasurement(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		failAt, status int
+		delay          time.Duration
+		limit          int64
+		want           []uint64
+		lost           uint64
+	}{
+		{"unavailable", 2, 503, 10 * time.Second, 0, []uint64{2, 1, 1, 4, 3}, 0},
+		{"rate-limit", 2, 429, 30 * time.Second, 0, []uint64{2, 1, 1, 4, 3}, 0},
+		{"lost-first-reply", 1, 0, 10 * time.Second, 0, []uint64{2, 2, 1, 4, 3}, 0},
+		{"expired", 2, 503, 31 * time.Second, 0, []uint64{2, 1, 4, 3, 1}, 0},
+		{"evicted", 2, 503, 10 * time.Second, 16 << 10, []uint64{2, 1, 4, 3}, 1},
+		{"permanent", 2, 409, 10 * time.Second, 0, []uint64{2, 1, 4, 3}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := dockerTime
+			dir := filepath.Join(t.TempDir(), "q")
+			open := func() *Spool { return testSpool(t, dir, tc.limit, func() time.Time { return now }) }
+			var attempts []uint64
+			var accepted []telemetry.Batch
+			client := testSession{upload: func(_ context.Context, _ string, data []byte) (telemetry.Ack, int, error) {
+				b := decodePacket(t, data)
+				attempts = append(attempts, b.Seq)
+				if len(attempts) == tc.failAt {
+					if tc.status == 0 {
+						return telemetry.Ack{}, 0, context.DeadlineExceeded
+					}
+					return telemetry.Ack{}, tc.status, nil
+				}
+				accepted = append(accepted, b)
+				return telemetry.Ack{ID: b.ID}, 200, nil
+			}}
+			s := &Sender{Spool: open(), Client: client}
+			queue := func(group string) {
+				t.Helper()
+				for i := range 2 {
+					b := metricPacket(fmt.Sprintf("%s-%d", group, i), now)
+					b.Fragment = &telemetry.Fragment{ID: group, Index: i, Count: 2}
+					if i == 1 {
+						b.Samples[0].Metric = "load5"
+						if group == "first" {
+							b.Events = []telemetry.Event{{ID: "oom", Kind: "oom", Container: "core", At: now}}
+						}
+					}
+					if err := s.Spool.Put(b); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			flush := func(want bool) {
+				t.Helper()
+				if retry, err := s.flush(t.Context(), "metrics"); retry != want || err != nil {
+					t.Fatal(retry, err)
+				}
+			}
+			queue("first")
+			flush(tc.status != 409)
+			now = now.Add(tc.delay)
+			queue("second")
+			if tc.name != "unavailable" {
+				if err := s.Spool.Close(); err != nil {
+					t.Fatal(err)
+				}
+				s = &Sender{Spool: open(), Client: client}
+			}
+			flush(false)
+			if !slices.Equal(attempts, tc.want) {
+				t.Fatalf("attempts %v, want %v", attempts, tc.want)
+			}
+			if tc.lost == 0 && tc.delay <= 30*time.Second {
+				b, err := telemetry.JoinMetrics([]telemetry.Batch{accepted[1], accepted[0]}, now)
+				if err != nil || len(b.Events) != 1 || b.Events[0].Kind != "oom" {
+					t.Fatal("OOM measurement incomplete", err)
+				}
+			}
+			if size, lost := s.Spool.Stats(); size != 0 || lost != tc.lost {
+				t.Fatal(size, lost)
+			}
+		})
+	}
+}
+
+func TestSenderSingleRetryKeepsFreshPriority(t *testing.T) {
+	now := dockerTime
+	q := testSpool(t, filepath.Join(t.TempDir(), "q"), 0, func() time.Time { return now })
+	var attempts []string
+	s := Sender{Spool: q, Client: testSession{upload: func(_ context.Context, _ string, data []byte) (telemetry.Ack, int, error) {
+		b := decodePacket(t, data)
+		attempts = append(attempts, b.ID)
+		if len(attempts) == 1 {
+			return telemetry.Ack{}, 503, nil
+		}
+		return telemetry.Ack{ID: b.ID}, 200, nil
+	}}}
+	for i, id := range []string{"old", "new"} {
+		if err := q.Put(metricPacket(id, now)); err != nil {
+			t.Fatal(err)
+		}
+		if retry, err := s.flush(t.Context(), "metrics"); retry != (i == 0) || err != nil {
+			t.Fatal(retry, err)
+		}
+		now = now.Add(10 * time.Second)
+	}
+	if !slices.Equal(attempts, []string{"old", "new", "old"}) {
+		t.Fatal(attempts)
 	}
 }
 

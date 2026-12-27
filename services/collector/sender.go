@@ -162,6 +162,10 @@ func (s *Sender) manifest() installation {
 func (s *Sender) flush(ctx context.Context, stream string) (bool, error) {
 	q := s.Spool
 	var part uint64
+	if stream == "metrics" {
+		part = q.resumeMeasurement()
+	}
+	resuming, fresh := part != 0, true
 	const uploadsPerTick = 5
 	budget := 3
 	for i := 0; (i < budget || part != 0 && i < telemetry.MaxFragments) && ctx.Err() == nil; i++ {
@@ -172,14 +176,14 @@ func (s *Sender) flush(ctx context.Context, stream string) (bool, error) {
 				return false, nil
 			}
 		}
-		p, err := q.nextSegment(stream, i == 0 || part != 0, part)
+		p, err := q.nextSegment(stream, fresh, part)
+		if err == nil && p.id == "" && part != 0 {
+			resuming, part = false, 0
+			p, err = q.nextSegment(stream, true, 0)
+		}
 		if err != nil || p.id == "" {
 			return false, err
 		}
-		if part != 0 && p.nextPart == 0 {
-			budget = min(i+2, uploadsPerTick)
-		}
-		part = p.nextPart
 		send, cancel := ctx, func() {}
 		if stream == "logs" {
 			send, cancel = q.logContext(ctx, st)
@@ -206,9 +210,20 @@ func (s *Sender) flush(ctx context.Context, stream string) (bool, error) {
 			if err != nil {
 				return false, err
 			}
+			p.nextPart = 0
 		default:
 			return true, nil
 		}
+		fresh = p.nextPart != 0
+		if part != 0 && !fresh {
+			if resuming {
+				resuming, fresh = false, true
+				budget = min(i+3, uploadsPerTick)
+			} else {
+				budget = min(i+2, uploadsPerTick)
+			}
+		}
+		part = p.nextPart
 	}
 	return false, nil
 }
