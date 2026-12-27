@@ -93,7 +93,16 @@ func statusCard(ctx context.Context, in installed, now time.Time) (string, bool)
 			healthy = false
 		}
 	}
-	certLines, certsOK := certStatus(in.Dir, now)
+	var certLines []string
+	var certsOK bool
+	if in.Role.Name == "collector" {
+		certLines, certsOK = collectorStatus(in.Dir, now)
+	} else {
+		certLines, certsOK = certStatus(in.Dir, now)
+	}
+	if in.Role.Name == "monitor" && extended(in.Env) {
+		rows = append(rows, [2]string{"HTTPS", in.Env.Get("SYLPH_MONITOR_PORT") + "/tcp · при открытии реестра возможен HTTP 503"})
+	}
 	if !certsOK {
 		healthy = false
 	}

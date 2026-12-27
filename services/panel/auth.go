@@ -77,15 +77,37 @@ func (a *Auth) Login(ctx context.Context, name, password, code, ip string) (stri
 	if !ok {
 		return "", errBadCredentials
 	}
+	if err := a.confirmCode(adm, code, key); err != nil {
+		return "", err
+	}
+	return a.sessions.create(adm.name)
+}
+
+func (a *Auth) Confirm(name, code, ip string) error {
+	key := limiterKey(ip)
+	if !a.limiter.attempt(key) {
+		return errTooManyAttempts
+	}
+	adm := a.admins[name]
+	if adm == nil {
+		return errBadCredentials
+	}
+	if a.accounts.blocked(adm.name) {
+		return errAccountLocked
+	}
+	return a.confirmCode(adm, code, key)
+}
+
+func (a *Auth) confirmCode(adm *admin, code, key string) error {
 	if !a.accounts.attempt(adm.name) {
-		return "", errCodeAttemptsExhausted
+		return errCodeAttemptsExhausted
 	}
 	if !a.consumeCode(adm, code) {
-		return "", errBadCredentials
+		return errBadCredentials
 	}
 	a.limiter.reset(key)
 	a.accounts.reset(adm.name)
-	return a.sessions.create(adm.name)
+	return nil
 }
 
 func (a *Auth) checkPassword(ctx context.Context, adm *admin, password string) (bool, error) {

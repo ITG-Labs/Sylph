@@ -67,11 +67,14 @@ services:
 
   panel:
     <<: *locked
+    labels:
+      io.sylph.logs: "true"
     image: ghcr.io/itg-labs/sylph-panel:${SYLPH_VERSION:?set SYLPH_VERSION in .env}
     restart: unless-stopped
     environment:
       SYLPH_CORE_URL: ${SYLPH_CORE_URL:?set SYLPH_CORE_URL in .env}
       SYLPH_CORE_NAME: ${SYLPH_CORE_NAME:-core.sylph.internal}
+      SYLPH_MONITOR_URL: ${SYLPH_MONITOR_URL:-}
       SYLPH_TLS_CERT: /certs/cert.pem
       SYLPH_TLS_KEY: /certs/key.pem
       SYLPH_CA_CERT: /certs/ca.pem

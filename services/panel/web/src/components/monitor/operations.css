@@ -1,0 +1,46 @@
+.m-dialog {
+  overflow-wrap:anywhere;
+  & .m-fields:not([hidden]), & .m-rule {display:grid;gap:14px}
+  & .m-fields-pair {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  & .m-rule {gap:8px}
+  & .m-rule .m-actions {font-size:13px;color:var(--dim)}
+  & .m-rule .m-actions:empty {display:none}
+  & .m-rule input {width:86px}
+  & .m-rule [role=alert] {display:grid;gap:8px}
+}
+.m-root .m-pair button.m-summary .m-area {height:100%}
+.m-root .m-pair button.m-summary:hover {filter:brightness(1.13)}
+.m-dialog pre, .m-root .m-log code {font-size:12px;overflow-wrap:anywhere;white-space:pre-wrap}
+.m-root {
+  & .m-filters {display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+  & .m-log-search {display:grid;gap:10px;grid-template-columns:minmax(0,1fr) auto auto}
+  & .m-log-tools {display:contents}
+  & .m-log-tools button:first-child {grid-area:1/2}
+  & .m-log-tools button:nth-child(2) {grid-area:1/3}
+  & .m-log-search>:not(form,.m-log-tools), & .m-log-tools [role=alert] {grid-column:1/-1}
+  & .m-log {display:grid;align-items:center;width:100%;text-align:left;gap:13px;padding:13px 5px;font-size:13px;grid-template-columns:68px 65px 145px 1fr 16px;overflow-wrap:anywhere}
+  & .m-log>svg {opacity:.55}
+  & .m-log:hover {background:#ffffff08;border-radius:10px}
+  @media(max-width:740px) {
+    & .m-filters {grid-template-columns:repeat(2,1fr)}
+    & .m-log {grid-template-columns:60px 53px 1fr 14px;font-size:12px;padding:13px 0;gap:8px}
+    & .m-log code {grid-area:2/1/3/5}
+    & .m-log-search {grid-template-columns:minmax(0,1fr) repeat(3,auto)}
+    & .m-log-search form {display:contents}
+    & .m-log-search form input:first-child {grid-column:1/-1}
+    & .m-log-tools button:first-child {grid-area:2/3}
+    & .m-log-tools button:nth-child(2) {grid-area:2/4}
+  }
+}
+.m-dialog.m-incident-detail {
+  & .m-facts>div {display:flex;justify-content:space-between;gap:8px;padding:8px 0}
+  & .m-facts>div+div {border-top:1px solid var(--hairline)}
+  & .m-facts dt {color:var(--dim)}
+  & .m-facts dd {text-align:right}
+  & .m-actions a {max-width:100%;height:auto;white-space:normal}
+  & .m-timeline {max-height:180px;overflow:auto;padding-left:8px}
+  & .m-timeline li {position:relative;padding:0 12px 10px;border-left:1px solid var(--hairline)}
+  & .m-timeline li:last-child {padding-bottom:0}
+  & .m-timeline li:before {content:"";position:absolute;top:5px;left:-4px;width:7px;height:7px;border-radius:50%;background:var(--warning)}
+  & .m-timeline li[data-level="0"]:before {background:var(--success)}
+}

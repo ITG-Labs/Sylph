@@ -13,6 +13,34 @@ export class ApiError extends Error {
   }
 }
 
+const monitorMessages: Record<number, string> = {
+  0: "Нет связи с панелью.",
+  400: "Проверьте параметры запроса.",
+  403: "Нет доступа к данным мониторинга.",
+  404: "Объект мониторинга не найден.",
+  409: "Данные изменились. Обновите страницу.",
+  410: "Срок действия заявки истёк.",
+  413: "Слишком большой запрос.",
+  429: "Слишком много запросов. Повторите позже.",
+  502: "Мониторинг недоступен.",
+  503: "Хранилище мониторинга недоступно.",
+}
+
+export class MonitorError extends ApiError {
+  constructor(status: number, code?: string, field?: string) {
+    const safeCode = ["network", "bad_reply", "unauthorized", "bad_request", "forbidden", "csrf", "invalid_code",
+      "too_many_attempts", "too_many_requests", "not_found", "conflict", "gone", "too_large", "monitor_unavailable",
+      "service_unavailable"].find(c => c === code) ?? "monitor_error"
+    const safeField = ["fingerprint", "revision", "code", "host_id"].find(f => f === field) ?? ""
+    let message = monitorMessages[status] ?? "Ошибка мониторинга."
+    if (safeCode === "bad_reply") message = "Некорректный ответ мониторинга."
+    if (safeCode === "invalid_code") message = "Неверный или уже использованный код."
+    if (safeCode === "unauthorized" && status === 401) message = "Сеанс завершён. Войдите снова."
+    if (status === 409 && safeField === "fingerprint") message = "Отпечаток ключа не совпадает."
+    super(status, safeCode, safeField, message)
+  }
+}
+
 const byField: Record<string, string> = {
   user_id: "Пользователь заблокирован. Сначала разблокируйте его.",
   subscription: "У пользователя нет активного периода.",
@@ -98,6 +126,7 @@ const fieldLabels: Record<string, string> = {
 }
 
 export function errorSummary(err: unknown): string {
+  if (err instanceof MonitorError) return err.message
   if (err instanceof ApiError) {
     if (err.status === 409 && err.field === "status" && err.message.includes("still waiting")) return "С момента создания платежа не прошло суток: пользователь ещё может его оплатить."
     if (err.status === 409 && byField[err.field]) return byField[err.field]

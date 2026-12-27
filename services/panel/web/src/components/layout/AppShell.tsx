@@ -1,19 +1,21 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
-import { NavLink, Navigate, Outlet, useLocation, useMatches, useNavigate } from "react-router"
+import { NavLink, Navigate, Outlet, useLocation, useMatch, useMatches, useNavigate } from "react-router"
 import { useQueryClient } from "@tanstack/react-query"
 import { motion } from "motion/react"
-import { CreditCard, Database, LayoutDashboard, Layers, LogOut, Menu, Route, ScrollText, Server, Settings, Tags, Users } from "lucide-react"
+import { Activity, CreditCard, Database, LayoutDashboard, Layers, LogOut, Menu, Route, ScrollText, Server, Settings, Tags, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet"
 import { Skeleton } from "@/components/ui/skeleton"
 import { auth, setUnauthorizedHandler } from "@/lib/api"
 import { useGeoJobMonitor } from "@/lib/queries"
 import { useMe } from "@/lib/session"
+import { monitorSearch } from "@/lib/monitor"
 import { cn } from "@/lib/utils"
 import { Logo } from "./Logo"
 
 const nav = [
   { to: "/", label: "Сводка", icon: LayoutDashboard, end: true },
+  { to: "/monitor", label: "Мониторинг", icon: Activity },
   { to: "/users", label: "Пользователи", icon: Users },
   { to: "/payments", label: "Платежи", icon: CreditCard },
   { to: "/nodes", label: "Ноды", icon: Server },
@@ -25,9 +27,10 @@ const nav = [
   { to: "/settings", label: "Настройки", icon: Settings },
 ]
 
-function NavItems({ onNavigate }: { onNavigate?: () => void }) {
+function NavItems({ monitor, onNavigate }: { monitor: boolean; onNavigate?: () => void }) {
   const ref = useRef<HTMLElement>(null)
-  const { pathname } = useLocation()
+  const { pathname, search } = useLocation()
+  const monitoring = useMatch("/monitor/*")
   const [pill, setPill] = useState<{ y: number; h: number } | null>(null)
 
   useLayoutEffect(() => {
@@ -41,7 +44,7 @@ function NavItems({ onNavigate }: { onNavigate?: () => void }) {
     const ro = new ResizeObserver(measure)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [pathname])
+  }, [pathname, monitor])
 
   return (
     <nav ref={ref} className="relative flex min-h-0 flex-col gap-1 overflow-y-auto">
@@ -54,10 +57,10 @@ function NavItems({ onNavigate }: { onNavigate?: () => void }) {
           transition={{ type: "spring", bounce: 0.2, duration: 0.55 }}
         />
       )}
-      {nav.map((item) => (
+      {nav.filter(item => monitor || item.to !== "/monitor").map((item) => (
         <NavLink
           key={item.to}
-          to={item.to}
+          to={item.to === "/monitor" && monitoring ? item.to + monitorSearch(search) : item.to}
           end={item.end}
           onClick={onNavigate}
           className={({ isActive }) =>
@@ -104,7 +107,8 @@ function UserBlock({ name, onLogout }: { name: string; onLogout: () => void }) {
 
 export function AppShell() {
   const me = useMe()
-  useGeoJobMonitor(!!me.data)
+  const monitoring = useMatch("/monitor/*")
+  useGeoJobMonitor(!!me.data && !monitoring)
   const qc = useQueryClient()
   const navigate = useNavigate()
   const location = useLocation()
@@ -113,8 +117,10 @@ export function AppShell() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      qc.removeQueries({ queryKey: ["monitor"] })
       qc.setQueryData(["me"], null)
     })
+    return () => setUnauthorizedHandler(null)
   }, [qc])
 
   if (me.isPending) {
@@ -125,7 +131,8 @@ export function AppShell() {
     )
   }
   if (!me.data) {
-    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />
+    const search = monitoring ? monitorSearch(location.search) : location.search
+    return <Navigate to="/login" replace state={{ from: location.pathname + search }} />
   }
 
   const logout = async () => {
@@ -145,7 +152,7 @@ export function AppShell() {
         <div className="px-2 pt-2 pb-6">
           <Logo />
         </div>
-        <NavItems />
+        <NavItems monitor={me.data.monitor_enabled} />
         <div className="mt-auto">
           <UserBlock name={me.data.name} onLogout={logout} />
         </div>
@@ -164,7 +171,7 @@ export function AppShell() {
           <div className="px-2 pt-2 pb-6">
             <Logo />
           </div>
-          <NavItems onNavigate={() => setOpen(false)} />
+          <NavItems monitor={me.data.monitor_enabled} onNavigate={() => setOpen(false)} />
           <div className="mt-auto">
             <UserBlock name={me.data.name} onLogout={logout} />
           </div>

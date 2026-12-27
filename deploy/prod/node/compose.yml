@@ -82,6 +82,8 @@ services:
 
   agent:
     <<: *locked
+    labels:
+      io.sylph.logs: "true"
     image: ghcr.io/itg-labs/sylph-agent:${SYLPH_VERSION:?set SYLPH_VERSION in .env}
     cap_add: [KILL, NET_ADMIN]
     restart: unless-stopped

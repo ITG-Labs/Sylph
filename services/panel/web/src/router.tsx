@@ -4,6 +4,7 @@ import { AuditPage } from "./pages/AuditPage"
 import { ErrorPage } from "./pages/ErrorPage"
 import { GeoPage } from "./pages/GeoPage"
 import { LoginPage } from "./pages/LoginPage"
+import { MonitorPage } from "./pages/MonitorPage"
 import { NodePage } from "./pages/NodePage"
 import { NodesPage } from "./pages/NodesPage"
 import { GroupPage } from "./pages/GroupPage"
@@ -31,6 +32,7 @@ export const router = createBrowserRouter([
         errorElement: <ErrorPage />,
         children: [
       { index: true, element: <OverviewPage /> },
+      { path: "monitor/*", element: <MonitorPage /> },
       { path: "users", element: <UsersPage /> },
       { path: "users/:id", element: <UserPage /> },
       { path: "payments", element: <PaymentsPage /> },

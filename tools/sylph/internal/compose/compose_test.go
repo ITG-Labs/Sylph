@@ -1,10 +1,43 @@
 package compose
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestUntrustedComposeInputs(t *testing.T) {
+	dir := t.TempDir()
+	bin := t.TempDir()
+	marker := filepath.Join(bin, "ran")
+	t.Setenv("PATH", bin)
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\n: > "+marker+"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f := Files{ProjectDir: dir, EnvFile: filepath.Join(dir, ".env"), Files: []string{filepath.Join(dir, "compose.yml"), filepath.Join(dir, "custom.yml")}}
+	for name, body := range map[string]string{".env": "COMPOSE_FILE=compose.yml:custom.yml\n", "compose.yml": "name: sylph-panel\n", "custom.yml": "services: {}\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(f.Files[1], 0666); err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range []func() error{
+		func() error { return Up(t.Context(), dir) },
+		func() error { return PullFiles(t.Context(), f) },
+		func() error { _, err := Plan(t.Context(), f); return err },
+	} {
+		if err := run(); err == nil {
+			t.Error("accepted writable compose file")
+		}
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("invoked docker before validation")
+	}
+}
 
 var now = time.Date(2026, 10, 17, 12, 0, 0, 0, time.UTC)
 

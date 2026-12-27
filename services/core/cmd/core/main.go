@@ -149,6 +149,19 @@ func run(logger *slog.Logger) error {
 	addr := envOr("SYLPH_LISTEN", ":8443")
 	httpSrv := newHTTPServer(addr, server.Handler(), tlsConfig)
 
+	if enabled, err := strconv.ParseBool(envOr("SYLPH_WATCH_ENABLED", "false")); err != nil {
+		logger.Warn("monitor_watch_invalid_enabled")
+	} else if enabled {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := runWatch(ctx, svc); err != nil {
+				logger.Error("monitor_watch_start_failed", "error", err.Error())
+			}
+		}()
+		defer func() { stop(); <-done }()
+	}
+
 	errCh := make(chan error, 1)
 	workerDone := make(chan struct{})
 	workerErr := make(chan error, 1)
@@ -176,13 +189,39 @@ func run(logger *slog.Logger) error {
 		logger.Info("shutdown_signal")
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+	if err := shutdownHTTPServer(httpSrv); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	logger.Info("stopped")
 	return nil
+}
+
+func shutdownHTTPServer(srv *http.Server) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	return srv.Shutdown(ctx)
+}
+
+func runWatch(ctx context.Context, svc *service.Service) error {
+	cfg := service.WatchConfig{
+		URL:        os.Getenv("SYLPH_WATCH_URL"),
+		ServerName: envOr("SYLPH_WATCH_SERVER_NAME", "monitor.sylph.internal"),
+		MonitorCN:  envOr("SYLPH_WATCH_MONITOR_CN", mtls.RoleMonitor),
+		CertPath:   os.Getenv("SYLPH_WATCH_TLS_CERT"),
+		KeyPath:    os.Getenv("SYLPH_WATCH_TLS_KEY"),
+		CAPath:     os.Getenv("SYLPH_CLIENT_CA"),
+		Token:      os.Getenv("SYLPH_WATCH_BOT_TOKEN"),
+	}
+	if raw := os.Getenv("SYLPH_WATCH_CHAT_IDS"); raw != "" {
+		for part := range strings.SplitSeq(raw, ",") {
+			id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64)
+			if err != nil || id == 0 {
+				return errors.New("invalid SYLPH_WATCH_CHAT_IDS")
+			}
+			cfg.ChatIDs = append(cfg.ChatIDs, id)
+		}
+	}
+	return svc.RunWatch(ctx, cfg)
 }
 
 const migrateUsage = "usage: migrate status | migrate force [--unsafe] <version>"

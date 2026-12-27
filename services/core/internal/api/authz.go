@@ -41,11 +41,19 @@ func (s *Server) requireRole(roles []string, next http.Handler) http.Handler {
 			writeError(w, http.StatusForbidden, "forbidden", "role not allowed")
 			return
 		}
+		var activity *activityWriter
+		if cert.Subject.CommonName != "" && serviceRequest(r, role) {
+			activity = &activityWriter{statusWriter: statusWriter{ResponseWriter: w}}
+			w = activity
+		}
 		if role == mtls.RolePanel && !s.machine[r.Pattern] {
 			s.servePanel(w, r, next)
-			return
+		} else {
+			next.ServeHTTP(w, r)
 		}
-		next.ServeHTTP(w, r)
+		if activity != nil && activity.successful() {
+			s.activity.enqueue(cert.Subject.CommonName, role)
+		}
 	})
 }
 

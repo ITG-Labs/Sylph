@@ -1,3 +1,4 @@
+import { availableParallelism } from "node:os"
 import path from "node:path"
 import tailwindcss from "@tailwindcss/vite"
 import react from "@vitejs/plugin-react"
@@ -33,5 +34,9 @@ export default defineConfig({
       "/auth": { target: backend },
     },
   },
-  test: { environment: "jsdom", include: ["src/**/*.test.{ts,tsx}", "e2e/*.unit.ts"] },
+  test: {
+    environment: "jsdom",
+    include: ["src/**/*.test.{ts,tsx}", "e2e/*.unit.ts"],
+    maxWorkers: Math.min(2, availableParallelism()),
+  },
 })

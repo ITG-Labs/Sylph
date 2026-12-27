@@ -1,0 +1,5 @@
+{
+  "Replace": {
+    "services/monitor/dns.go": "deploy/test/monitor/testdata/dns.go"
+  }
+}

@@ -10,11 +10,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/ITG-Labs/sylph/tools/sylph/internal/bundle"
 	"github.com/ITG-Labs/sylph/tools/sylph/internal/compose"
@@ -40,6 +43,22 @@ func roleDir(dir string, r *role.Role) (string, error) {
 }
 
 func checkRoleDir(dir string) error {
+	return checkInstallDir(dir, nil)
+}
+
+func checkInstallDir(dir string, r *role.Role) error {
+	return checkInstallTarget(dir, r, "")
+}
+
+func checkInstallTarget(dir string, r *role.Role, retry string) error {
+	if retry != "" {
+		if r == nil || r.Name != "collector" {
+			return errors.New("--retry-binding только для Collector")
+		}
+		if _, err := retryDir(dir, retry); err != nil {
+			return err
+		}
+	}
 	for _, tmp := range []string{"/tmp", "/var/tmp", "/dev/shm", "/run"} {
 		if dir == tmp || strings.HasPrefix(dir, tmp+"/") {
 			return fmt.Errorf("каталог роли %s находится во временном каталоге и будет удалён после перезагрузки: запустите sylph из домашнего каталога или укажите --dir", dir)
@@ -51,6 +70,26 @@ func checkRoleDir(dir string) error {
 	if err := trustedDir(filepath.Dir(dir)); err != nil {
 		return err
 	}
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err := trustedDir(dir); err != nil {
+		return err
+	}
+	if r != nil {
+		if err := checkRoleInputs(installed{r, dir, envfile.New()}); err != nil {
+			return err
+		}
+		if exists(filepath.Join(dir, ".env")) {
+			prev, err := readEnv(dir)
+			if err != nil {
+				return err
+			}
+			if err := checkRoleInputs(installed{r, dir, prev}); err != nil {
+				return err
+			}
+		}
+	}
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -58,10 +97,13 @@ func checkRoleDir(dir string) error {
 	if err != nil {
 		return err
 	}
-	if err := trustedDir(dir); err != nil {
-		return err
+	if exists(filepath.Join(dir, "binding", ".env")) {
+		if r == nil || r.Name != "collector" {
+			return errors.New("в каталоге сохранена привязка Collector")
+		}
+		return trustedDir(filepath.Join(dir, "binding"))
 	}
-	if len(entries) == 0 || exists(filepath.Join(dir, "compose.yml")) || strings.HasPrefix(filepath.Base(dir), "sylph-") {
+	if retry != "" || len(entries) == 0 || exists(filepath.Join(dir, "compose.yml")) || strings.HasPrefix(filepath.Base(dir), "sylph-") {
 		return nil
 	}
 	return fmt.Errorf("каталог %s не пуст и не является каталогом роли: укажите новый или пустой каталог через --dir", dir)
@@ -95,32 +137,60 @@ func notInstalledElsewhere(ctx context.Context, r *role.Role, dir string) error 
 }
 
 func trustedDir(dir string) error {
-	if os.Geteuid() != 0 {
-		return nil
-	}
-	st, err := os.Lstat(dir)
-	if err != nil {
+	return compose.CheckDir(dir)
+}
+
+func checkRoleInputs(in installed) error {
+	dir, r := in.Dir, in.Role
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		if err := trustedDir(filepath.Dir(dir)); err != nil {
+			return err
+		}
+	} else if err := trustedDir(dir); err != nil {
 		return err
 	}
-	if st.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("каталог %s является символической ссылкой: укажите реальный каталог", dir)
+	names := append(r.DeployFiles(), ".env", operatorOverride)
+	switch r.Name {
+	case "node":
+		names = append(names, egressFile)
+	case "collector":
+		names = append(names, "host.yml")
+		if _, err := os.Lstat(filepath.Join(dir, "binding")); !errors.Is(err, fs.ErrNotExist) {
+			if err := trustedDir(filepath.Join(dir, "binding")); err != nil {
+				return err
+			}
+			names = append(names, "binding/.env")
+		}
+	case "panel":
+		path := filepath.Join(dir, "admins.json")
+		st, err := os.Lstat(path)
+		if !errors.Is(err, fs.ErrNotExist) {
+			if err != nil || !st.Mode().IsRegular() {
+				return errors.New("недопустимый admins.json")
+			}
+			if err := compose.CheckOwner(path, st, panelUID); err != nil {
+				return err
+			}
+		}
 	}
-	sys, ok := st.Sys().(*syscall.Stat_t)
-	if !ok {
-		return nil
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err := compose.CheckFile(path); err != nil {
+			return err
+		}
 	}
-	owner := int(sys.Uid)
-	sudoUID, err := strconv.Atoi(os.Getenv("SUDO_UID"))
-	if err != nil {
-		sudoUID = -1
+	for _, name := range compose.RoleFiles(dir, r.Name, in.Env) {
+		if slices.Contains(names, name) {
+			continue
+		}
+		if err := compose.CheckFile(compose.FilePath(dir, name)); err != nil {
+			return err
+		}
 	}
-	if owner != 0 && owner != sudoUID {
-		return fmt.Errorf("каталог %s принадлежит другому пользователю (uid %d) и не считается доверенным", dir, owner)
-	}
-	if st.Mode().Perm()&0o022 != 0 && st.Mode()&os.ModeSticky == 0 {
-		return fmt.Errorf("каталог %s доступен для записи другим пользователям и не считается доверенным", dir)
-	}
-	return nil
+	return checkCertTree(filepath.Join(dir, "certs"), r.Name)
 }
 
 func roleOfDir(dir string) (*role.Role, error) {
@@ -155,7 +225,7 @@ func readEnv(dir string) (*envfile.Env, error) {
 
 func findRoles(ctx context.Context, dir string) ([]installed, error) {
 	var dirs []string
-	trusted := map[string]bool{}
+	projectsByDir := map[string]string{}
 	if dir != "" {
 		abs, err := filepath.Abs(dir)
 		if err != nil {
@@ -165,16 +235,15 @@ func findRoles(ctx context.Context, dir string) ([]installed, error) {
 			return nil, err
 		}
 		dirs = append(dirs, abs)
-		trusted[abs] = true
 	} else {
 		projects, err := compose.Ls(ctx)
 		if err != nil {
 			return nil, err
 		}
 		for _, p := range projects {
-			if strings.HasPrefix(p.Name, "sylph-") {
+			if strings.HasPrefix(p.Name, "sylph-") && filepath.IsAbs(p.Dir) {
 				dirs = append(dirs, p.Dir)
-				trusted[p.Dir] = true
+				projectsByDir[p.Dir] = p.Name
 			}
 		}
 	}
@@ -186,7 +255,10 @@ func findRoles(ctx context.Context, dir string) ([]installed, error) {
 			continue
 		}
 		seen[abs] = true
-		if !trusted[abs] && trustedDir(abs) != nil {
+		if !trustedInstallation(abs) {
+			if dir != "" {
+				return nil, fmt.Errorf("проверьте владельца и права каталога, .env и compose.yml в %s", abs)
+			}
 			continue
 		}
 		r, err := roleOfDir(abs)
@@ -196,6 +268,9 @@ func findRoles(ctx context.Context, dir string) ([]installed, error) {
 			}
 			continue
 		}
+		if dir == "" && projectsByDir[abs] != "sylph-"+r.Name {
+			continue
+		}
 		env, err := readEnv(abs)
 		if err != nil {
 			if dir != "" {
@@ -203,14 +278,25 @@ func findRoles(ctx context.Context, dir string) ([]installed, error) {
 			}
 			continue
 		}
-		found = append(found, installed{Role: r, Dir: abs, Env: env})
+		in := installed{Role: r, Dir: abs, Env: env}
+		if err := checkRoleInputs(in); err != nil {
+			if dir != "" {
+				return nil, err
+			}
+			continue
+		}
+		found = append(found, in)
 	}
 	order := map[string]int{}
-	for i, n := range []string{"core", "node", "panel", "bot", "subs", "monitor"} {
+	for i, n := range []string{"core", "node", "panel", "bot", "subs", "monitor", "collector"} {
 		order[n] = i
 	}
 	sort.SliceStable(found, func(i, j int) bool { return order[found[i].Role.Name] < order[found[j].Role.Name] })
 	return found, nil
+}
+
+func trustedInstallation(dir string) bool {
+	return trustedDir(dir) == nil && compose.CheckFile(filepath.Join(dir, ".env")) == nil && compose.CheckFile(filepath.Join(dir, "compose.yml")) == nil
 }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
@@ -287,27 +373,120 @@ func writeEnv(dir string, r *role.Role, env *envfile.Env) error {
 	return writeFileAtomic(filepath.Join(dir, ".env"), data, 0o600)
 }
 
+func swapBinding(current, next string, existing bool) error {
+	flags := uint(unix.RENAME_NOREPLACE)
+	if existing {
+		flags = unix.RENAME_EXCHANGE
+	}
+	return unix.Renameat2(unix.AT_FDCWD, next, unix.AT_FDCWD, current, flags)
+}
+
+func checkCertTree(certs, roleName string) error {
+	uid := 65532
+	if roleName == "node" {
+		uid = 65533
+	}
+	return filepath.WalkDir(certs, func(path string, d fs.DirEntry, err error) error {
+		if path == certs && errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && (path == certs || !d.Type().IsRegular()) {
+			return fmt.Errorf("недопустимый путь сертификатов: %s", path)
+		}
+		st, err := d.Info()
+		if err != nil {
+			return err
+		}
+		return compose.CheckOwner(path, st, uid)
+	})
+}
+
+type certExchange struct {
+	live, stage string
+	previous    bool
+}
+
+func (c *certExchange) finish(rollback bool) error {
+	if c.stage == "" {
+		return nil
+	}
+	if rollback {
+		if err := swapBinding(c.stage, c.live, c.previous); err != nil {
+			return fmt.Errorf("не удалось вернуть сертификаты, проверьте %s и %s: %w", c.live, c.stage, err)
+		}
+	}
+	return os.RemoveAll(c.stage)
+}
+
 func writeCerts(dir string, b *bundle.Bundle) (bool, error) {
-	changed := false
+	var c certExchange
+	changed, err := c.install(dir, b)
+	return changed, errors.Join(err, c.finish(false))
+}
+
+func (c *certExchange) install(dir string, b *bundle.Bundle) (bool, error) {
 	certs := filepath.Join(dir, "certs")
+	stage, err := os.MkdirTemp(dir, ".sylph-certs-")
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		if c.stage == "" {
+			os.RemoveAll(stage)
+		}
+	}()
+	previous := exists(certs)
+	if previous {
+		if st, err := os.Lstat(certs); err != nil || !st.IsDir() {
+			return false, errors.New("недопустимый каталог сертификатов")
+		}
+		if err := checkCertTree(certs, b.Manifest.Role); err != nil {
+			return false, err
+		}
+		if err := os.CopyFS(stage, os.DirFS(certs)); err != nil {
+			return false, err
+		}
+		if err := filepath.WalkDir(stage, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return os.Chmod(path, 0700)
+			}
+			return os.Chmod(path, 0600)
+		}); err != nil {
+			return false, err
+		}
+	}
+	changed := false
 	for _, path := range bundle.Paths(b.Manifest.Role) {
 		data, ok := b.Files[path]
 		if !ok {
 			continue
 		}
-		full := filepath.Join(certs, filepath.FromSlash(path))
+		full := filepath.Join(stage, filepath.FromSlash(path))
 		if sameFile(full, data) {
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
-			return changed, err
+			return false, err
 		}
 		if err := writeFileAtomic(full, data, 0o600); err != nil {
-			return changed, err
+			return false, err
 		}
 		changed = true
 	}
-	return changed, nil
+	if !changed {
+		return false, nil
+	}
+	if err := swapBinding(certs, stage, previous); err != nil {
+		return false, err
+	}
+	*c = certExchange{live: certs, stage: stage, previous: previous}
+	return true, nil
 }
 
 func currentCerts(dir string, r *role.Role, coreName string, now time.Time) ([]bundle.Leaf, error) {

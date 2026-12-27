@@ -1,7 +1,10 @@
 import { defineConfig } from "@playwright/test"
 
+const monitor = process.env.LAB_MODE || process.argv.some(arg => /(^|[/\\])monitor\.spec\.ts$/.test(arg))
+
 export default defineConfig({
   testDir: "e2e",
+  testIgnore: monitor ? [] : "**/monitor.spec.ts",
   timeout: 30_000,
   retries: 0,
   workers: 1,

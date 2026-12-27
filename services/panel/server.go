@@ -27,12 +27,13 @@ const (
 )
 
 type Server struct {
-	auth  *Auth
-	core  *CoreProxy
-	trust proxyTrust
-	ui    fs.FS
-	ttl   time.Duration
-	log   *slog.Logger
+	auth    *Auth
+	core    *CoreProxy
+	monitor *monitorProxy
+	trust   proxyTrust
+	ui      fs.FS
+	ttl     time.Duration
+	log     *slog.Logger
 }
 
 func NewServer(auth *Auth, core *CoreProxy, trust proxyTrust, ui fs.FS, sessionTTL time.Duration, logger *slog.Logger) *Server {
@@ -51,6 +52,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/", notFound)
 	mux.HandleFunc("/", s.handleUI)
 	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, monitorProxyPrefix+"/") {
+			s.handleMonitor(w, r)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, coreProxyPrefix+"/") {
 			s.handleCore(w, r)
 			return
@@ -78,7 +83,8 @@ func securityHeaders(next http.Handler) http.Handler {
 func (s *Server) csrfGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		guarded := strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/auth/")
-		safe := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
+		safe := r.Method == http.MethodHead || r.Method == http.MethodOptions ||
+			r.Method == http.MethodGet && !strings.HasPrefix(r.URL.Path, monitorProxyPrefix+"/")
 		if !guarded || safe {
 			next.ServeHTTP(w, r)
 			return
@@ -96,7 +102,7 @@ func (s *Server) csrfGuard(next http.Handler) http.Handler {
 }
 
 func crossSiteReason(r *http.Request) string {
-	if r.Header.Get(csrfHeader) != "1" {
+	if r.Method != http.MethodGet && r.Header.Get(csrfHeader) != "1" {
 		return "header"
 	}
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
@@ -164,7 +170,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Name: sessionCookie, Value: id, Path: "/", MaxAge: int(s.ttl / time.Second),
 		HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode,
 	})
-	writeJSON(w, http.StatusOK, map[string]string{"name": body.Name})
+	writeJSON(w, http.StatusOK, map[string]any{"name": body.Name, "monitor_enabled": s.monitor != nil})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -187,7 +193,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "log in first")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"name": name})
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "monitor_enabled": s.monitor != nil})
 }
 
 func (s *Server) handleCore(w http.ResponseWriter, r *http.Request) {

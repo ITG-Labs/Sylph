@@ -30,13 +30,15 @@ const (
 )
 
 type installOpts struct {
-	role    string
-	dir     string
-	envFile string
-	certs   string
-	admins  []string
-	yes     bool
-	version string
+	role      string
+	dir       string
+	envFile   string
+	certs     string
+	admins    []string
+	yes       bool
+	version   string
+	extended  bool
+	collector collectorOptions
 }
 
 func cmdInstall(ctx context.Context, u *ui.UI, args []string) error {
@@ -48,6 +50,18 @@ func cmdInstall(ctx context.Context, u *ui.UI, args []string) error {
 	fs.Var(&admins, "admin", "имя нового администратора панели (флаг можно повторять)")
 	yes := fs.Bool("yes", false, "не запрашивать подтверждение; предупреждения не прерывают установку")
 	ver := fs.String("version", "", "тег образов вместо версии sylph")
+	extended := fs.Bool("extended", false, "включить расширенный Monitor")
+	offline := fs.Bool("offline", false, "использовать только локальные образы")
+	var c collectorOptions
+	fs.StringVar(&c.url, "monitor", "", "HTTPS-адрес Monitor")
+	fs.StringVar(&c.name, "server-name", "", "имя Monitor в сертификате")
+	fs.StringVar(&c.pin, "ca-fingerprint", "", "SHA-256 DER SPKI корня Sylph")
+	fs.StringVar(&c.interfaces, "interfaces", "", "физические интерфейсы через запятую")
+	fs.StringVar(&c.host, "host-id", "", "ожидаемый UUID карточки Collector")
+	fs.BoolVar(&c.rebind, "rebind", false, "зарегистрировать новый ключ Collector")
+	fs.StringVar(&c.retry, "retry-binding", "", "повторить запуск с одобренной привязкой .sylph-binding-…")
+	fs.BoolVar(&c.discard, "discard-queue", false, "подтвердить потерю прежней очереди при перепривязке")
+	fs.BoolVar(&c.noLogs, "no-logs", false, "запретить сбор журналов на хосте")
 	pos, err := parseWithArgs(fs, args)
 	if err != nil {
 		return err
@@ -56,6 +70,10 @@ func cmdInstall(ctx context.Context, u *ui.UI, args []string) error {
 		return fmt.Errorf("лишние аргументы: %s", strings.Join(pos[1:], " "))
 	}
 	o := installOpts{dir: *dir, envFile: *envFile, certs: *certs, admins: admins, yes: *yes, version: *ver}
+	if *offline {
+		ctx = compose.Offline(ctx)
+	}
+	o.extended, o.collector = *extended, c
 	if len(pos) == 1 {
 		o.role = pos[0]
 	}
@@ -96,7 +114,7 @@ func install(ctx context.Context, u *ui.UI, o installOpts) error {
 		return err
 	}
 	interactive := u.TTY && o.envFile == ""
-	if o.envFile == "" && !u.TTY {
+	if o.envFile == "" && !u.TTY && o.role != "collector" && (o.role != "monitor" || !o.extended) {
 		return errors.New("нет терминала для мастера установки: передайте настройки через --env <файл>")
 	}
 	if api := os.Getenv("SYLPH_TELEGRAM_API"); api != "" {
@@ -128,16 +146,21 @@ func install(ctx context.Context, u *ui.UI, o installOpts) error {
 	if p.dir, err = roleDir(o.dir, p.r); err != nil {
 		return err
 	}
-	if err := checkRoleDir(p.dir); err != nil {
+	if err := checkInstallTarget(p.dir, p.r, o.collector.retry); err != nil {
 		return err
 	}
 	if err := notInstalledElsewhere(ctx, p.r, p.dir); err != nil {
 		return err
 	}
+	if o.extended && p.r.Name != "monitor" {
+		return errors.New("--extended используется только для monitor")
+	}
+	if p.r.Name == "collector" {
+		return installCollector(ctx, u, p.dir, imgVer, o.collector, o.yes)
+	}
 	if err := p.load(imgVer); err != nil {
 		return err
 	}
-
 	now := time.Now()
 	curLeaves, curErr := currentCerts(p.dir, p.r, p.coreName(), now)
 	certsUntil := ""
@@ -146,40 +169,16 @@ func install(ctx context.Context, u *ui.UI, o installOpts) error {
 		p.leaves = curLeaves
 	}
 
-	bundleIn := ""
+	var ask func(wizard.Request) (*wizard.Answers, error)
 	if interactive {
-		_, examples, err := p.r.Template()
-		if err != nil {
-			return err
-		}
-		exampleEnv, err := envfile.Parse(examples)
-		if err != nil {
-			return err
-		}
-		ans, err := wz.Ask(wizard.Request{
-			Role:           p.r,
-			Env:            p.env,
-			Examples:       exampleEnv,
-			FirstInstall:   p.firstInstall,
-			CertsUntil:     certsUntil,
-			ExistingAdmins: p.adminNames,
-			CheckBundle: func(s string) error {
-				_, _, err := loadBundle(s, p.r, p.coreName(), time.Now())
-				return err
-			},
-		})
-		if err != nil {
-			return err
-		}
-		p.env, bundleIn, p.newAdmins = ans.Env, ans.Bundle, ans.NewAdmins
-	} else {
-		if err := p.fromFile(o, imgVer); err != nil {
-			return err
-		}
-		bundleIn = o.certs
-		if bundleIn == "" && curErr != nil {
-			return errors.New("укажите пакет сертификатов: --certs <файл или строка sylph-certs:…>")
-		}
+		ask = wz.Ask
+	}
+	bundleIn, err := p.configure(o, imgVer, certsUntil, ask)
+	if err != nil {
+		return err
+	}
+	if !interactive && bundleIn == "" && curErr != nil {
+		return errors.New("укажите пакет сертификатов: --certs <файл или строка sylph-certs:…>")
 	}
 	if p.r.Admins && len(p.adminNames) == 0 && len(p.newAdmins) == 0 {
 		return errors.New("у панели нет администраторов: добавьте хотя бы одного")
@@ -207,6 +206,15 @@ func install(ctx context.Context, u *ui.UI, o installOpts) error {
 		}
 	}
 
+	if err := validateMonitoring(p.r, p.env, p.leaves); err != nil {
+		return err
+	}
+	if err := checkRoleInputs(installed{p.r, p.dir, p.env}); err != nil {
+		return err
+	}
+	if err := p.probeMonitor(ctx); err != nil {
+		return err
+	}
 	u.Section("Проверка сервера")
 	warnings, err := p.checks(ctx, u, now)
 	if err != nil {
@@ -232,7 +240,13 @@ func install(ctx context.Context, u *ui.UI, o installOpts) error {
 	}
 
 	u.Section("Установка")
-	return p.apply(ctx, u, wz, interactive)
+	if err := changeRole(ctx, u, installed{p.r, p.dir, p.env}, p.newBundle, func() error { return p.apply(ctx, u, wz, interactive) }); err != nil {
+		return err
+	}
+	if interactive && !o.yes {
+		return offerCollector(ctx, u, imgVer, p.dir)
+	}
+	return nil
 }
 
 func (p *plan) load(imgVer string) error {
@@ -249,6 +263,9 @@ func (p *plan) load(imgVer string) error {
 		}
 		old, err := readEnv(p.dir)
 		if err != nil {
+			return err
+		}
+		if err := checkMonitorTarget(p.r, old, imgVer); err != nil {
 			return err
 		}
 		p.prevVersion = old.Get(role.KeyVersion)
@@ -277,8 +294,54 @@ func (p *plan) load(imgVer string) error {
 	return nil
 }
 
+func (p *plan) configure(o installOpts, imgVer, certsUntil string, ask func(wizard.Request) (*wizard.Answers, error)) (string, error) {
+	if o.envFile != "" {
+		if err := p.fromFile(o, imgVer); err != nil {
+			return "", err
+		}
+	}
+	if o.extended {
+		p.env.Set("SYLPH_MONITOR_EXTENDED", "true")
+	}
+	if ask == nil {
+		return o.certs, nil
+	}
+	_, examples, err := p.r.Template()
+	if err != nil {
+		return "", err
+	}
+	exampleEnv, err := envfile.Parse(examples)
+	if err != nil {
+		return "", err
+	}
+	ans, err := ask(wizard.Request{
+		Role:           p.r,
+		Env:            p.env,
+		Examples:       exampleEnv,
+		FirstInstall:   p.firstInstall,
+		CertsUntil:     certsUntil,
+		ExistingAdmins: p.adminNames,
+		CheckBundle: func(s string) error {
+			_, _, err := loadBundle(s, p.r, p.coreName(), time.Now())
+			return err
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	p.env, p.newAdmins = ans.Env, ans.NewAdmins
+	return ans.Bundle, nil
+}
+
 func (p *plan) fromFile(o installOpts, imgVer string) error {
-	data, err := os.ReadFile(o.envFile)
+	abs, err := filepath.Abs(o.envFile)
+	if err != nil {
+		return err
+	}
+	if err := compose.CheckFile(abs); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(abs)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("файл %s не найден", o.envFile)
 	}
@@ -325,6 +388,17 @@ func (p *plan) fromFile(o installOpts, imgVer string) error {
 }
 
 func loadBundle(input string, r *role.Role, coreName string, now time.Time) (*bundle.Bundle, []bundle.Leaf, error) {
+	input = strings.TrimSpace(input)
+	if input != "" && !strings.HasPrefix(input, bundle.Prefix) {
+		path, err := filepath.Abs(input)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := compose.CheckFile(path); err != nil {
+			return nil, nil, err
+		}
+		input = path
+	}
 	b, err := bundle.Load(input)
 	if err != nil {
 		return nil, nil, err
@@ -393,7 +467,11 @@ func (p *plan) checks(ctx context.Context, u *ui.UI, now time.Time) (int, error)
 		return err
 	}
 	running := projectRunning(ctx, p.dir)
-	if port := p.env.Get(role.KeyPort); port != "" && !running {
+	port := p.env.Get(role.KeyPort)
+	if p.r.Name == "monitor" && extended(p.env) {
+		port = p.env.Get("SYLPH_MONITOR_PORT")
+	}
+	if port != "" && !running {
 		if err := step("Порт "+port, func(context.Context) machine.Result { return machine.PortFree(port) }); err != nil {
 			return warnings, err
 		}
@@ -421,6 +499,11 @@ func (p *plan) checks(ctx context.Context, u *ui.UI, now time.Time) (int, error)
 	}
 	if p.r.TokenKey != "" {
 		token := p.env.Get(p.r.TokenKey)
+		if api := p.env.Get("SYLPH_TELEGRAM_API"); p.r.Name == "monitor" && api != "" {
+			prev := machine.TelegramAPI
+			defer func() { machine.TelegramAPI = prev }()
+			machine.TelegramAPI = strings.TrimRight(api, "/")
+		}
 		if err := step("Токен бота", func(ctx context.Context) machine.Result { return machine.TelegramGetMe(ctx, token) }); err != nil {
 			return warnings, err
 		}
@@ -542,20 +625,11 @@ func display(f role.Field, v string) string {
 
 func (p *plan) apply(ctx context.Context, u *ui.UI, wz wizard.Wizard, interactive bool) error {
 	if _, err := u.Step(ctx, "Каталог роли", func(ctx context.Context, set func(string)) (string, error) {
-		created := !exists(p.dir)
-		if err := os.MkdirAll(p.dir, 0o755); err != nil {
-			return "", err
-		}
-		if created {
-			if err := chownToSudoUser(p.dir); err != nil {
-				return "", err
-			}
-		}
 		backups, err := writeDeployFiles(p.dir, p.r)
 		if err != nil {
 			return "", err
 		}
-		if err := prepareEgress(p.dir, p.r, p.env); err != nil {
+		if err := prepareCompose(p.dir, p.dir, p.r, p.env); err != nil {
 			return "", err
 		}
 		if err := writeEnv(p.dir, p.r, p.env); err != nil {
@@ -567,21 +641,6 @@ func (p *plan) apply(ctx context.Context, u *ui.UI, wz wizard.Wizard, interactiv
 		return p.dir, nil
 	}); err != nil {
 		return shown(err)
-	}
-
-	if p.newBundle != nil {
-		if _, err := u.Step(ctx, "Сертификаты", func(ctx context.Context, set func(string)) (string, error) {
-			changed, err := writeCerts(p.dir, p.newBundle)
-			if err != nil {
-				return "", err
-			}
-			if !changed {
-				return "без изменений", nil
-			}
-			return "записаны в certs/", nil
-		}); err != nil {
-			return shown(err)
-		}
 	}
 
 	if _, err := u.Step(ctx, "Образы", func(ctx context.Context, set func(string)) (string, error) {
@@ -793,6 +852,9 @@ func waitACME(ctx context.Context, dir string, domain string) (string, error) {
 
 func (p *plan) nextSteps() []string {
 	port := p.env.Get(role.KeyPort)
+	if p.r.Name == "monitor" && extended(p.env) {
+		port = p.env.Get("SYLPH_MONITOR_PORT")
+	}
 	addr := "<IP сервера>"
 	for _, ip := range machine.LocalIPs() {
 		if ip.Is4() {

@@ -15,6 +15,10 @@ const (
 
 var apiStatus = regexp.MustCompile(`api (\d{3})`)
 
+func formatIncident(a Alert, now time.Time, loc *time.Location, panelURL string) string {
+	return clipRunes(FormatAlert(a, now, loc, panelURL), 4095)
+}
+
 func FormatAlert(a Alert, now time.Time, loc *time.Location, panelURL string) string {
 	p := a.Problem
 	if a.Kind == KindResolved {

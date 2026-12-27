@@ -49,6 +49,8 @@ services:
 
   core:
     <<: *locked
+    labels:
+      io.sylph.logs: "true"
     image: ghcr.io/itg-labs/sylph-core:${SYLPH_VERSION:?set SYLPH_VERSION in .env}
     restart: unless-stopped
     stop_grace_period: 2m
@@ -62,6 +64,15 @@ services:
       SYLPH_TLS_KEY: /certs/core/key.pem
       SYLPH_CLIENT_CA: /certs/ca.pem
       SYLPH_REVOKED_JSON: /certs/revoked.json
+      SYLPH_WATCH_ENABLED: ${SYLPH_WATCH_ENABLED:-false}
+      SYLPH_WATCH_URL: ${SYLPH_WATCH_URL:-}
+      SYLPH_WATCH_SERVER_NAME: ${SYLPH_WATCH_SERVER_NAME:-monitor.sylph.internal}
+      SYLPH_WATCH_MONITOR_CN: ${SYLPH_WATCH_MONITOR_CN:-monitor}
+      SYLPH_WATCH_TLS_CERT: /certs/watch/cert.pem
+      SYLPH_WATCH_TLS_KEY: /certs/watch/key.pem
+      SYLPH_WATCH_BOT_TOKEN: ${SYLPH_WATCH_BOT_TOKEN:-}
+      SYLPH_WATCH_CHAT_IDS: ${SYLPH_WATCH_CHAT_IDS:-}
+      SYLPH_WATCH_TELEGRAM_API: ${SYLPH_WATCH_TELEGRAM_API:-}
       SYLPH_GEO_DIR: ${SYLPH_GEO_DIR:-/var/lib/sylph/geo}
       SYLPH_YOOKASSA_SHOP_ID: ${SYLPH_YOOKASSA_SHOP_ID:-}
       SYLPH_YOOKASSA_SECRET_KEY: ${SYLPH_YOOKASSA_SECRET_KEY:-}
@@ -91,6 +102,8 @@ services:
 
   cron:
     <<: *locked
+    labels:
+      io.sylph.logs: "true"
     image: ghcr.io/itg-labs/sylph-cron:${SYLPH_VERSION:?set SYLPH_VERSION in .env}
     restart: unless-stopped
     environment:

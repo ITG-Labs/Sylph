@@ -9,7 +9,7 @@ export function useMe() {
       try {
         return await auth.me()
       } catch (e) {
-        if (e instanceof ApiError && e.status === 401) return null
+        if (e instanceof ApiError && e.status === 401 && e.code === "unauthorized") return null
         throw e
       }
     },

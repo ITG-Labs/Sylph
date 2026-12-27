@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ITG-Labs/sylph/internal/version"
+	"github.com/ITG-Labs/sylph/pkg/telemetry"
 	"github.com/ITG-Labs/sylph/services/core/internal/model"
 	"github.com/ITG-Labs/sylph/services/core/internal/store"
 	"github.com/ITG-Labs/sylph/services/core/internal/yookassa"
@@ -71,11 +72,18 @@ type MonitorState struct {
 	Core        CoreInfo       `json:"core"`
 }
 
+type ExtendedMonitorState struct {
+	*MonitorState
+	WatchEvents         []telemetry.WatchEvent `json:"watch_events"`
+	CertificateExpiries map[string]time.Time   `json:"certificate_expiries,omitempty"`
+}
+
 func nodeKey(id int64, kind string) string {
 	return fmt.Sprintf("node:%d:%s", id, kind)
 }
 
 func (s *Service) SetCertExpiry(server, ca time.Time) {
+	server, ca = server.UTC(), ca.UTC()
 	s.coreCertNotAfter, s.caNotAfter = &server, &ca
 }
 
@@ -93,6 +101,10 @@ func (s *Service) ForgetService(ctx context.Context, cn string) error {
 	return s.store.DeleteService(ctx, cn)
 }
 
+func (s *Service) RecordActivity(ctx context.Context, cn, role string, at time.Time) error {
+	return s.store.RecordActivity(ctx, cn, role, at)
+}
+
 func (s *Service) MarkCronExpire(ctx context.Context) error {
 	return s.store.MarkHealthOK(ctx, model.HealthCronExpire)
 }
@@ -102,18 +114,40 @@ func (s *Service) coreInfo() CoreInfo {
 }
 
 func (s *Service) serviceViews(ctx context.Context, now time.Time) ([]ServiceView, error) {
+	views, err := s.monitorServiceViews(ctx, now)
+	return slices.DeleteFunc(views, func(v ServiceView) bool { return v.LastSeen.IsZero() }), err
+}
+
+func (s *Service) monitorServiceViews(ctx context.Context, now time.Time) ([]ServiceView, error) {
 	list, err := s.store.ListServices(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]ServiceView, 0, len(list))
 	for _, si := range list {
-		out = append(out, ServiceView{ServiceInfo: si, Alive: now.Sub(si.LastSeen) <= serviceSilentAfter})
+		out = append(out, ServiceView{ServiceInfo: si, Alive: !si.LastSeen.IsZero() && now.Sub(si.LastSeen) <= serviceSilentAfter})
 	}
 	return out, nil
 }
 
 func (s *Service) MonitorState(ctx context.Context) (*MonitorState, error) {
+	return s.monitorState(ctx, nil)
+}
+
+func (s *Service) MonitorStateAfter(ctx context.Context, cn string, after int64) (*ExtendedMonitorState, error) {
+	expiries := make(map[string]time.Time)
+	st, err := s.monitorState(ctx, expiries)
+	if err != nil {
+		return nil, err
+	}
+	events, err := s.store.WatchEvents(ctx, cn, after)
+	if err != nil {
+		return nil, err
+	}
+	return &ExtendedMonitorState{MonitorState: st, WatchEvents: events, CertificateExpiries: expiries}, nil
+}
+
+func (s *Service) monitorState(ctx context.Context, expiries map[string]time.Time) (*MonitorState, error) {
 	now, err := s.store.DBNow(ctx)
 	if err != nil {
 		return nil, err
@@ -122,7 +156,7 @@ func (s *Service) MonitorState(ctx context.Context) (*MonitorState, error) {
 	if err != nil {
 		return nil, err
 	}
-	services, err := s.serviceViews(ctx, now)
+	services, err := s.monitorServiceViews(ctx, now)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +177,7 @@ func (s *Service) MonitorState(ctx context.Context) (*MonitorState, error) {
 		return nil, err
 	}
 	st := &MonitorState{
-		GeneratedAt: now,
+		GeneratedAt: now.UTC(),
 		Problems:    []Problem{},
 		Nodes:       map[string]int{NodeOnline: 0, NodeDegraded: 0, NodeOffline: 0, NodeNever: 0, NodeDisabled: 0},
 		Services:    services,
@@ -151,11 +185,18 @@ func (s *Service) MonitorState(ctx context.Context) (*MonitorState, error) {
 	}
 	add := func(p Problem) {
 		p.Text = clip(p.Text)
+		if p.Since != nil {
+			at := p.Since.UTC()
+			p.Since = &at
+		}
 		st.Problems = append(st.Problems, p)
 	}
 	for i := range nodes {
 		n := &nodes[i]
 		st.Nodes[n.Status]++
+		if expiries != nil && n.Status != NodeDisabled && n.Status != NodeNever && n.CertNotAfter != nil && !n.CertNotAfter.IsZero() {
+			expiries["cert:node:"+n.CertCN] = n.CertNotAfter.UTC()
+		}
 		for _, p := range s.nodeProblems(n, now) {
 			add(p)
 		}
@@ -167,6 +208,9 @@ func (s *Service) MonitorState(ctx context.Context) (*MonitorState, error) {
 	}
 	cronSilent := false
 	for _, sv := range services {
+		if sv.LastSeen.IsZero() {
+			continue
+		}
 		name := serviceName(sv.Role, sv.CertCN)
 		if !sv.Alive {
 			since := sv.LastSeen

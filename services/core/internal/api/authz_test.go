@@ -133,6 +133,7 @@ func matrixCallers(t *testing.T, e *apiEnv) []caller {
 		{"panel", mtls.RolePanel, e.client(t, "panel", mtls.RolePanel)},
 		{"node", mtls.RoleNode, e.client(t, "node-1", mtls.RoleNode)},
 		{"monitor", mtls.RoleMonitor, e.client(t, "monitor", mtls.RoleMonitor)},
+		{"core-watch", mtls.RoleCoreWatch, e.client(t, "core-watch", mtls.RoleCoreWatch)},
 		{"no-ou", "", e.clientWithOU(t, "bot", nil)},
 		{"two-ou", "", e.clientWithOU(t, "bot", []string{mtls.RoleBot, mtls.RolePanel})},
 		{"unknown-ou", "", e.clientWithOU(t, "bot", []string{"admin"})},

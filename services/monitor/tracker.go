@@ -31,10 +31,18 @@ type entry struct {
 
 type Tracker struct {
 	entries map[string]*entry
+	strict  bool
 }
 
 func NewTracker() *Tracker {
 	return &Tracker{entries: map[string]*entry{}}
+}
+
+func (t *Tracker) key(p Problem) string {
+	if t.strict {
+		return p.Category + "\x00" + p.Key
+	}
+	return p.Key
 }
 
 func (t *Tracker) Step(now time.Time, problems []Problem) []Alert {
@@ -42,15 +50,15 @@ func (t *Tracker) Step(now time.Time, problems []Problem) []Alert {
 	var held []string
 	var alerts []Alert
 	for _, p := range problems {
-		present[p.Key] = true
+		present[t.key(p)] = true
 		if p.Suppresses != "" {
 			held = append(held, p.Suppresses)
 		}
 		alerts = append(alerts, t.observe(now, p)...)
 	}
 	var gone []string
-	for key := range t.entries {
-		if !present[key] && !heldBy(key, held) {
+	for key, item := range t.entries {
+		if !present[key] && !heldBy(item.Problem.Key, held) {
 			gone = append(gone, key)
 		}
 	}
@@ -79,14 +87,19 @@ func (t *Tracker) CoreDown(now time.Time, cause string) []Alert {
 }
 
 func (t *Tracker) observe(now time.Time, p Problem) []Alert {
-	e := t.entries[p.Key]
+	key := t.key(p)
+	e := t.entries[key]
 	if e == nil {
 		e = &entry{FirstSeen: now}
-		t.entries[p.Key] = e
+		t.entries[key] = e
 	}
 	e.Resolving = false
 	e.Problem = p
-	if now.Sub(e.FirstSeen)+delaySlack < time.Duration(p.DelaySec)*time.Second || p.Level <= e.SentLevel {
+	elapsed := now.Sub(e.FirstSeen)
+	if !t.strict {
+		elapsed += delaySlack
+	}
+	if elapsed < time.Duration(p.DelaySec)*time.Second || p.Level <= e.SentLevel {
 		return nil
 	}
 	prev := e.SentLevel
@@ -95,14 +108,15 @@ func (t *Tracker) observe(now time.Time, p Problem) []Alert {
 }
 
 func (t *Tracker) Failed(a Alert) {
+	key := t.key(a.Problem)
 	switch a.Kind {
 	case KindProblem:
-		if e := t.entries[a.Problem.Key]; e != nil {
+		if e := t.entries[key]; e != nil {
 			e.SentLevel = a.prev
 		}
 	case KindResolved:
-		if _, back := t.entries[a.Problem.Key]; !back {
-			t.entries[a.Problem.Key] = &entry{SentLevel: a.prev, Problem: a.Problem, Resolving: true}
+		if _, back := t.entries[key]; !back {
+			t.entries[key] = &entry{SentLevel: a.prev, Problem: a.Problem, Resolving: true}
 		}
 	}
 }
@@ -115,6 +129,9 @@ func (t *Tracker) UnmarshalJSON(data []byte) error {
 	entries := map[string]*entry{}
 	if err := json.Unmarshal(data, &entries); err != nil {
 		return err
+	}
+	if entries == nil {
+		entries = map[string]*entry{}
 	}
 	for key, e := range entries {
 		if e == nil {

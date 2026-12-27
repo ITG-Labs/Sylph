@@ -28,7 +28,9 @@ const certsUsage = `sylph certs <команда> — выполняется на
   bundle <роль> [--name <имя>]   пакет сертификатов роли; при первом запуске создаётся CA
   renew <роль> [--name <имя>]    выпустить сертификат роли заново (истекает или отозван); старый уходит в архив
   list                           сертификаты CA и сроки их действия
-  revoke <имя>                   отозвать сертификат`
+  revoke <имя>                   отозвать сертификат
+
+  Для core и monitor добавьте --monitoring к bundle или renew для расширенного мониторинга.`
 
 func defaultCADir() string {
 	home, err := os.UserHomeDir()
@@ -66,6 +68,7 @@ func certsBundle(ctx context.Context, u *ui.UI, args []string) error {
 	file := fs.Bool("file", false, "записать пакет в файл .sylph-certs вместо вывода строки (для scp)")
 	out := fs.String("out", ".", "каталог для файла пакета (с --file)")
 	yes := fs.Bool("yes", false, "создать CA без подтверждения, если он отсутствует")
+	monitoring := fs.Bool("monitoring", false, "включить сертификаты расширенного мониторинга (core и monitor)")
 	pos, err := parseWithArgs(fs, args)
 	if err != nil {
 		return err
@@ -81,20 +84,33 @@ func certsBundle(ctx context.Context, u *ui.UI, args []string) error {
 	if err != nil {
 		return err
 	}
+	names, err := certNames(r.Name, leafName, *monitoring)
+	if err != nil {
+		return err
+	}
 
 	u.Banner("пакет сертификатов", "роль "+r.Name+" · CA "+*caDir)
 	if err := ensureCA(ctx, u, wizardFor(u), *caDir, *yes); err != nil {
 		return err
 	}
 	now := time.Now()
-	names := bundle.LeafNames(r.Name, leafName, role.DefaultCoreName)
+	renew := "sylph certs renew " + certArgs(r.Name, leafName, *monitoring)
+	if *monitoring {
+		has, err := castore.HasLeaf(*caDir, names[len(names)-1])
+		if err != nil {
+			return err
+		}
+		if !has {
+			renew = "sylph certs renew " + r.Name + "`, затем `sylph certs bundle " + r.Name + " --monitoring"
+		}
+	}
 	for _, n := range names {
 		has, err := castore.HasLeaf(*caDir, n)
 		if err != nil {
 			return err
 		}
 		if has {
-			warn, err := checkLeaf(*caDir, n, renewCommand(r.Name, leafName), now)
+			warn, err := checkLeaf(*caDir, n, renew, now)
 			if err != nil {
 				return err
 			}
@@ -106,10 +122,10 @@ func certsBundle(ctx context.Context, u *ui.UI, args []string) error {
 		}
 		usage, certRole := mtls.ClientUsage, r.Name
 		switch {
-		case r.Name == "core" && n == role.DefaultCoreName:
+		case r.Name == "core" && n == role.DefaultCoreName, r.Name == mtls.RoleMonitor && n == bundle.MonitorServerName:
 			usage, certRole = mtls.ServerUsage, ""
 		case r.Name == "core":
-			certRole = mtls.RoleCron
+			certRole = n
 		}
 		if err := castore.Issue(*caDir, n, usage, certRole, certTTL, now); err != nil {
 			return err
@@ -119,6 +135,11 @@ func certsBundle(ctx context.Context, u *ui.UI, args []string) error {
 	b, err := bundle.Collect(*caDir, r.Name, leafName, role.DefaultCoreName, now)
 	if err != nil {
 		return err
+	}
+	if *monitoring {
+		if err := b.AddMonitoring(*caDir); err != nil {
+			return err
+		}
 	}
 	leaves, err := b.Verify(r.Name, role.DefaultCoreName, now)
 	if err != nil {
@@ -192,12 +213,32 @@ func resolveLeafName(u *ui.UI, r *role.Role, name string) (string, error) {
 	return leafName, nil
 }
 
-func renewCommand(roleName string, leafName string) string {
-	cmd := "sylph certs renew " + roleName
-	if roleName == "node" {
-		cmd += " --name " + leafName
+func certNames(roleName, leafName string, monitoring bool) ([]string, error) {
+	if roleName == "collector" {
+		return nil, errors.New("для Collector нужен одноразовый токен из панели")
 	}
-	return cmd
+	names := bundle.LeafNames(roleName, leafName, role.DefaultCoreName)
+	if !monitoring {
+		return names, nil
+	}
+	switch roleName {
+	case "core":
+		return append(names, mtls.RoleCoreWatch), nil
+	case mtls.RoleMonitor:
+		return append(names, bundle.MonitorServerName), nil
+	default:
+		return nil, errors.New("--monitoring используется только для core и monitor")
+	}
+}
+
+func certArgs(roleName, leafName string, monitoring bool) string {
+	if roleName == "node" {
+		return roleName + " --name " + leafName
+	}
+	if monitoring {
+		return roleName + " --monitoring"
+	}
+	return roleName
 }
 
 func checkLeaf(caDir string, name string, renewCmd string, now time.Time) (string, error) {
@@ -226,6 +267,7 @@ func certsRenew(u *ui.UI, args []string) error {
 	fs := newFlags(u, "certs renew", "./sylph certs renew <роль> [флаги]")
 	caDir := fs.String("ca", defaultCADir(), "каталог CA")
 	name := fs.String("name", "", "имя сертификата ноды, например node-1 (только для node)")
+	monitoring := fs.Bool("monitoring", false, "перевыпустить сертификаты расширенного мониторинга (core и monitor)")
 	pos, err := parseWithArgs(fs, args)
 	if err != nil {
 		return err
@@ -241,6 +283,10 @@ func certsRenew(u *ui.UI, args []string) error {
 	if err != nil {
 		return err
 	}
+	names, err := certNames(r.Name, leafName, *monitoring)
+	if err != nil {
+		return err
+	}
 	ok, err := castore.Exists(*caDir)
 	if err != nil {
 		return err
@@ -248,14 +294,14 @@ func certsRenew(u *ui.UI, args []string) error {
 	if !ok {
 		return fmt.Errorf("CA в %s не найден: перевыпускать нечего", *caDir)
 	}
-	names := bundle.LeafNames(r.Name, leafName, role.DefaultCoreName)
+	bundleCmd := "sylph certs bundle " + certArgs(r.Name, leafName, *monitoring)
 	for _, n := range names {
 		has, err := castore.HasLeaf(*caDir, n)
 		if err != nil {
 			return err
 		}
 		if !has {
-			return fmt.Errorf("сертификат %s не найден: сначала выпустите его командой `sylph certs bundle %s`", n, r.Name)
+			return fmt.Errorf("сертификат %s не найден: сначала выпустите его командой `%s`", n, bundleCmd)
 		}
 	}
 	now := time.Now()
@@ -265,10 +311,7 @@ func certsRenew(u *ui.UI, args []string) error {
 		}
 		u.OK("выпущен новый сертификат " + n + " до " + now.Add(certTTL).Format("02.01.2006") + ", прежний перенесён в " + filepath.Join(*caDir, "archive"))
 	}
-	next := "далее: sylph certs bundle " + r.Name
-	if r.Name == "node" {
-		next += " --name " + leafName
-	}
+	next := "далее: " + bundleCmd
 	next += ", затем на сервере роли sudo sylph install " + r.Name + " с новым пакетом"
 	if r.Name != "core" {
 		next += "; если старый сертификат был отозван, ядру нужен свежий revoked.json: sylph certs bundle core и sudo sylph install core"
@@ -381,7 +424,7 @@ func certsRevoke(u *ui.UI, args []string) error {
 		if !u.TTY {
 			return errors.New("без терминала отзыв выполняется только с флагом --yes")
 		}
-		ok, err := wizardFor(u).Confirm("Отозвать сертификат "+pos[0]+"?", "ядро перестанет принимать его после перезапуска с новым revoked.json; отмена отзыва невозможна", false)
+		ok, err := wizardFor(u).Confirm("Отозвать сертификат "+pos[0]+"?", "сервисы перестанут принимать его после перезапуска с новым revoked.json; отмена отзыва невозможна", false)
 		if err != nil {
 			return err
 		}
@@ -394,7 +437,12 @@ func certsRevoke(u *ui.UI, args []string) error {
 		return err
 	}
 	u.OK("сертификат " + pos[0] + " отозван")
-	u.Info("далее: выполните sylph certs bundle core, затем на сервере ядра sudo sylph install core и вставьте новый пакет")
+	if info.Role != mtls.RoleCoreWatch {
+		u.Info("далее: выполните sylph certs bundle core, затем на сервере ядра sudo sylph install core и вставьте новый пакет")
+	}
+	if info.Role == mtls.RoleCoreWatch || info.Role == mtls.RolePanel {
+		u.Info("для расширенного мониторинга обновите revoked.json: sylph certs bundle monitor --monitoring, затем sudo sylph install monitor с новым пакетом")
+	}
 	if infoErr == nil {
 		u.Info("вернуть эту роль в строй: `" + renewHint(info) + "`, затем sylph certs bundle и установка на сервере")
 	}
@@ -403,6 +451,10 @@ func certsRevoke(u *ui.UI, args []string) error {
 
 func renewHint(info castore.CertInfo) string {
 	switch {
+	case info.Type == "server" && info.Name == bundle.MonitorServerName:
+		return "sylph certs renew monitor --monitoring"
+	case info.Role == mtls.RoleCoreWatch:
+		return "sylph certs renew core --monitoring"
 	case info.Type == "server" || info.Role == mtls.RoleCron:
 		return "sylph certs renew core"
 	case info.Role == mtls.RoleNode:

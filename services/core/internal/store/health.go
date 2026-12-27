@@ -2,9 +2,39 @@ package store
 
 import (
 	"context"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/ITG-Labs/sylph/services/core/internal/model"
 )
+
+func (s *Store) withServiceLock(ctx context.Context, cn string, f func(pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('service_activity'), hashtext($1))`, cn); err != nil {
+			return err
+		}
+		return f(tx)
+	})
+}
+
+func (s *Store) RecordActivity(ctx context.Context, cn, role string, at time.Time) error {
+	return s.withServiceLock(ctx, cn, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM service_activity
+			WHERE last_request_at < now() - interval '90 days'
+			   OR (last_request_at IS NULL AND created_at < now() - interval '1 minute')`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO service_activity (cert_cn, role, last_request_at)
+			SELECT $1, $2, $3::timestamptz WHERE NOT EXISTS (
+				SELECT 1 FROM service_activity WHERE role = '' AND cert_cn = encode(sha256(convert_to($1, 'UTF8')), 'hex')
+				AND created_at >= $3
+			)
+			ON CONFLICT (cert_cn, role) DO UPDATE SET last_request_at = EXCLUDED.last_request_at
+			WHERE service_activity.last_request_at < EXCLUDED.last_request_at`, cn, role, at)
+		return err
+	})
+}
 
 func (s *Store) UpsertServiceHeartbeat(ctx context.Context, hb model.ServiceHeartbeat) error {
 	_, err := s.pool.Exec(ctx,
@@ -18,8 +48,12 @@ func (s *Store) UpsertServiceHeartbeat(ctx context.Context, hb model.ServiceHear
 
 func (s *Store) ListServices(ctx context.Context) ([]model.ServiceInfo, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT cert_cn, role, version, uptime_sec, cert_not_after, telegram_conflict_at, last_seen, created_at
-		 FROM services ORDER BY role, cert_cn`)
+		`SELECT cert_cn, role, coalesce(s.version, ''), coalesce(s.uptime_sec, 0), s.cert_not_after,
+		        s.telegram_conflict_at, s.last_seen, coalesce(s.created_at, a.created_at), a.last_request_at
+		 FROM services s FULL JOIN (
+		     SELECT * FROM service_activity WHERE last_request_at >= now() - interval '90 days'
+		 ) a USING (cert_cn, role)
+		 ORDER BY role, cert_cn`)
 	if err != nil {
 		return nil, err
 	}
@@ -27,8 +61,18 @@ func (s *Store) ListServices(ctx context.Context) ([]model.ServiceInfo, error) {
 	out := []model.ServiceInfo{}
 	for rows.Next() {
 		var si model.ServiceInfo
-		if err := rows.Scan(&si.CertCN, &si.Role, &si.Version, &si.UptimeSec, &si.CertNotAfter, &si.TelegramConflictAt, &si.LastSeen, &si.CreatedAt); err != nil {
+		var seen *time.Time
+		if err := rows.Scan(&si.CertCN, &si.Role, &si.Version, &si.UptimeSec, &si.CertNotAfter, &si.TelegramConflictAt, &seen, &si.CreatedAt, &si.LastRequestAt); err != nil {
 			return nil, err
+		}
+		si.CreatedAt = si.CreatedAt.UTC()
+		if seen != nil {
+			si.LastSeen = seen.UTC()
+		}
+		for _, at := range []*time.Time{si.CertNotAfter, si.TelegramConflictAt, si.LastRequestAt} {
+			if at != nil {
+				*at = at.UTC()
+			}
 		}
 		out = append(out, si)
 	}
@@ -36,14 +80,24 @@ func (s *Store) ListServices(ctx context.Context) ([]model.ServiceInfo, error) {
 }
 
 func (s *Store) DeleteService(ctx context.Context, cn string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM services WHERE cert_cn = $1`, cn)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.withServiceLock(ctx, cn, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `WITH heartbeat AS (
+				DELETE FROM services WHERE cert_cn = $1 RETURNING 1
+			), activity AS (
+				DELETE FROM service_activity WHERE cert_cn = $1 AND role <> '' RETURNING 1
+			)
+			INSERT INTO service_activity (cert_cn, role, created_at)
+			SELECT encode(sha256(convert_to($1, 'UTF8')), 'hex'), '', $2
+			WHERE EXISTS (SELECT FROM heartbeat) OR EXISTS (SELECT FROM activity)
+			ON CONFLICT (cert_cn, role) DO UPDATE SET created_at = EXCLUDED.created_at`, cn, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 }
 
 func (s *Store) MarkHealthOK(ctx context.Context, name string) error {

@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -95,6 +96,51 @@ func (m *Monitor) Tick(ctx context.Context) {
 		m.log.Info("alert_sent", slog.String("kind", a.Kind), slog.String("key", a.Problem.Key), slog.Int("level", a.Problem.Level))
 	}
 	m.save()
+}
+
+func (e *Engine) ObserveCore(ctx context.Context, at time.Time, st *State, cause error) error {
+	if cause == nil && st == nil {
+		return errInvalidData
+	}
+	link, core := coreSnapshots(at, st, cause)
+	return e.observeCorePair(ctx, link, core, st, nil)
+}
+
+func (e *Engine) observeCorePair(ctx context.Context, link, core Snapshot, st *State, baseline map[string]sourceState) error {
+	var linkState, coreState sourceState
+	err := e.write(ctx, func(tx *sql.Tx) error {
+		if err := e.observeTx(ctx, tx, link, false); err != nil {
+			return err
+		}
+		if err := e.observeCoreTx(ctx, tx, core, false, st); err != nil || baseline == nil {
+			return err
+		}
+		var err error
+		if linkState, err = loadSource(ctx, tx, link.Source); err != nil {
+			return err
+		}
+		coreState, err = loadSource(ctx, tx, core.Source)
+		return err
+	})
+	if err == nil && baseline != nil {
+		baseline[link.Source], baseline[core.Source] = linkState, coreState
+	}
+	return err
+}
+
+func coreSnapshots(at time.Time, st *State, cause error) (Snapshot, Snapshot) {
+	link := Snapshot{Source: "core-link", At: at, Complete: true}
+	core := Snapshot{Source: "core", At: at, Complete: st != nil && st.Problems != nil && cause == nil}
+	if cause != nil {
+		link.Problems = []Problem{{Key: CoreUnreachableKey, Category: "core", Level: 2, DelaySec: coreDownDelaySec,
+			Text: "Monitor: ядро недоступно: " + coreDownCause(cause)}}
+	} else {
+		if !st.GeneratedAt.IsZero() {
+			core.At = st.GeneratedAt
+		}
+		core.Problems = st.Problems
+	}
+	return link, core
 }
 
 func (m *Monitor) deliver(ctx context.Context, text string) bool {

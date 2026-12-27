@@ -2,9 +2,11 @@ package api
 
 import (
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/ITG-Labs/sylph/pkg/mtls"
+	"github.com/ITG-Labs/sylph/pkg/telemetry"
 	"github.com/ITG-Labs/sylph/services/core/internal/model"
 )
 
@@ -31,11 +33,11 @@ func (s *Server) handleServiceHeartbeat(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	hb := model.ServiceHeartbeat{
-		CertCN:             cert.Subject.CommonName,
-		Role:               role,
-		Version:            body.Version,
-		UptimeSec:          body.UptimeSec,
-		CertNotAfter:       &cert.NotAfter,
+		CertCN:       cert.Subject.CommonName,
+		Role:         role,
+		Version:      body.Version,
+		UptimeSec:    body.UptimeSec,
+		CertNotAfter: &cert.NotAfter,
 	}
 	if role == mtls.RoleBot {
 		hb.TelegramConflictAt = body.TelegramConflictAt
@@ -48,7 +50,18 @@ func (s *Server) handleServiceHeartbeat(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleMonitorState(w http.ResponseWriter, r *http.Request) {
-	st, err := s.svc.MonitorState(r.Context())
+	var st any
+	var err error
+	if values := r.Header.Values(telemetry.WatchAfterHeader); len(values) > 0 {
+		after, parseErr := strconv.ParseUint(values[0], 10, 63)
+		if len(values) != 1 || parseErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_cursor", "invalid watch cursor")
+			return
+		}
+		st, err = s.svc.MonitorStateAfter(r.Context(), peerCert(r).Subject.CommonName, int64(after))
+	} else {
+		st, err = s.svc.MonitorState(r.Context())
+	}
 	if err != nil {
 		s.writeServiceError(w, err, "monitor state")
 		return

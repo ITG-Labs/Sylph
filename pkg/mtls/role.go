@@ -3,21 +3,23 @@ package mtls
 import "crypto/x509"
 
 const (
-	RoleBot     = "bot"
-	RoleSubs    = "subs"
-	RoleCron    = "cron"
-	RolePanel   = "panel"
-	RoleNode    = "node"
-	RoleMonitor = "monitor"
+	RoleBot       = "bot"
+	RoleSubs      = "subs"
+	RoleCron      = "cron"
+	RolePanel     = "panel"
+	RoleNode      = "node"
+	RoleMonitor   = "monitor"
+	RoleCoreWatch = "core-watch"
 )
 
 var knownRoles = map[string]bool{
-	RoleBot:     true,
-	RoleSubs:    true,
-	RoleCron:    true,
-	RolePanel:   true,
-	RoleNode:    true,
-	RoleMonitor: true,
+	RoleBot:       true,
+	RoleSubs:      true,
+	RoleCron:      true,
+	RolePanel:     true,
+	RoleNode:      true,
+	RoleMonitor:   true,
+	RoleCoreWatch: true,
 }
 
 func IsKnownRole(role string) bool {
