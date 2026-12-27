@@ -12,7 +12,7 @@ import (
 func TestMonitorEndToEnd(t *testing.T) {
 	l := newLab(t)
 	l.startCore()
-	l.startMonitor()
+	l.startBrowserMonitor()
 	l.awaitSnapshot()
 	l.stop("core")
 	l.browser()

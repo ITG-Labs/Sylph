@@ -38,10 +38,49 @@ func TestBrowserReport(t *testing.T) {
 	}
 }
 
+func (l *lab) startBrowserMonitor() {
+	bin := l.bin
+	l.bin += "/browser"
+	l.startMonitor()
+	l.bin = bin
+}
+
 func (l *lab) browser() {
+	_, err := os.Stat(l.dir + "/isolated-dns")
+	check(l.t, err)
 	stop := l.collectors()
 	for _, width := range []int{390, 1440} {
+		var probe struct {
+			ID      string
+			Enabled bool
+		}
+		l.api("POST", "checks", map[string]any{
+			"name": fmt.Sprintf("DNS-%d", width), "kind": "dns", "target": "catalog.test",
+			"expected": "93.184.216.34", "interval_sec": 30, "timeout_sec": 5, "failures": 3, "enabled": true,
+		}, 201, &probe)
+		if !probe.Enabled || probe.ID == "" {
+			l.t.Fatal("expected an enabled DNS check")
+		}
 		l.play("live", width)
+		var page struct {
+			Items []struct {
+				ID       string
+				Enabled  bool
+				Revision int
+				Signal   struct{ Status string }
+			}
+		}
+		l.api("GET", "checks", nil, 200, &page)
+		paused := false
+		for _, item := range page.Items {
+			if item.ID == probe.ID {
+				paused = !item.Enabled && item.Revision == 2 && item.Signal.Status == "paused"
+			}
+		}
+		if !paused {
+			l.t.Fatal("pause did not persist for the original DNS check")
+		}
+		l.t.Logf("DNS-%d: enabled → PATCH → paused after reload, revision=2", width)
 	}
 	stop()
 	l.t.Log("loggedInWithCoreDown=true")

@@ -40,6 +40,7 @@ printf '%s' "$LAB_PROJECT" > "$LAB_DIR/project"
 go build -o "$LAB_DIR/core" ./services/core/cmd/core
 go build -o "$LAB_DIR/monitor" ./services/monitor/cmd/monitor
 if [[ $1 == acceptance ]]; then
+  go build -overlay="$suite/testdata/browser.json" -o "$LAB_DIR/browser/monitor" ./services/monitor/cmd/monitor
   (cd "$web" && node_modules/.bin/vite build)
   go build -o "$LAB_DIR/panel" ./services/panel/cmd/panel
 fi

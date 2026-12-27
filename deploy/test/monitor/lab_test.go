@@ -246,12 +246,17 @@ func (l *lab) once(text string) {
 
 func (l *lab) delivered(text string, timeout time.Duration) {
 	l.t.Helper()
+	l.deliveredSince(text, timeout, time.Time{})
+}
+
+func (l *lab) deliveredSince(text string, timeout time.Duration, since time.Time) {
+	l.t.Helper()
 	wait(l.t, "delivery: "+text, timeout, func() bool {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		count := map[int]int{}
 		for _, m := range l.messages {
-			if strings.Contains(m.Text, text) {
+			if !m.at.Before(since) && strings.Contains(m.Text, text) {
 				count[m.Chat]++
 				if count[m.Chat] > 1 {
 					l.t.Fatalf("repeat notification: %s", text)
@@ -302,8 +307,16 @@ func (l *lab) launchMonitor(extra ...string) {
 }
 
 func (l *lab) startMonitor() {
+	l.launchExtendedMonitor()
+	l.awaitRegistry()
+}
+
+func (l *lab) launchExtendedMonitor() {
 	l.launchMonitor("SYLPH_MONITOR_EXTENDED=true", "SYLPH_MONITOR_LISTEN="+strings.TrimPrefix(l.monitor, "https://"),
 		"SYLPH_MONITOR_REGISTRY_DIR="+l.dir+"/registry", "SYLPH_MONITOR_METRICS_URL="+l.stores["vm"], "SYLPH_MONITOR_LOGS_URL="+l.stores["vl"], "SYLPH_MONITOR_INTERVAL=10s")
+}
+
+func (l *lab) awaitRegistry() {
 	wait(l.t, "Monitor", 60*time.Second, func() bool { status, _ := get(l.admin, l.monitor+"/v1/admin/hosts"); return status == 200 })
 }
 

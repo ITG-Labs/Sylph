@@ -75,6 +75,11 @@ func (l *lab) databaseFailures(h host) {
 		t.Log(store, "stopped, read-only, recovered identical packet; independent stream delivered")
 	}
 	l.history(h, 6, 8, 5, 2)
+	l.registryFailures(h)
+}
+
+func (l *lab) registryFailures(h host) {
+	t := l.t
 	link := l.dir + "/registry/registry.db.identity"
 	check(t, os.Rename(link, link+".away"))
 	l.api("POST", "hosts", map[string]string{"name": "blocked"}, 503, nil)
@@ -96,10 +101,26 @@ func (l *lab) databaseFailures(h host) {
 	wait(t, "SQLite", 30*time.Second, func() bool { status, _ := get(l.admin, l.monitor+"/v1/admin/hosts"); return status == 200 })
 	l.upload(client, "metrics", 11, 200)
 	l.once("🟢 Починилось: Monitor: реестр SQLite")
+	l.card(h, "active")
+	t.Log("SQLite warm recovery: existing binding active")
 	l.stop("monitor")
-	l.startMonitor()
-	l.upload(client, "metrics", 12, 200)
-	t.Log("registry failed closed, recovered same binding before and after restart")
+	db := l.dir + "/registry/registry.db"
+	check(t, os.Rename(db, db+".away"))
+	restarted := time.Now()
+	l.launchExtendedMonitor()
+	l.deliveredSince("🔴 Monitor: реестр SQLite недоступен", 35*time.Second, restarted)
+	l.api("POST", "hosts", map[string]string{"name": "blocked-cold"}, 503, nil)
+	blocked := l.packet(h, "metrics", 12)
+	l.send(h, blocked, 503)
+	if _, err := os.Stat(db); !os.IsNotExist(err) {
+		t.Fatal("expected registry to remain absent during cold start")
+	}
+	check(t, os.Rename(db+".away", db))
+	l.awaitRegistry()
+	l.send(h, blocked, 200)
+	l.card(h, "active")
+	l.deliveredSince("🟢 Починилось: Monitor: реестр SQLite", 35*time.Second, restarted)
+	t.Log("SQLite cold recovery: admin and original client rejected with 503, same packet ACK after database return, existing binding active")
 }
 
 func (l *lab) partition(h host) {

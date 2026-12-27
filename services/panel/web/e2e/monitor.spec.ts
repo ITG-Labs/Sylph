@@ -110,6 +110,26 @@ async function configure(page: Page) {
   await page.reload()
   await expect(page.getByRole("button", { name: `Изменить проверку Catalog-${width}` })).toContainText("Пауза")
   await layout(page)
+  const name = `DNS-${width}`
+  const active = page.getByRole("button", { name: `Изменить проверку ${name}`, exact: true })
+  await expect(active).toContainText("На связи")
+  await active.click()
+  await expect(enabled).toBeChecked()
+  await enabled.click()
+  await expect(enabled).not.toBeChecked()
+  const patched = page.waitForResponse(r => r.url().includes("/admin/checks/") && r.request().method() === "PATCH")
+  await dialog.getByRole("button", { name: "Сохранить", exact: true }).click()
+  const response = await patched
+  expect(response.status()).toBe(200)
+  expect(response.request().postDataJSON()).toEqual({ revision: 1, enabled: false })
+  const id = new URL(response.url()).pathname.split("/").at(-1)
+  expect(await response.json()).toMatchObject({ id, name, revision: 2, enabled: false })
+  await expect(dialog).toBeHidden()
+  await page.reload()
+  await expect(active).toContainText("Пауза")
+  await active.click()
+  await expect(enabled).not.toBeChecked()
+  await layout(page)
 }
 
 test(`monitor ${mode} ${width}`, async ({ page }) => {
@@ -123,7 +143,7 @@ test(`monitor ${mode} ${width}`, async ({ page }) => {
       errors.push("unexpected destination")
       return route.abort()
     }
-    if (url.pathname.endsWith("/admin/checks") && route.request().method() === "POST" && route.request().postDataJSON().enabled !== false) {
+    if (/\/admin\/checks(\/[^/]+)?$/.test(url.pathname) && ["POST", "PATCH"].includes(route.request().method()) && route.request().postDataJSON().enabled !== false) {
       return route.abort()
     }
     return route.continue()
