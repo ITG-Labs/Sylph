@@ -49,6 +49,7 @@ type segment struct {
 	size             int64
 	data             []byte
 	nextPart         uint64
+	resuming         bool
 }
 
 type Spool struct {
@@ -303,21 +304,19 @@ func (s *Spool) next(stream string, fresh bool) (segment, error) {
 	return s.nextSegment(stream, fresh, 0)
 }
 
-func (s *Spool) resumeMeasurement() uint64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	m, q := s.state.Pending, s.queues["metrics"]
-	if m == nil || len(q) == 0 || q[len(q)-1].seq <= m.Last || m.At.Before(s.now().Add(-30*time.Second)) {
-		return 0
+func (s *Spool) freshMetricIndex(q []segment) int {
+	m, newest := s.state.Pending, len(q)-1
+	if m == nil || q[newest].seq <= m.Last || m.At.Before(s.now().Add(-30*time.Second)) {
+		return newest
 	}
 	i, found := slices.BinarySearchFunc(q, m.Last, func(p segment, seq uint64) int { return cmp.Compare(p.seq, seq) })
 	if !found {
 		i--
 	}
 	if i < 0 || q[i].seq < m.First {
-		return 0
+		return newest
 	}
-	return q[i].seq
+	return i
 }
 
 func (s *Spool) beginMeasurement(p segment) error {
@@ -360,8 +359,12 @@ func (s *Spool) nextSegment(stream string, fresh bool, part uint64) (segment, er
 			}
 		} else if fresh {
 			i = len(q) - 1
+			if stream == "metrics" {
+				i = s.freshMetricIndex(q)
+			}
 		}
 		p := q[i]
+		p.resuming = fresh && part == 0 && i < len(q)-1
 		if fresh && stream == "metrics" && i > 0 {
 			group, _, split := strings.Cut(p.id, "-")
 			if split && strings.HasPrefix(q[i-1].id, group+"-") {
@@ -374,7 +377,7 @@ func (s *Spool) nextSegment(stream string, fresh bool, part uint64) (segment, er
 		}
 		p.data = data
 		if p.filename(s.state) == p.name {
-			if part == 0 && p.nextPart != 0 {
+			if part == 0 && !p.resuming && p.nextPart != 0 {
 				if err := s.beginMeasurement(p); err != nil {
 					return segment{}, err
 				}

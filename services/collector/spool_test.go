@@ -133,6 +133,38 @@ func TestSpoolRestart(t *testing.T) {
 	}
 }
 
+func queueMeasurement(t *testing.T, q *Spool, at time.Time, group string, count int) {
+	t.Helper()
+	for i := range count {
+		b := metricPacket(fmt.Sprintf("%s-%d", group, i), at)
+		b.Fragment = &telemetry.Fragment{ID: group, Index: i, Count: count}
+		b.Samples = nil
+		b.Events = []telemetry.Event{{ID: b.ID, Kind: "start", Container: "core", At: at}}
+		if err := q.Put(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSpoolSelectsPendingPartWithNewArrival(t *testing.T) {
+	now := dockerTime
+	q := testSpool(t, filepath.Join(t.TempDir(), "q"), 0, func() time.Time { return now })
+	queueMeasurement(t, q, now, "first", 2)
+	p, err := q.next("metrics", true)
+	if err != nil || p.seq != 2 {
+		t.Fatal(p.seq, err)
+	}
+	if err := q.Ack("metrics", p.id); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Second)
+	queueMeasurement(t, q, now, "second", 2)
+	p, err = q.nextSegment("metrics", true, 0)
+	if err != nil || p.seq != 1 {
+		t.Fatalf("new arrival displaced pending part: seq=%d, err=%v", p.seq, err)
+	}
+}
+
 func TestSpoolRestartLostACK(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "spool")
 	clock := func() time.Time { return dockerTime }

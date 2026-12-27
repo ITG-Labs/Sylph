@@ -162,10 +162,7 @@ func (s *Sender) manifest() installation {
 func (s *Sender) flush(ctx context.Context, stream string) (bool, error) {
 	q := s.Spool
 	var part uint64
-	if stream == "metrics" {
-		part = q.resumeMeasurement()
-	}
-	resuming, fresh := part != 0, true
+	resuming, fresh := false, true
 	const uploadsPerTick = 5
 	budget := 3
 	for i := 0; (i < budget || part != 0 && i < telemetry.MaxFragments) && ctx.Err() == nil; i++ {
@@ -214,8 +211,9 @@ func (s *Sender) flush(ctx context.Context, stream string) (bool, error) {
 		default:
 			return true, nil
 		}
+		resuming = resuming || p.resuming
 		fresh = p.nextPart != 0
-		if part != 0 && !fresh {
+		if (part != 0 || resuming) && !fresh {
 			if resuming {
 				resuming, fresh = false, true
 				budget = min(i+3, uploadsPerTick)
