@@ -11,7 +11,7 @@ import { monitorRequest } from "@/lib/api"
 import { describeError, MonitorError } from "@/lib/errors"
 import { currentItems, observed, statusText, useMonitorAction, useMonitorFilters, useMonitorList, useMonitorOnline, type Check, type Probe } from "@/lib/monitor"
 import { number } from "./Graph"
-import { Area, Beats, Empty, More, QueryStatus } from "./Shared"
+import { Area, Beats, Empty, More, Pick, QueryStatus } from "./Shared"
 
 const initial: Probe = {
   name: "", kind: "https", target: "", expected: "200", enabled: true, interval_sec: 30, timeout_sec: 5, failures: 3, max_ms: 0,
@@ -143,12 +143,11 @@ function CheckEditor({ check, disabled, onClose }: { check?: Check; disabled: bo
         <div className="m-fields" hidden={remove}>
           <label>Название<Input required value={name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></label>
           <div className="m-fields-pair">
-            <label>Тип проверки<select value={kind} onChange={e => {
-              const next = e.target.value
-              setDraft({ ...draft, kind: next, expected: http(next) ? "200" : "" })
-            }}>
-              {["https", "http", "tcp", "dns", "tls", "icmp"].map(k => <option key={k} value={k}>{k.toUpperCase()}</option>)}
-            </select></label>
+            <div className="grid gap-[7px]">Тип проверки
+              <Pick label="Тип проверки" value={kind}
+                items={{ https: "HTTPS", http: "HTTP", tcp: "TCP", dns: "DNS", tls: "TLS", icmp: "ICMP" }}
+                onChange={next => setDraft({ ...draft, kind: next, expected: http(next) ? "200" : "" })} />
+            </div>
             <label>Интервал, с<Input type="number" min={15} max={9223372036} required value={interval} onChange={e => setInterval(e.target.value)} /></label>
           </div>
           <label>{isHTTP ? "URL" : kind === "tcp" ? "Хост и порт" : "Хост"}

@@ -1,5 +1,5 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
-import { expect, it } from "vitest"
+import { expect, it, onTestFinished, vi } from "vitest"
 import { at, button, click, fill, id, list, setup } from "./operationsTest"
 
 declare module "vitest" {
@@ -78,7 +78,14 @@ it.each([
   const { writes } = setup("checks", () => undefined)
   fireEvent.click(await screen.findByRole("button", { name: "Добавить проверку" }))
   fill("Название", "DNS")
-  fill("Тип проверки", kind)
+  HTMLElement.prototype.scrollIntoView = vi.fn()
+  onTestFinished(() => { Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView") })
+  const type = screen.getByRole("combobox", { name: "Тип проверки" })
+  fireEvent.keyDown(type, { key: "Enter" })
+  const menu = within(await screen.findByRole("listbox"))
+  expect(menu.getAllByRole("option").map(option => option.textContent)).toEqual(["HTTPS", "HTTP", "TCP", "DNS", "TLS", "ICMP"])
+  fireEvent.keyDown(menu.getByRole("option", { name: kind.toUpperCase() }), { key: "Enter" })
+  expect(type.textContent).toBe(kind.toUpperCase())
   const field = screen.getByPlaceholderText(kind === "tcp" ? "example.com:443" : kind === "http" ? "http://example.com" : "example.com")
   if (kind === "dns") fill("Ожидаемый IP", "8.8.8.8")
   fireEvent.change(field, { target: { value: invalid } })
