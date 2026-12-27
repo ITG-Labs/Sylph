@@ -100,8 +100,10 @@ export function Graph({ series, range, unit }: GraphProps): ReactElement {
         <path d={line} vectorEffect="non-scaling-stroke" strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" fill="none" stroke={color} />
       </g>)}
     </svg>
-    <div className="m-axis" aria-hidden>{[0, 1, 2, 3, 4, 5].map(i =>
-      <span key={i}>{moscow(stamp(Math.round(last * i / 5)), range.endsWith("d") ? "date" : "time")}</span>)}</div>
+    <div className="m-axis" aria-hidden>{[0, 20, 40, 60, 80, 100].map(percent => {
+      const at = times[0] + (times[last] - times[0]) * percent / 100
+      return <span key={percent} style={{ left: `${percent}%` }}>{moscow(new Date(at).toISOString(), range.endsWith("d") ? "date" : "time")}</span>
+    })}</div>
     {focus != null && <div className="m-cross" style={{ left: `${position}%` }}>
       {readings.map(s => s.top != null && <span key={s.label} style={{ top: `${s.top}%`, background: s.color }} />)}
       <div role="tooltip" style={{ transform: `translateX(-${position}%)` }}>

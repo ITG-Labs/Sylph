@@ -13,6 +13,15 @@ const series = [{
   ],
 }]
 
+it("anchors monthly ticks to the same fractions when intermediate labels are hidden", () => {
+  const points = [1, 31].map(day => ({ at: new Date(Date.UTC(2026, 11, day)).toISOString(), min: 1, avg: 1, max: 1 }))
+  const { container } = render(<Graph series={[{ label: "CPU", points }]} range="30d" unit="%" />)
+  const ticks = Array.from(container.querySelectorAll<HTMLElement>(".m-axis span"))
+  expect(ticks.map(t => [t.textContent, t.style.left])).toEqual([
+    ["01.12", "0%"], ["07.12", "20%"], ["13.12", "40%"], ["19.12", "60%"], ["25.12", "80%"], ["31.12", "100%"],
+  ])
+})
+
 it("breaks the SVG line at a gap, distinguishes zero and exposes the original peak by keyboard", () => {
   render(<Graph series={series} range="1h" unit="%" />)
   const graph = screen.getByRole("slider", { name: /CPU/ })

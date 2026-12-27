@@ -19,7 +19,10 @@
   & .m-graph>svg {position:absolute;inset:0;cursor:crosshair;overflow:visible}
   & .m-grid {height:0;position:absolute;left:0;right:0;border-top:1px dashed #ffffff1c}
   & .m-grid span {position:absolute;right:calc(100% + 10px);white-space:nowrap;transform:translateY(-50%)}
-  & .m-axis {position:absolute;top:calc(100% + 10px);display:flex;justify-content:space-between;left:-9px;right:-9px;white-space:nowrap}
+  & .m-axis {position:absolute;top:calc(100% + 10px);left:0;right:0;white-space:nowrap}
+  & .m-axis span {position:absolute;transform:translateX(-50%)}
+  & .m-axis span:first-child {transform:none}
+  & .m-axis span:last-child {transform:translateX(-100%)}
   & .m-cross {position:absolute;top:0;bottom:0;border-left:1px solid #ffffff75;pointer-events:none}
   & .m-cross span {position:absolute;transform:translate(-50%,-50%);width:7px;height:7px;border-radius:50%;box-shadow:0 0 0 3px #201d38}
   & .m-cross>div {position:absolute;top:8%;width:max-content;max-width:100cqw;overflow-wrap:anywhere;background:#131128f7;border-radius:12px;padding:10px 12px;box-shadow:0 5px 14px #0004;color:white;font-size:12px;line-height:1.7;z-index:2}
