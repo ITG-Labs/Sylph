@@ -264,11 +264,29 @@ func TestSenderIsolationSplit(t *testing.T) {
 	sender.Client = testSession{upload: func(_ context.Context, _ string, data []byte) (telemetry.Ack, int, error) {
 		b := decodePacket(t, data)
 		sent = append(sent, b)
+		if len(sent) == 1 {
+			if err := s.Put(metricPacket("newer", now.Add(10*time.Second))); err != nil {
+				t.Fatal(err)
+			}
+		}
 		return telemetry.Ack{ID: b.ID, PolicyUntil: now.Add(time.Hour)}, 200, nil
 	}}
 	if retry, err := sender.flush(t.Context(), "metrics"); retry || err != nil || len(sent) != 3 ||
 		!sent[0].At.Equal(now) || !sent[1].At.Equal(now) || sent[2].ID != "backlog1" {
 		t.Fatal("fresh measurement split by backlog", retry, err, len(sent))
+	}
+	joined, err := telemetry.JoinMetrics([]telemetry.Batch{sent[1], sent[0]}, now)
+	if err != nil || len(joined.Samples) != 4097 || joined.Events[len(joined.Events)-1].Kind != "oom" {
+		t.Fatal("sender fragments did not reassemble", err)
+	}
+	for range 1000 {
+		result.status(now, "c500", "stats", "unavailable")
+	}
+	if err := sender.queueMetrics(now, 7, samples, host, result.Events); err != nil {
+		t.Fatal(err)
+	}
+	if retry, err := sender.flush(t.Context(), "metrics"); retry || err != nil || len(sent) != 8 || sent[7].ID != "backlog2" {
+		t.Fatal("four-part inventory starved historical traffic", retry, err, len(sent))
 	}
 }
 

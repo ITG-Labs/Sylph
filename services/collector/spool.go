@@ -39,7 +39,7 @@ type segment struct {
 	seq              uint64
 	size             int64
 	data             []byte
-	more             bool
+	nextPart         uint64
 }
 
 type Spool struct {
@@ -291,6 +291,10 @@ func (s *Spool) put(b telemetry.Batch) error {
 }
 
 func (s *Spool) next(stream string, fresh bool) (segment, error) {
+	return s.nextSegment(stream, fresh, 0)
+}
+
+func (s *Spool) nextSegment(stream string, fresh bool, part uint64) (segment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.fault != nil {
@@ -302,13 +306,21 @@ func (s *Spool) next(stream string, fresh bool) (segment, error) {
 	for len(s.queues[stream]) > 0 {
 		q := s.queues[stream]
 		i := 0
-		if fresh {
+		if part != 0 {
+			var ok bool
+			i, ok = slices.BinarySearchFunc(q, part, func(p segment, seq uint64) int { return cmp.Compare(p.seq, seq) })
+			if !ok {
+				return segment{}, nil
+			}
+		} else if fresh {
 			i = len(q) - 1
 		}
 		p := q[i]
 		if fresh && stream == "metrics" && i > 0 {
 			group, _, split := strings.Cut(p.id, "-")
-			p.more = split && strings.HasPrefix(q[i-1].id, group+"-")
+			if split && strings.HasPrefix(q[i-1].id, group+"-") {
+				p.nextPart = q[i-1].seq
+			}
 		}
 		data, err := os.ReadFile(s.path(p.name))
 		if err != nil {

@@ -161,8 +161,10 @@ func (s *Sender) manifest() installation {
 
 func (s *Sender) flush(ctx context.Context, stream string) (bool, error) {
 	q := s.Spool
-	fresh := true
-	for i := 0; (i < 3 || fresh && i < telemetry.MaxFragments) && ctx.Err() == nil; i++ {
+	var part uint64
+	const uploadsPerTick = 5
+	budget := 3
+	for i := 0; (i < budget || part != 0 && i < telemetry.MaxFragments) && ctx.Err() == nil; i++ {
 		var st spoolState
 		if stream == "logs" {
 			st = q.policy(s.manifest().LogsAllowed)
@@ -170,11 +172,14 @@ func (s *Sender) flush(ctx context.Context, stream string) (bool, error) {
 				return false, nil
 			}
 		}
-		p, err := q.next(stream, fresh)
+		p, err := q.nextSegment(stream, i == 0 || part != 0, part)
 		if err != nil || p.id == "" {
 			return false, err
 		}
-		fresh = p.more
+		if part != 0 && p.nextPart == 0 {
+			budget = min(i+2, uploadsPerTick)
+		}
+		part = p.nextPart
 		send, cancel := ctx, func() {}
 		if stream == "logs" {
 			send, cancel = q.logContext(ctx, st)
