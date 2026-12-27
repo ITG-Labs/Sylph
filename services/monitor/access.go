@@ -138,6 +138,7 @@ func newFrontend(cfg *Config) (*API, error) {
 	if _, err := server.Leaf.Verify(x509.VerifyOptions{Roots: rootPool(ca), DNSName: "monitor.sylph.internal"}); err != nil {
 		return nil, err
 	}
+	server.Certificate = [][]byte{server.Leaf.Raw, ca.Raw}
 	api := &API{
 		server: server, sylphCA: ca, revokedPath: filepath.Join(dir, "revoked.json"),
 		handlers: make(map[string]http.HandlerFunc), channels: make(map[net.Conn]string),

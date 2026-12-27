@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -63,26 +64,22 @@ func (cfg Enrollment) validate() error {
 	return nil
 }
 
+const monitorTimeout = 8 * time.Second
+
 func monitorHTTP(config *tls.Config) *http.Client {
 	return &http.Client{
 		Transport:     &http.Transport{TLSClientConfig: config, DisableCompression: true, IdleConnTimeout: 30 * time.Second},
-		Timeout:       8 * time.Second,
+		Timeout:       monitorTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
 
 func request(ctx context.Context, client *http.Client, endpoint string, body []byte, compressed bool) ([]byte, int, error) {
-	method := http.MethodPost
-	if body == nil {
-		method = http.MethodGet
-	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, err
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
+	req.Header.Set("Content-Type", "application/json")
 	if compressed {
 		req.Header.Set("Content-Encoding", "gzip")
 	}
@@ -109,20 +106,67 @@ func certificate(data []byte) (*x509.Certificate, error) {
 	return x509.ParseCertificate(block.Bytes)
 }
 
+func (cfg Enrollment) pinnedTLS(root *x509.Certificate) (*tls.Config, error) {
+	if !root.IsCA || !bytes.Equal(root.RawSubject, root.RawIssuer) || root.CheckSignatureFrom(root) != nil {
+		return nil, errResponse
+	}
+	fp, err := Fingerprint(root.PublicKey)
+	if err != nil || fp != cfg.RootFingerprint {
+		return nil, errors.New("monitor CA fingerprint mismatch")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	return &tls.Config{ServerName: cfg.ServerName, RootCAs: roots, MinVersion: tls.VersionTLS12}, nil
+}
+
+func (cfg Enrollment) bootstrap(ctx context.Context) ([]byte, *http.Client, error) {
+	u, err := url.Parse(cfg.URL)
+	if err != nil {
+		return nil, nil, err
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	ctx, cancel := context.WithTimeout(ctx, monitorTimeout)
+	defer cancel()
+	probe := tls.Dialer{Config: &tls.Config{ServerName: cfg.ServerName, RootCAs: x509.NewCertPool(), MinVersion: tls.VersionTLS12}}
+	conn, err := probe.DialContext(ctx, "tcp", net.JoinHostPort(u.Hostname(), port))
+	if err == nil {
+		conn.Close()
+		return nil, nil, errResponse
+	}
+	var verification *tls.CertificateVerificationError
+	if !errors.As(err, &verification) {
+		return nil, nil, err
+	}
+	chain := verification.UnverifiedCertificates
+	if len(chain) != 2 || chain[0].IsCA {
+		return nil, nil, errors.New("expected Monitor server certificate and Sylph CA")
+	}
+	config, err := cfg.pinnedTLS(chain[1])
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := chain[0].Verify(x509.VerifyOptions{Roots: config.RootCAs, DNSName: cfg.ServerName}); err != nil {
+		return nil, nil, err
+	}
+	root := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: chain[1].Raw})
+	return root, monitorHTTP(config), nil
+}
+
 func (b clientBundle) transport() (*http.Client, error) {
 	if err := b.Config.validate(); err != nil {
 		return nil, err
 	}
 	root, err := certificate(b.RootPEM)
-	if err != nil || !root.IsCA || root.CheckSignatureFrom(root) != nil {
+	if err != nil {
 		return nil, errResponse
 	}
-	fp, err := Fingerprint(root.PublicKey)
-	if err != nil || fp != b.Config.RootFingerprint {
-		return nil, errors.New("monitor CA fingerprint mismatch")
+	t, err := b.Config.pinnedTLS(root)
+	if err != nil {
+		return nil, err
 	}
-	t := &tls.Config{ServerName: b.Config.ServerName, RootCAs: x509.NewCertPool(), MinVersion: tls.VersionTLS12}
-	t.RootCAs.AddCert(root)
 	if len(b.KeyPEM) > 0 {
 		c := b.Credential
 		issuer, err := certificate(c.IssuerPEM)
@@ -167,18 +211,12 @@ func Enroll(ctx context.Context, cfg Enrollment, token string, show func(string)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	bootstrap := monitorHTTP(&tls.Config{MinVersion: tls.VersionTLS12, ServerName: cfg.ServerName, InsecureSkipVerify: true})
-	root, _, err := request(ctx, bootstrap, cfg.URL+"/v1/ca", nil, false)
-	bootstrap.CloseIdleConnections()
-	if err != nil {
-		return Credential{}, err
-	}
-	b := clientBundle{Config: cfg, RootPEM: root}
-	verified, err := b.transport()
+	root, verified, err := cfg.bootstrap(ctx)
 	if err != nil {
 		return Credential{}, err
 	}
 	defer verified.CloseIdleConnections()
+	b := clientBundle{Config: cfg, RootPEM: root}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return Credential{}, err

@@ -135,8 +135,14 @@ func TestMonitorTrust(t *testing.T) {
 		if err != nil || resp.StatusCode != want || (reuse && !reused) {
 			t.Errorf("%s: got %d, want %d, reused=%v, err=%v", name, resp.StatusCode, want, reused, err)
 		}
-		if want == 200 && !bytes.Equal(body, mtls.EncodeCertPEM(sylph.Cert)) {
-			t.Error("GET /v1/ca did not return only Sylph CA")
+		if path == "/v1/ca" && want == http.StatusOK {
+			if !bytes.Equal(body, mtls.EncodeCertPEM(sylph.Cert)) {
+				t.Error("GET /v1/ca did not return only Sylph CA")
+			}
+			chain := resp.TLS.PeerCertificates
+			if len(chain) != 2 || !chain[1].Equal(sylph.Cert) || chain[0].CheckSignatureFrom(chain[1]) != nil {
+				t.Errorf("expected Monitor leaf and Sylph CA on the wire, chain length = %d", len(chain))
+			}
 		}
 	}
 	const admin, status, metrics = "/v1/admin/hosts", "/v1/watch/status", "/v1/collector/metrics"

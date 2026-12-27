@@ -78,12 +78,6 @@ func enrollServer(t *testing.T) (Enrollment, *enrollmentFixture) {
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mode := f.mode.Load().(string)
 		switch r.URL.Path {
-		case "/v1/ca":
-			if r.Method != "GET" || r.ContentLength != 0 {
-				t.Error("secret in bootstrap")
-			}
-			_, _ = w.Write(certBlock(root.Raw))
-			return
 		case "/v1/enroll/claim":
 			f.claims.Add(1)
 			if mode == "redirect" {
@@ -157,7 +151,7 @@ func enrollServer(t *testing.T) (Enrollment, *enrollmentFixture) {
 				return
 			}
 		default:
-			t.Error("redirect followed")
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 			return
 		}
 		expiry, serial := f.firstExpiry, int64(3)
@@ -192,37 +186,85 @@ func enrollServer(t *testing.T) (Enrollment, *enrollmentFixture) {
 		_ = json.NewEncoder(w).Encode(c)
 	}))
 	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
-	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{leaf}, PrivateKey: serverKey}}, ClientAuth: tls.RequestClientCert}
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{leaf, root.Raw}, PrivateKey: serverKey}}, ClientAuth: tls.RequestClientCert}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	pin, _ := Fingerprint(root.PublicKey)
 	return Enrollment{URL: srv.URL, ServerName: "monitor.sylph.internal", RootFingerprint: pin, KeyDir: filepath.Join(t.TempDir(), "keys")}, f
 }
 
+func TestPinnedEnrollmentRejectsUntrustedServer(t *testing.T) {
+	root, signer := testCA(t, "server")
+	other, otherSigner := testCA(t, "other")
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "monitor.sylph.internal"
+	for _, mode := range []string{"wrong pin", "wrong name", "untrusted issuer", "missing issuer", "invalid CA signature", "expired leaf", "client only"} {
+		t.Run(mode, func(t *testing.T) {
+			issuer, signingKey := root, signer
+			pinned, serverName := root, name
+			chain := [][]byte{nil, bytes.Clone(root.Raw)}
+			leaf := &x509.Certificate{
+				SerialNumber: big.NewInt(2), DNSNames: []string{name},
+				ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: root.NotBefore, NotAfter: root.NotAfter,
+			}
+			switch mode {
+			case "wrong pin":
+				pinned = other
+			case "wrong name":
+				serverName = "other.invalid"
+			case "untrusted issuer":
+				issuer, signingKey = other, otherSigner
+			case "missing issuer":
+				chain = chain[:1]
+			case "invalid CA signature":
+				chain[1][len(chain[1])-1] ^= 1
+			case "expired leaf":
+				leaf.NotAfter = time.Now().Add(-time.Hour)
+			case "client only":
+				leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+			}
+			der, err := x509.CreateCertificate(rand.Reader, leaf, issuer, key.Public(), signingKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain[0] = der
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("untrusted server received %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusForbidden)
+			}))
+			srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+			srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: chain, PrivateKey: key}}}
+			srv.StartTLS()
+			defer srv.Close()
+			pin, err := Fingerprint(pinned.PublicKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := Enrollment{URL: srv.URL, ServerName: serverName, RootFingerprint: pin, KeyDir: filepath.Join(t.TempDir(), "keys")}
+			if _, err := Enroll(t.Context(), cfg, testSecret(1), func(string) {}); err == nil {
+				t.Fatal("untrusted server accepted")
+			}
+		})
+	}
+}
+
 func TestPinnedEnrollment(t *testing.T) {
 	cfg, f := enrollServer(t)
 	var shown string
-	enroll := func(c Enrollment) error {
-		_, err := Enroll(t.Context(), c, testSecret(1), func(fp string) { shown = fp })
+	enroll := func() error {
+		_, err := Enroll(t.Context(), cfg, testSecret(1), func(fp string) { shown = fp })
 		return err
-	}
-	bad := cfg
-	bad.RootFingerprint = "00" + cfg.RootFingerprint[2:]
-	if bad.RootFingerprint == cfg.RootFingerprint {
-		bad.RootFingerprint = "01" + cfg.RootFingerprint[2:]
-	}
-	if enroll(bad) == nil || f.claims.Load() != 0 {
-		t.Fatal("wrongPinTokenSent")
-	}
-	bad = cfg
-	bad.ServerName = "other.invalid"
-	if enroll(bad) == nil || f.claims.Load() != 0 {
-		t.Fatal("wrong name accepted")
 	}
 	for _, mode := range []string{"redirect", "expired", "waiting", "key", "issuer", "role", "usage", "generation", "host"} {
 		f.mode.Store(mode)
-		if enroll(cfg) == nil {
+		if enroll() == nil {
 			t.Fatalf("%s accepted", mode)
+		}
+		if mode == "redirect" && f.claims.Load() != 1 {
+			t.Error("expected one claim before redirect rejection")
 		}
 		if mode == "expired" && f.polls.Load() != 0 {
 			t.Error("polled beyond original deadline")
@@ -235,7 +277,7 @@ func TestPinnedEnrollment(t *testing.T) {
 		}
 	}
 	f.mode.Store("")
-	if err := enroll(cfg); err != nil {
+	if err := enroll(); err != nil {
 		t.Fatal(err)
 	}
 	client, err := LoadClient(cfg.KeyDir)
