@@ -1,7 +1,7 @@
 import { useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { ArrowDownLeft, ArrowUpRight } from "lucide-react"
-import { chartWindow, readSeries, useMonitorFilters, useMonitorQuery, type Host, type Point } from "@/lib/monitor"
-import { blue, Graph, number, violet } from "./Graph"
+import { chartWindow, readSeries, useMonitorFilters, useMonitorQuery, type Host } from "@/lib/monitor"
+import { blue, Graph, number, violet, type GraphPoint } from "./Graph"
 import { Area, Empty, QueryStatus } from "./Shared"
 
 const directions = [
@@ -25,25 +25,21 @@ async function traffic(client: QueryClient, ids: string[], window: ReturnType<ty
   let stale = false, partial = false
   const series = []
   for (const { metric, label, color } of directions) {
-    let count = 0
-    const totals = new Map<number, Point>()
+    const totals = new Map<number, GraphPoint>()
     for (const host_id of ids) {
       const page = await readSeries(client, { host_id, metric, ...window }, signal)
       stale ||= page.stale
       if (!page.items.length) partial = true
       for (const device of page.items) {
-        count++
         for (const p of device.points) {
           const time = Date.parse(p.at)
-          const sum = totals.get(time) ?? { at: p.at, min: 0, avg: 0, max: 0 }
-          for (const key of ["min", "avg", "max"] as const) {
-            sum[key] = sum[key] == null || p[key] == null ? null : sum[key] + mbps(p[key])
-          }
+          const sum = totals.get(time) ?? { at: p.at, avg: 0 }
+          sum.avg = sum.avg == null || p.avg == null ? null : sum.avg + mbps(p.avg)
           totals.set(time, sum)
         }
       }
     }
-    series.push({ label, color, bounds: count > 1, points: [...totals.values()] })
+    series.push({ label, color, points: [...totals.values()] })
   }
   return { series, stale, partial }
 }

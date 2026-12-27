@@ -100,7 +100,7 @@ it("sorts and searches by location, retaining public filters through host resour
   expect(router.state.location.search).toContain("q=ru")
   expect(document.body.textContent).toMatch(/panel:1.0/)
   expect(document.body.textContent).toContain("135%")
-  expect((await screen.findByRole("slider", { name: "Память" })).getAttribute("aria-valuetext")).toContain("1 МиБ · мин/макс 0 / 2")
+  expect((await screen.findByRole("slider", { name: "Память" })).getAttribute("aria-valuetext")).toMatch(/МСК; Память · 1 МиБ$/)
   await waitFor(() => expect(calls.some(c => c.includes("metric=container_cpu_percent") && c.includes("container=sylph-panel-1"))).toBe(true))
   await act(() => router.navigate(-1))
   expect(await screen.findByRole("link", { name: /panel-1/ })).toBeTruthy()

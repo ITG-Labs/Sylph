@@ -365,9 +365,9 @@ it("uses fixed millisecond windows and opaque cursors, sums device rates once an
   expect(screen.getByText("Входящий").textContent).toContain("3")
   expect(screen.getByText("Исходящий").textContent).toContain("0")
   fireEvent.keyDown(graph, { key: "Home" })
-  expect(screen.getByRole("tooltip").textContent).toMatch(/3 Мбит\/с.*0 Мбит\/с/)
+  expect(screen.getByRole("tooltip").textContent).toMatch(/Входящий · 3 Мбит\/сИсходящий · 0 Мбит\/с$/)
   fireEvent.keyDown(graph, { key: "End" })
-  expect(screen.getByRole("tooltip").textContent).toContain("Нет данных")
+  expect(graph.getAttribute("aria-valuetext")).toMatch(/14:30:45 МСК; Входящий · 3 Мбит\/с; Исходящий · 0 Мбит\/с$/)
 })
 
 it("ranks only fresh samples across pages, links incidents and separates paused coverage from zero", async () => {

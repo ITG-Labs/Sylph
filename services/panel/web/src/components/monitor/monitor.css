@@ -16,7 +16,7 @@
   & .m-empty {padding:42px 10px;color:var(--dim);text-align:center}
 
   & .m-graph {position:relative;margin:10px 6px 26px 37px;min-height:155px;flex:1;touch-action:pan-y;font-size:11px;color:var(--dim);container-type:inline-size}
-  & .m-graph>svg {position:absolute;inset:0;cursor:crosshair;overflow:visible}
+  & .m-graph>svg {position:absolute;inset:0;cursor:default;overflow:visible}
   & .m-grid {height:0;position:absolute;left:0;right:0;border-top:1px dashed #ffffff1c}
   & .m-grid span {position:absolute;right:calc(100% + 10px);white-space:nowrap;transform:translateY(-50%)}
   & .m-axis {position:absolute;top:calc(100% + 10px);left:0;right:0;white-space:nowrap}

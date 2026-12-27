@@ -78,7 +78,7 @@ it("links a resolved incident to the matching log window, stable series and Dock
     }
   })
   const dialog = within(await screen.findByRole("dialog"))
-  expect((await dialog.findByRole("slider")).getAttribute("aria-valuetext")).toContain("мин/макс 0 / 3")
+  expect((await dialog.findByRole("slider")).getAttribute("aria-valuetext")).toMatch(/МСК; Перезапуски · 1 раз$/)
   expect(Object.fromEntries(series[0])).toEqual({ metric: "container_restarts_total", container: closed.container,
     host_id: hostId, from: "2026-12-22T11:00:45.123Z", to: "2026-12-22T12:00:45.123Z" })
   expect(dialog.queryByText("Взять в работу")).toBeNull()
