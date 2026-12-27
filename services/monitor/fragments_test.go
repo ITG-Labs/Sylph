@@ -69,6 +69,125 @@ func TestFragmentedCollectorMeasurement(t *testing.T) {
 	}
 }
 
+func metricFragment(at time.Time, index, count int) telemetry.Batch {
+	b := testMetrics(at)
+	b.Seq = 11 + uint64(index)
+	b.ID = fmt.Sprintf("parts-%d", index)
+	b.Fragment = &telemetry.Fragment{ID: "parts", Index: index, Count: count}
+	b.Samples = []telemetry.Sample{{Metric: []string{"load1", "load5", "load15"}[index], Value: 1}}
+	b.Events = nil
+	return b
+}
+
+func TestFragmentConflictBeforeContact(t *testing.T) {
+	f := setupEnrollment(t)
+	cert, id := f.enroll(t, "")
+	writes := 0
+	f.api.SetSink(ingestWriter(func(context.Context, Identity, telemetry.Batch) error { writes++; return nil }))
+	first := f.now
+	f.sendBatch(t, cert, testMetrics(first), 200)
+	f.now = first.Add(170 * time.Second)
+	a, b := metricFragment(f.now, 0, 2), metricFragment(f.now, 1, 2)
+	a.Samples = nil
+	a.Events = []telemetry.Event{{ID: "old", Kind: "oom", At: first.Add(-time.Hour), Container: "core"}}
+	f.sendBatch(t, cert, a, 200)
+	b.Events = a.Events
+	f.sendBatch(t, cert, b, 409)
+	var seen int64
+	recoveryOK(t, f.api.reg.db.QueryRow("SELECT seen_at FROM collector_contact WHERE host_id=?", id.HostID).Scan(&seen))
+	if seen != first.UnixNano() || writes != 2 {
+		t.Errorf("conflict advanced contact by %v; writes=%d", time.Duration(seen-first.UnixNano()), writes)
+	}
+	f.now = first.Add(180 * time.Second)
+	recoveryOK(t, f.api.engine.EvaluateCollector(t.Context(), id.HostID))
+	if incidentCount(t, f.api.engine, "rule='silence' AND closed_at IS NULL") != 1 {
+		t.Error("conflict postponed silence")
+	}
+	b.Events = nil
+	f.sendBatch(t, cert, b, 200)
+	state, err := f.api.reg.CollectorState(t.Context(), id.HostID)
+	recoveryOK(t, err)
+	if state.Batch.Seq != 12 || writes != 3 {
+		t.Fatal("corrected fragment could not complete stored group", state.Batch.Seq, writes)
+	}
+}
+
+func TestFragmentConflictBeforeCompletion(t *testing.T) {
+	for _, mode := range []string{"count", "sequence", "timestamp", "older", "sample", "event", "snapshot", "size"} {
+		t.Run(mode, func(t *testing.T) {
+			f := setupEnrollment(t)
+			cert, id := f.enroll(t, "")
+			writes := 0
+			f.api.SetSink(ingestWriter(func(context.Context, Identity, telemetry.Batch) error { writes++; return nil }))
+			a, b := metricFragment(f.now, 0, 3), metricFragment(f.now, 2, 3)
+			a.Events = testMetrics(f.now).Events
+			f.sendBatch(t, cert, a, 200)
+			switch mode {
+			case "count":
+				b.Fragment.Count++
+			case "sequence":
+				b.Seq++
+			case "timestamp":
+				b.At = b.At.Add(time.Second)
+			case "older":
+				b.At = b.At.Add(-time.Minute)
+			case "sample":
+				b.Samples = a.Samples
+			case "event":
+				b.Events = []telemetry.Event{{ID: "core", Kind: "oom", At: f.now, Container: "core"}}
+			case "snapshot":
+				b.Events = testMetrics(f.now).Events[:1]
+				b.Events[0].ID = "another"
+			case "size":
+				registryExec(t, f.api.reg, `UPDATE collector_parts SET data=CAST(data || printf('%*s',?-length(data), '') AS BLOB)`, 2*telemetry.MaxDecoded)
+			}
+			f.sendBatch(t, cert, b, 409)
+			var parts, receipts int
+			recoveryOK(t, f.api.reg.db.QueryRow(`SELECT (SELECT count(*) FROM collector_parts WHERE part=0),count(*) FROM receipts`).Scan(&parts, &receipts))
+			if writes != 1 || parts != 1 || receipts != 1 {
+				t.Fatal("conflict touched storage", writes, parts, receipts)
+			}
+			if mode != "size" {
+				f.sendBatch(t, cert, metricFragment(f.now, 2, 3), 200)
+				f.sendBatch(t, cert, metricFragment(f.now, 1, 3), 200)
+				state, err := f.api.reg.CollectorState(t.Context(), id.HostID)
+				recoveryOK(t, err)
+				if len(state.Batch.Samples) != 3 || writes != 3 {
+					t.Fatal("failed to complete out of order", len(state.Batch.Samples), writes)
+				}
+			}
+		})
+	}
+}
+
+func TestFragmentRetryRechecksPeers(t *testing.T) {
+	f := setupEnrollment(t)
+	cert, id := f.enroll(t, "")
+	writes := 0
+	f.api.SetSink(ingestWriter(func(context.Context, Identity, telemetry.Batch) error {
+		writes++
+		if writes == 1 {
+			return errors.New("unavailable")
+		}
+		return nil
+	}))
+	a, b := metricFragment(f.now, 1, 2), metricFragment(f.now, 0, 2)
+	b.Samples = a.Samples
+	f.sendBatch(t, cert, a, 503)
+	var seen int64
+	recoveryOK(t, f.api.reg.db.QueryRow("SELECT seen_at FROM collector_contact WHERE host_id=?", id.HostID).Scan(&seen))
+	if seen != a.At.UnixNano() {
+		t.Fatal("503 missed fresh contact", seen)
+	}
+	f.now = f.now.Add(10 * time.Second)
+	f.sendBatch(t, cert, b, 200)
+	f.sendBatch(t, cert, a, 409)
+	recoveryOK(t, f.api.reg.db.QueryRow("SELECT seen_at FROM collector_contact WHERE host_id=?", id.HostID).Scan(&seen))
+	if seen != a.At.UnixNano() || writes != 2 {
+		t.Fatal("503 contact or retry preflight", seen, writes)
+	}
+}
+
 func TestIncompleteCollectorMeasurement(t *testing.T) {
 	for _, mode := range []string{"partial", "loss", "expired", "rebound", "mixed", "restore"} {
 		t.Run(mode, func(t *testing.T) {

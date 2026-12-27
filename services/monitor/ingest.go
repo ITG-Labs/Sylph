@@ -324,7 +324,24 @@ func (reg *Registry) reserveReceipt(ctx context.Context, tx *sql.Tx, id Identity
 	err := tx.QueryRowContext(ctx, `SELECT digest,committed_at FROM receipts
 		WHERE host_id=? AND generation=? AND stream=? AND id=?`,
 		id.HostID, id.Generation, b.Stream, b.ID).Scan(&stored, &committed)
-	if errors.Is(err, sql.ErrNoRows) {
+	missing := errors.Is(err, sql.ErrNoRows)
+	if !missing {
+		if err != nil {
+			return committed, false, err
+		}
+		if !bytes.Equal(stored, digest) {
+			return committed, false, errBatchConflict
+		}
+		if committed.Valid {
+			return committed, false, nil
+		}
+	}
+	if b.Fragment != nil {
+		if _, _, err := checkFragments(ctx, tx, id, b, now); err != nil {
+			return committed, false, err
+		}
+	}
+	if missing {
 		latest := b.At
 		for _, record := range b.Logs {
 			if record.At.After(latest) {
@@ -343,10 +360,7 @@ func (reg *Registry) reserveReceipt(ctx context.Context, tx *sql.Tx, id Identity
 		}
 		return committed, false, err
 	}
-	if err == nil && !bytes.Equal(stored, digest) {
-		err = errBatchConflict
-	}
-	return committed, err == nil && !committed.Valid, err
+	return committed, true, nil
 }
 
 func recordContact(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.Batch, now time.Time) error {

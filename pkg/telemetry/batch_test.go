@@ -40,6 +40,31 @@ func TestMeasurementLimits(t *testing.T) {
 	}
 }
 
+func TestMeasurementPartialSequence(t *testing.T) {
+	now := time.Now().UTC()
+	part := func(index int, seq uint64) Batch {
+		return Batch{Version: 1, Generation: 1, Stream: "metrics", ID: fmt.Sprintf("group-%d", index), At: now, Seq: seq,
+			Fragment: &Fragment{ID: "group", Index: index, Count: 4},
+			Events:   []Event{{ID: fmt.Sprintf("event%d", index), Kind: "oom", Container: "svc", At: now}}}
+	}
+	sparse := []Batch{part(1, 12), part(3, 14)}
+	if b, err := AssembleMetrics(sparse, now); err != nil || b != nil {
+		t.Fatal("incomplete group", b, err)
+	}
+	if _, err := JoinMetrics(sparse, now); err == nil {
+		t.Fatal("partial measurement published")
+	}
+	for _, invalid := range [][]Batch{
+		{part(1, 12), part(3, 13)},
+		{part(1, 12), part(1, 12)},
+		{part(1, math.MaxUint64)},
+	} {
+		if _, err := AssembleMetrics(invalid, now); err == nil {
+			t.Errorf("accepted impossible sequence %v", invalid)
+		}
+	}
+}
+
 func TestBatchLimits(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	metrics := func() Batch {
