@@ -14,6 +14,7 @@ const transitionLimit = 1024
 
 type emergency struct {
 	active      bool
+	mismatch    bool
 	states      map[string]sourceState
 	muted       map[incidentKey]int64
 	certificate Rule
@@ -102,8 +103,15 @@ func (base *emergency) load(ctx context.Context, tx *sql.Tx) error {
 func (rt *Runtime) fail(cause error) {
 	rt.guard.Lock()
 	defer rt.guard.Unlock()
-	if !rt.outage.active {
+	if errors.Is(cause, errTrustMismatch) {
+		if !rt.outage.mismatch {
+			rt.log.Warn("registry_unavailable", "cause", errTrustMismatch.Error())
+			rt.outage.mismatch = true
+		}
+	} else if !rt.outage.active {
 		rt.log.Warn("registry_unavailable", "cause", cause.Error())
+	}
+	if !rt.outage.active {
 		rt.beginFailure(rt.current.Load())
 	}
 }
@@ -335,7 +343,9 @@ func (rt *Runtime) reconcile(ctx context.Context, s *session) error {
 func (rt *Runtime) checkRegistry(ctx context.Context) {
 	s := rt.current.Load()
 	if s == nil {
-		_ = rt.open(ctx, false)
+		if err := rt.open(ctx, false); errors.Is(err, errTrustMismatch) {
+			rt.fail(err)
+		}
 		return
 	}
 	call, cancel := context.WithTimeout(ctx, 4*time.Second)

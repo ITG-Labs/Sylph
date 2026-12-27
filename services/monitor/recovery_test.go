@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,6 +91,19 @@ func TestInterruptedTrustCommit(t *testing.T) {
 		t.Errorf("unsafe or missing operator diagnostic: %v", err)
 	}
 	assertBlocked(t, dir)
+	rt := testRuntime(t, f, &runtimeMessages{})
+	rt.cfg.RegistryDir = dir
+	var logs bytes.Buffer
+	rt.log = slog.New(slog.NewTextHandler(&logs, nil))
+	rt.fail(errors.New("registry startup still pending"))
+	rt.checkRegistry(ctx)
+	rt.checkRegistry(ctx)
+	if rt.lock != nil {
+		recoveryOK(t, rt.lock.Close())
+	}
+	if strings.Count(logs.String(), "offline restore") != 1 || strings.Contains(logs.String(), before.ID) {
+		t.Errorf("missing or repeated late mismatch diagnostic: %s", logs.String())
+	}
 	recoveryOK(t, Restore(ctx, dir, dst))
 	reg = f.reopen(t)
 	if _, err := reg.Active(ctx, cert); !errors.Is(err, errInactive) {
