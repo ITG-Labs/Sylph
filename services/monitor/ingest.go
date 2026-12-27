@@ -230,6 +230,8 @@ var errBatchConflict = errors.New("batch ID reused")
 var errInFlight = errors.New("collector stream busy")
 var errBatchExpired = errors.New("batch expired")
 
+type metricRetryKey struct{}
+
 func (api *API) ingest(ctx context.Context, limits *ingestLimits, id Identity, b telemetry.Batch) (telemetry.Ack, error) {
 	data, err := json.Marshal(b)
 	if err != nil {
@@ -240,23 +242,28 @@ func (api *API) ingest(ctx context.Context, limits *ingestLimits, id Identity, b
 		return telemetry.Ack{}, err
 	}
 	defer limits.release(id.HostID)
-	ack, err := api.reg.receipt(ctx, id, b, digest[:], false)
+	ack, retry, err := api.reg.receipt(ctx, id, b, digest[:], false)
 	if err != nil || ack.ID != "" {
 		return ack, err
 	}
 	if api.sink == nil {
 		return telemetry.Ack{}, errors.New("sink unavailable")
 	}
+	if retry && b.Stream == "metrics" {
+		ctx = context.WithValue(ctx, metricRetryKey{}, true)
+	}
 	if err := api.sink.Write(ctx, id, b); err != nil {
 		return telemetry.Ack{}, err
 	}
-	return api.reg.receipt(ctx, id, b, digest[:], true)
+	ack, _, err = api.reg.receipt(ctx, id, b, digest[:], true)
+	return ack, err
 }
 
-func (reg *Registry) receipt(ctx context.Context, id Identity, b telemetry.Batch, digest []byte, commit bool) (telemetry.Ack, error) {
+func (reg *Registry) receipt(ctx context.Context, id Identity, b telemetry.Batch, digest []byte, commit bool) (telemetry.Ack, bool, error) {
 	var ack telemetry.Ack
+	var retry bool
 	if err := reg.Ready(ctx); err != nil {
-		return ack, err
+		return ack, false, err
 	}
 	err := reg.writeTrust(ctx, func(tx *sql.Tx) error {
 		now := reg.now().UTC()
@@ -277,7 +284,7 @@ func (reg *Registry) receipt(ctx context.Context, id Identity, b telemetry.Batch
 		}
 		var committed sql.NullInt64
 		if !commit {
-			committed, err = reg.reserveReceipt(ctx, tx, id, b, digest, now)
+			committed, retry, err = reg.reserveReceipt(ctx, tx, id, b, digest, now)
 			if err != nil || !committed.Valid {
 				return err
 			}
@@ -296,20 +303,20 @@ func (reg *Registry) receipt(ctx context.Context, id Identity, b telemetry.Batch
 		ack = telemetry.Ack{ID: b.ID, LogsAllowed: allowed && now.Before(until), PolicyUntil: until}
 		return nil
 	})
-	return ack, err
+	return ack, retry, err
 }
 
-func (reg *Registry) reserveReceipt(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.Batch, digest []byte, now time.Time) (sql.NullInt64, error) {
+func (reg *Registry) reserveReceipt(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.Batch, digest []byte, now time.Time) (sql.NullInt64, bool, error) {
 	var committed sql.NullInt64
 	retention := telemetry.MetricRetention
 	if b.Stream == "logs" {
 		retention = telemetry.LogRetention
 	}
 	if b.At.Add(retention).Before(now) {
-		return committed, errBatchExpired
+		return committed, false, errBatchExpired
 	}
 	if _, err := reg.pruneReceipts(ctx, tx, now); err != nil {
-		return committed, err
+		return committed, false, err
 	}
 	var stored []byte
 	err := tx.QueryRowContext(ctx, `SELECT digest,committed_at FROM receipts
@@ -329,10 +336,12 @@ func (reg *Registry) reserveReceipt(ctx context.Context, tx *sql.Tx, id Identity
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO receipts(host_id,generation,stream,id,digest,expires_at)
 			VALUES(?,?,?,?,?,?)`, id.HostID, id.Generation, b.Stream, b.ID, digest, latest.Add(retention).UnixNano())
-	} else if err == nil && !bytes.Equal(stored, digest) {
+		return committed, false, err
+	}
+	if err == nil && !bytes.Equal(stored, digest) {
 		err = errBatchConflict
 	}
-	return committed, err
+	return committed, err == nil && !committed.Valid, err
 }
 
 func (reg *Registry) pruneReceipts(ctx context.Context, tx *sql.Tx, now time.Time) (int64, error) {

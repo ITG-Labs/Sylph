@@ -236,6 +236,147 @@ func TestVictoriaRoundTrip(t *testing.T) {
 	recoveryOK(t, v.Write(ctx, id, b))
 }
 
+func TestVictoriaRoundTripMetricRetry(t *testing.T) {
+	run := storageProject(t)
+	f := setupEnrollment(t)
+	cert, id := f.enroll(t, "")
+	other, _ := f.enroll(t, "")
+	connect := func() *Victoria {
+		vm := storageAddress(t, run, "vm", "8428")
+		vl := storageAddress(t, run, "vl", "9428")
+		v, err := NewVictoria(f.api.reg, vm, vl)
+		recoveryOK(t, err)
+		waitStorage(t, func() bool { _, err := v.Health(t.Context(), "metrics"); return err == nil })
+		f.api.SetSink(v)
+		return v
+	}
+	v := connect()
+	start := f.now.Add(-6 * time.Hour)
+	packet := func(sec int, cpu float64) telemetry.Batch {
+		b := testMetrics(start.Add(time.Duration(sec) * time.Second))
+		b.ID, b.Seq = fmt.Sprintf("sample-%d", sec), uint64(sec)
+		b.Samples = []telemetry.Sample{{Metric: "cpu_percent", Value: cpu}}
+		b.Events = nil
+		return b
+	}
+	retry := func(b telemetry.Batch) {
+		t.Helper()
+		f.api.SetSink(v)
+		ack := f.sendBatch(t, cert, b, 200)
+		if got := f.sendBatch(t, cert, b, 200); got != ack {
+			t.Fatalf("replayed ACK: %+v, want %+v", got, ack)
+		}
+	}
+	for _, offset := range []int{0, 60} {
+		f.sendBatch(t, cert, packet(offset+1, 10), 200)
+		b := packet(offset+11, 94)
+		if offset == 0 {
+			b.Events = []telemetry.Event{
+				{ID: "one", Kind: "start", Container: "prod.core.1", At: b.At},
+				{ID: "two", Kind: "start", Container: "prod.core.1", At: b.At.Add(time.Microsecond)},
+			}
+		} else {
+			f.sendBatch(t, other, b, 200)
+		}
+		f.api.SetSink(ingestWriter(func(ctx context.Context, who Identity, batch telemetry.Batch) error {
+			if offset == 0 {
+				recoveryOK(t, v.Write(ctx, who, batch))
+			}
+			return context.DeadlineExceeded
+		}))
+		f.sendBatch(t, cert, b, 503)
+		retry(b)
+	}
+	partial := func(sec int, cpu, disk float64) telemetry.Batch {
+		b := packet(sec, cpu)
+		b.Samples = append(b.Samples,
+			telemetry.Sample{Metric: "disk_used_percent", Device: "sda", Value: disk},
+			telemetry.Sample{Metric: "disk_used_percent", Device: "sdb", Value: 5.75},
+			telemetry.Sample{Metric: "container_cpu_percent", Container: "prod.core.1", Value: 94.25})
+		return b
+	}
+	first := partial(121, 10.25, 89.75)
+	first.Samples = append(first.Samples, telemetry.Sample{Metric: "container_cpu_percent", Container: "prod.core.2", Value: 100})
+	f.sendBatch(t, cert, first, 200)
+	b := partial(131, 94.25, 5.75)
+	f.api.SetSink(ingestWriter(func(ctx context.Context, who Identity, batch telemetry.Batch) error {
+		batch.Samples = batch.Samples[:2]
+		recoveryOK(t, v.Write(ctx, who, batch))
+		return context.DeadlineExceeded
+	}))
+	f.sendBatch(t, cert, b, 503)
+	recoveryOK(t, f.api.reg.Close())
+	f.reopen(t)
+	v = connect()
+	f.sendBatch(t, cert, partial(141, 10.25, 89.75), 200)
+	f.sendBatch(t, cert, partial(131, 95, 5.75), 409)
+	retry(b)
+	run("restart", "vm")
+	v = connect()
+	check := func(metric, container, label string, bucket int, minVal, avg, maxVal float64) {
+		t.Helper()
+		q := RangeQuery{HostID: id.HostID, Metric: metric, Container: container, From: start, To: start.Add(6 * time.Hour)}
+		series, err := v.Range(t.Context(), q)
+		recoveryOK(t, err)
+		if metric != "disk_used_percent" && len(series) != 1 {
+			t.Fatalf("%s returned %d series", metric, len(series))
+		}
+		for _, s := range series {
+			if s.Label != label {
+				continue
+			}
+			if len(s.Points) != 720 {
+				t.Fatalf("%s buckets=%d", label, len(s.Points))
+			}
+			p, gap := s.Points[bucket], s.Points[bucket+1]
+			if !p.At.Equal(start.Add(time.Duration(bucket)*30*time.Second)) || p.Min == nil || p.Avg == nil || p.Max == nil ||
+				gap.Min != nil || gap.Avg != nil || gap.Max != nil {
+				t.Fatalf("%s bucket or gap: %+v %+v", label, p, gap)
+			}
+			if *p.Min != minVal || *p.Avg != avg || *p.Max != maxVal {
+				t.Errorf("%s %s bucket %d: %g/%g/%g, want %g/%g/%g", metric, label, bucket, *p.Min, *p.Avg, *p.Max, minVal, avg, maxVal)
+			}
+			return
+		}
+		t.Fatalf("missing %s %s", metric, label)
+	}
+	check("cpu_percent", "", id.HostID, 0, 10, 52, 94)
+	check("cpu_percent", "", id.HostID, 2, 10, 52, 94)
+	check("cpu_percent", "", id.HostID, 4, 10.25, 38.25, 94.25)
+	check("disk_used_percent", "", "sda", 4, 5.75, 61.75, 89.75)
+	check("disk_used_percent", "", "sdb", 4, 5.75, 5.75, 5.75)
+	check("container_cpu_percent", "prod.core.1", "prod.core.1", 4, 94.25, 94.25, 94.25)
+	for name, want := range map[string]int{"event_start": 2, "event_start_identity": 6, "disk_used_percent": 6, "container_cpu_percent": 4, "cpu_percent": 7} {
+		params := url.Values{"match[]": {name + `{host_id="` + id.HostID + `"}`}, "start": {start.Format(time.RFC3339)}, "end": {start.Add(150 * time.Second).Format(time.RFC3339)}}
+		data, err := v.metrics.get(t.Context(), "/api/v1/export?"+params.Encode(), 1<<20)
+		recoveryOK(t, err)
+		var count int
+		seen := make(map[float64]bool)
+		for line := range bytes.Lines(data) {
+			var row struct {
+				Values     []float64 `json:"values"`
+				Timestamps []int64   `json:"timestamps"`
+			}
+			recoveryOK(t, json.Unmarshal(line, &row))
+			if len(row.Values) != len(row.Timestamps) {
+				t.Fatalf("malformed %s export: %s", name, line)
+			}
+			count += len(row.Values)
+			if strings.HasPrefix(name, "event_") {
+				for i, value := range row.Values {
+					if row.Timestamps[i] != start.Add(11*time.Second).UnixMilli() || seen[value] {
+						t.Errorf("%s wrong timestamp or duplicate identity: %v", name, value)
+					}
+					seen[value] = true
+				}
+			}
+		}
+		if count != want {
+			t.Errorf("%s stored %d rows, want %d", name, count, want)
+		}
+	}
+}
+
 func TestQueryBoundsRevokeStorage(t *testing.T) {
 	for _, stream := range []string{"metrics", "logs"} {
 		t.Run(stream, func(t *testing.T) {
@@ -472,6 +613,101 @@ func TestQueryBoundsConfirmationContents(t *testing.T) {
 type storeTransport func(*http.Request) (*http.Response, error)
 
 func (fn storeTransport) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func TestQueryBoundsMetricRetry(t *testing.T) {
+	f := setupEnrollment(t)
+	cert, id := f.enroll(t, "")
+	v, err := NewVictoria(f.api.reg, "http://vm.invalid", "http://vl.invalid")
+	recoveryOK(t, err)
+	f.api.SetSink(v)
+	b := testMetrics(f.now)
+	b.Events = nil
+	b.Samples = []telemetry.Sample{{Metric: "cpu_percent", Value: 94}, {Metric: "disk_used_percent", Device: "sda", Value: 0}}
+	cpu := fmt.Sprintf(`{"metric":{"__name__":"cpu_percent","host_id":%q},"values":[94],"timestamps":[%d]}`, id.HostID, f.now.UnixMilli())
+	disk := fmt.Sprintf(`{"metric":{"__name__":"disk_used_percent","host_id":%q,"device":"sda"},"values":[0],"timestamps":[%d]}`, id.HostID, f.now.UnixMilli())
+	var imports []string
+	var exports int
+	var mode string
+	v.metrics.client.Transport = storeTransport(func(r *http.Request) (*http.Response, error) {
+		status, data := 200, ""
+		switch r.URL.Path {
+		case "/metrics":
+			data = healthyStats
+			if mode == "readonly" {
+				data = strings.ReplaceAll(data, `only{path="/data"} 0`, `only{path="/data"} 1`)
+			}
+			if mode == "disk failure after read" && exports > 0 {
+				data = strings.ReplaceAll(data, "900000000", "100")
+			}
+			if mode == "rejection during read" && exports > 0 {
+				data = strings.ReplaceAll(data, `timestamp"} 0`, `timestamp"} 1`)
+			}
+			if len(imports) > 1 {
+				data = strings.Replace(data, `vm_rows_inserted_total{type="vmimport"} 0`, `vm_rows_inserted_total{type="vmimport"} 1`, 1)
+			}
+		case "/api/v1/import":
+			body, err := io.ReadAll(r.Body)
+			r.Body.Close()
+			if err != nil {
+				return nil, err
+			}
+			imports = append(imports, string(body))
+			status = 204
+			if mode == "" {
+				status = 503
+			}
+		case "/api/v1/export":
+			exports++
+			switch mode {
+			case "backend error":
+				status = 500
+			case "invalid export":
+				data = cpu + "\n{}"
+			case "null value":
+				data = cpu + "\n" + strings.Replace(disk, "[0]", "[null]", 1)
+			case "partial":
+				switch exports {
+				case 1:
+					data = cpu
+				case 2:
+					data = disk
+				default:
+					status = 500
+				}
+			default:
+				data = cpu + "\n" + disk
+			}
+		default:
+			t.Fatalf("unexpected request %s", r.URL)
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(data))}, nil
+	})
+	f.sendBatch(t, cert, b, 503)
+	if exports != 0 || len(imports) != 1 {
+		t.Fatal("first attempt should import directly")
+	}
+	for _, failure := range []string{"backend error", "invalid export", "null value", "readonly", "disk failure after read", "rejection during read"} {
+		mode, exports = failure, 0
+		f.sendBatch(t, cert, b, 503)
+		if len(imports) != 1 {
+			t.Fatalf("%s caused a duplicate import", failure)
+		}
+	}
+	mode, exports = "partial", 0
+	f.sendBatch(t, cert, b, 503)
+	if len(imports) != 2 || strings.Count(imports[1], "\n") != 1 || !strings.Contains(imports[1], "disk_used_percent") || exports != 3 {
+		t.Fatalf("expected only missing disk and full confirmation: imports %v, exports %d", imports, exports)
+	}
+	mode, exports = "complete", 0
+	ack := f.sendBatch(t, cert, b, 200)
+	if len(imports) != 2 || exports != 1 {
+		t.Fatalf("already stored retry: imports %v, exports %d", imports, exports)
+	}
+	mode = "backend error"
+	if got := f.sendBatch(t, cert, b, 200); got != ack || exports != 1 || len(imports) != 2 {
+		t.Fatal("committed replay reached storage or changed ACK")
+	}
+}
 
 func TestVictoriaRoundTripEvents(t *testing.T) {
 	run := storageProject(t)

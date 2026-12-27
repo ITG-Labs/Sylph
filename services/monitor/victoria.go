@@ -205,6 +205,10 @@ func writeRead[T any](ctx context.Context, s *victoriaStore, read func(context.C
 }
 
 func insertRows[T metricRow | logRow](ctx context.Context, s *victoriaStore, rows []T, confirm func(context.Context, []T) (bool, error)) error {
+	return writeRows(ctx, s, rows, confirm, nil)
+}
+
+func writeRows[T metricRow | logRow](ctx context.Context, s *victoriaStore, rows []T, confirm func(context.Context, []T) (bool, error), missing func(context.Context, []T) ([]T, error)) error {
 	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
 	defer cancel()
 	ctx, done, err := startStorage(ctx, s.writes)
@@ -212,16 +216,55 @@ func insertRows[T metricRow | logRow](ctx context.Context, s *victoriaStore, row
 		return err
 	}
 	defer done()
+	before, err := writeRead(ctx, s, s.health)
+	if err != nil {
+		return err
+	}
+	pending := rows
+	if missing != nil {
+		pending, err = writeRead(ctx, s, func(ctx context.Context) ([]T, error) { return missing(ctx, rows) })
+		if err != nil {
+			return err
+		}
+	}
+	if len(pending) > 0 {
+		if err := importRows(ctx, s, pending); err != nil {
+			return err
+		}
+	}
+	after, err := writeRead(ctx, s, s.health)
+	if err != nil {
+		return err
+	}
+	if before.Rejected != after.Rejected || after.Inserted < before.Inserted || after.Inserted-before.Inserted < uint64(len(pending)) {
+		return errStorage
+	}
+	if len(pending) == 0 {
+		return ctx.Err()
+	}
+	for {
+		ok, err := writeRead(ctx, s, func(ctx context.Context) (bool, error) { return confirm(ctx, rows) })
+		if err != nil {
+			return err
+		}
+		if ok {
+			return ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+}
+
+func importRows[T metricRow | logRow](ctx context.Context, s *victoriaStore, rows []T) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	for _, row := range rows {
 		if err := enc.Encode(row); err != nil {
 			return err
 		}
-	}
-	before, err := writeRead(ctx, s, s.health)
-	if err != nil {
-		return err
 	}
 	path, status := "/api/v1/import", http.StatusNoContent
 	if s.prefix == "vl" {
@@ -241,27 +284,7 @@ func insertRows[T metricRow | logRow](ctx context.Context, s *victoriaStore, row
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-time.After(metricsCacheTTL + 50*time.Millisecond):
-	}
-	after, err := writeRead(ctx, s, s.health)
-	if err != nil {
-		return err
-	}
-	if before.Rejected != after.Rejected || after.Inserted < before.Inserted+uint64(len(rows)) {
-		return errStorage
-	}
-	for {
-		ok, err := writeRead(ctx, s, func(ctx context.Context) (bool, error) { return confirm(ctx, rows) })
-		if err != nil {
-			return err
-		}
-		if ok {
-			return ctx.Err()
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(300 * time.Millisecond):
-		}
+		return nil
 	}
 }
 
@@ -283,6 +306,11 @@ type sampleKey struct {
 	labels string
 	at     int64
 	value  float64
+}
+
+func (row metricRow) key() sampleKey {
+	labels, _ := json.Marshal(row.Metric)
+	return sampleKey{labels: string(labels), at: row.Timestamps[0], value: row.Values[0]}
 }
 
 func metricMatches(rows []metricRow) []string {
@@ -320,16 +348,19 @@ func matchExport(data []byte, want map[sampleKey]int, fractional map[sampleKey]f
 	for line := range bytes.Lines(data) {
 		var raw struct {
 			Metric     map[string]string `json:"metric"`
-			Values     []float64         `json:"values"`
+			Values     []*float64        `json:"values"`
 			Timestamps []int64           `json:"timestamps"`
 		}
-		if json.Unmarshal(line, &raw) != nil || len(raw.Values) != len(raw.Timestamps) {
+		if json.Unmarshal(line, &raw) != nil || raw.Metric["__name__"] == "" || len(raw.Values) == 0 || len(raw.Values) != len(raw.Timestamps) {
 			return errStorage
 		}
 		labels, _ := json.Marshal(raw.Metric)
 		for i, t := range raw.Timestamps {
+			if raw.Values[i] == nil || t <= 0 {
+				return errStorage
+			}
 			k := sampleKey{labels: string(labels), at: t}
-			got := raw.Values[i]
+			got := *raw.Values[i]
 			if value, ok := fractional[k]; ok && math.Abs(got-value) <= value*1e-11 {
 				got = value
 			}
@@ -346,47 +377,73 @@ func matchExport(data []byte, want map[sampleKey]int, fractional map[sampleKey]f
 	return nil
 }
 
-func (s *victoriaStore) confirmMetrics(ctx context.Context, rows []metricRow) (bool, error) {
+func metricWindows(rows []metricRow) map[int64][]metricRow {
 	windows := make(map[int64][]metricRow)
 	for _, row := range rows {
 		second := row.Timestamps[0] / 1000
 		windows[second] = append(windows[second], row)
 	}
-	for _, group := range windows {
-		from, to := group[0].Timestamps[0], group[0].Timestamps[0]
-		want := make(map[sampleKey]int, len(group))
-		fractional := make(map[sampleKey]float64)
+	return windows
+}
+
+func (s *victoriaStore) unmatchedMetrics(ctx context.Context, group []metricRow) (map[sampleKey]int, error) {
+	from, to := group[0].Timestamps[0], group[0].Timestamps[0]
+	want := make(map[sampleKey]int, len(group))
+	fractional := make(map[sampleKey]float64)
+	for _, row := range group {
+		k := row.key()
+		from, to = min(from, k.at), max(to, k.at)
+		if math.Trunc(k.value) != k.value {
+			fractional[sampleKey{labels: k.labels, at: k.at}] = k.value
+		}
+		want[k]++
+	}
+	matches := metricMatches(group)
+	for len(matches) > 0 {
+		n, size := 0, 0
+		for n < len(matches) && n < 64 && (n == 0 || size+len(matches[n]) <= 16<<10) {
+			size += len(matches[n])
+			n++
+		}
+		params := url.Values{"match[]": matches[:n], "start": {time.UnixMilli(from).UTC().Format(time.RFC3339Nano)}, "end": {time.UnixMilli(to).UTC().Format(time.RFC3339Nano)}}
+		data, err := s.get(ctx, "/api/v1/export?"+params.Encode(), 8<<20)
+		if err != nil {
+			return nil, err
+		}
+		if err := matchExport(data, want, fractional); err != nil {
+			return nil, err
+		}
+		matches = matches[n:]
+	}
+	return want, nil
+}
+
+func (s *victoriaStore) missingMetrics(ctx context.Context, rows []metricRow) ([]metricRow, error) {
+	var pending []metricRow
+	for _, group := range metricWindows(rows) {
+		want, err := s.unmatchedMetrics(ctx, group)
+		if err != nil {
+			return nil, err
+		}
+		if len(want) == 0 {
+			continue
+		}
 		for _, row := range group {
-			t := row.Timestamps[0]
-			from, to = min(from, t), max(to, t)
-			key, _ := json.Marshal(row.Metric)
-			k := sampleKey{labels: string(key), at: t}
-			value := row.Values[0]
-			if math.Trunc(value) != value {
-				fractional[k] = value
+			k := row.key()
+			if want[k] > 0 {
+				pending = append(pending, row)
+				want[k]--
 			}
-			k.value = value
-			want[k]++
 		}
-		matches := metricMatches(group)
-		for len(matches) > 0 {
-			n, size := 0, 0
-			for n < len(matches) && n < 64 && (n == 0 || size+len(matches[n]) <= 16<<10) {
-				size += len(matches[n])
-				n++
-			}
-			params := url.Values{"match[]": matches[:n], "start": {time.UnixMilli(from).UTC().Format(time.RFC3339Nano)}, "end": {time.UnixMilli(to).UTC().Format(time.RFC3339Nano)}}
-			data, err := s.get(ctx, "/api/v1/export?"+params.Encode(), 8<<20)
-			if err != nil {
-				return false, err
-			}
-			if err := matchExport(data, want, fractional); err != nil {
-				return false, err
-			}
-			matches = matches[n:]
-		}
-		if len(want) != 0 {
-			return false, nil
+	}
+	return pending, nil
+}
+
+func (s *victoriaStore) confirmMetrics(ctx context.Context, rows []metricRow) (bool, error) {
+	for _, group := range metricWindows(rows) {
+		want, err := s.unmatchedMetrics(ctx, group)
+		if err != nil || len(want) != 0 {
+			return false, err
 		}
 	}
 	return true, nil
@@ -484,6 +541,9 @@ func (v *Victoria) Write(ctx context.Context, id Identity, b telemetry.Batch) er
 			value := uint64(part)<<48 | binary.BigEndian.Uint64(digest[part*8:])>>16
 			rows = append(rows, newMetric(identity, e.At, float64(value)))
 		}
+	}
+	if ctx.Value(metricRetryKey{}) == true {
+		return writeRows(ctx, v.metrics, rows, v.metrics.confirmMetrics, v.metrics.missingMetrics)
 	}
 	return insertRows(ctx, v.metrics, rows, v.metrics.confirmMetrics)
 }
