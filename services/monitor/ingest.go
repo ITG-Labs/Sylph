@@ -233,6 +233,11 @@ var errBatchExpired = errors.New("batch expired")
 
 type metricRetryKey struct{}
 
+type receiptReservation struct {
+	at    time.Time
+	retry bool
+}
+
 func (api *API) ingest(ctx context.Context, limits *ingestLimits, id Identity, b telemetry.Batch) (telemetry.Ack, error) {
 	data, err := json.Marshal(b)
 	if err != nil {
@@ -243,29 +248,29 @@ func (api *API) ingest(ctx context.Context, limits *ingestLimits, id Identity, b
 		return telemetry.Ack{}, err
 	}
 	defer limits.release(id.HostID)
-	ack, retry, err := api.engine.receipt(ctx, id, b, digest[:], false)
+	ack, reservation, err := api.engine.receipt(ctx, id, b, digest[:], nil)
 	if err != nil || ack.ID != "" {
 		return ack, err
 	}
 	if api.sink == nil {
 		return telemetry.Ack{}, errors.New("sink unavailable")
 	}
-	if retry && b.Stream == "metrics" {
+	if reservation.retry && b.Stream == "metrics" {
 		ctx = context.WithValue(ctx, metricRetryKey{}, true)
 	}
 	if err := api.sink.Write(ctx, id, b); err != nil {
 		return telemetry.Ack{}, err
 	}
-	ack, _, err = api.engine.receipt(ctx, id, b, digest[:], true)
+	ack, _, err = api.engine.receipt(ctx, id, b, digest[:], &reservation)
 	return ack, err
 }
 
-func (e *Engine) receipt(ctx context.Context, id Identity, b telemetry.Batch, digest []byte, commit bool) (telemetry.Ack, bool, error) {
+func (e *Engine) receipt(ctx context.Context, id Identity, b telemetry.Batch, digest []byte, reserved *receiptReservation) (telemetry.Ack, receiptReservation, error) {
 	reg := e.reg
 	var ack telemetry.Ack
-	var retry bool
+	var reservation receiptReservation
 	if err := reg.Ready(ctx); err != nil {
-		return ack, false, err
+		return ack, reservation, err
 	}
 	err := reg.writeTrust(ctx, func(tx *sql.Tx) error {
 		now := reg.now().UTC()
@@ -285,8 +290,9 @@ func (e *Engine) receipt(ctx context.Context, id Identity, b telemetry.Batch, di
 			return errInactive
 		}
 		var committed sql.NullInt64
-		if !commit {
-			committed, retry, err = reg.reserveReceipt(ctx, tx, id, b, digest, now)
+		if reserved == nil {
+			reservation.at = now
+			committed, reservation.retry, err = reg.reserveReceipt(ctx, tx, id, b, digest, now)
 			if err != nil || !committed.Valid {
 				return err
 			}
@@ -297,7 +303,7 @@ func (e *Engine) receipt(ctx context.Context, id Identity, b telemetry.Batch, di
 			if err != nil {
 				return err
 			}
-			if err := e.updateCollector(ctx, tx, id, b, now); err != nil {
+			if err := e.commitCollector(ctx, tx, id, b, reserved.at, now); err != nil {
 				return err
 			}
 		}
@@ -305,7 +311,7 @@ func (e *Engine) receipt(ctx context.Context, id Identity, b telemetry.Batch, di
 		ack = telemetry.Ack{ID: b.ID, LogsAllowed: allowed && now.Before(until), PolicyUntil: until}
 		return nil
 	})
-	return ack, retry, err
+	return ack, reservation, err
 }
 
 func (reg *Registry) reserveReceipt(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.Batch, digest []byte, now time.Time) (sql.NullInt64, bool, error) {
@@ -355,7 +361,7 @@ func (reg *Registry) reserveReceipt(ctx context.Context, tx *sql.Tx, id Identity
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO receipts(host_id,generation,stream,id,digest,expires_at)
 			VALUES(?,?,?,?,?,?)`, id.HostID, id.Generation, b.Stream, b.ID, digest, latest.Add(retention).UnixNano())
-		if err == nil && b.Stream == "metrics" && !b.At.Before(now.Add(-30*time.Second)) {
+		if err == nil && freshMetrics(b, now) {
 			err = recordContact(ctx, tx, id, b, now)
 		}
 		return committed, false, err
@@ -467,18 +473,29 @@ func (reg *Registry) CollectorState(ctx context.Context, host string) (Collector
 	return state, err
 }
 
-func (engine *Engine) updateCollector(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.Batch, now time.Time) error {
-	cutoff := now.Add(-30 * time.Second)
-	if b.Stream != "metrics" || b.At.Before(cutoff) {
-		return nil
-	}
+func freshMetrics(b telemetry.Batch, now time.Time) bool {
+	return b.Stream == "metrics" && !b.At.Before(now.Add(-30*time.Second))
+}
+
+func (engine *Engine) commitCollector(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.Batch, reservedAt, now time.Time) error {
 	if b.Fragment != nil {
-		measurement, err := assembleMetrics(ctx, tx, id, b, now)
+		if !freshMetrics(b, now) {
+			return nil
+		}
+		measurement, err := assembleMetrics(ctx, tx, id, b, reservedAt)
 		if err != nil || measurement == nil {
 			return err
 		}
 		b = *measurement
 	}
+	return engine.updateCollector(ctx, tx, id, b, now)
+}
+
+func (engine *Engine) updateCollector(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.Batch, now time.Time) error {
+	if !freshMetrics(b, now) {
+		return nil
+	}
+	cutoff := now.Add(-30 * time.Second)
 	var state CollectorState
 	var data []byte
 	err := tx.QueryRowContext(ctx, currentCollector, id.HostID).Scan(&data)

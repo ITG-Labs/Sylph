@@ -160,6 +160,32 @@ func TestFragmentConflictBeforeCompletion(t *testing.T) {
 	}
 }
 
+func TestFragmentRetentionDuringWrite(t *testing.T) {
+	f := setupEnrollment(t)
+	cert, id := f.enroll(t, "")
+	a, b := metricFragment(f.now, 0, 2), metricFragment(f.now, 1, 2)
+	a.Samples = nil
+	a.Events = []telemetry.Event{{ID: "old", Kind: "oom", Container: "core", At: f.now.Add(-telemetry.MetricRetention + time.Second)}}
+	writes := 0
+	f.api.SetSink(ingestWriter(func(_ context.Context, _ Identity, batch telemetry.Batch) error {
+		writes++
+		if batch.ID == b.ID {
+			f.now = f.now.Add(2 * time.Second)
+		}
+		return nil
+	}))
+	f.sendBatch(t, cert, a, 200)
+	ack := f.sendBatch(t, cert, b, 200)
+	if replay := f.sendBatch(t, cert, b, 200); replay != ack || writes != 2 || !ack.PolicyUntil.Equal(f.now.Add(24*time.Hour)) {
+		t.Fatal("commit or replay changed", ack, replay, writes)
+	}
+	state, err := f.api.reg.CollectorState(t.Context(), id.HostID)
+	recoveryOK(t, err)
+	if state.Batch.Seq != b.Seq || len(state.Batch.Samples) != 1 || len(state.Batch.Events) != 0 {
+		t.Fatal("missing measurement or expired event published", state.Batch)
+	}
+}
+
 func TestFragmentRetryRechecksPeers(t *testing.T) {
 	f := setupEnrollment(t)
 	cert, id := f.enroll(t, "")

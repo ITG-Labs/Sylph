@@ -179,6 +179,39 @@ func TestCollectorContactDuringStorageOutage(t *testing.T) {
 	}
 }
 
+func TestIngestFragmentCommitTime(t *testing.T) {
+	for _, mode := range []string{"stale", "expired-credential"} {
+		t.Run(mode, func(t *testing.T) {
+			f := setupEnrollment(t)
+			cert, id := f.enroll(t, "")
+			a, b := metricFragment(f.now, 0, 2), metricFragment(f.now, 1, 2)
+			status, delay := 200, 31*time.Second
+			if mode == "expired-credential" {
+				registryExec(t, f.api.reg, "UPDATE credentials SET expires_at=?", f.now.Add(time.Second).Unix())
+				status, delay = 403, 2*time.Second
+			}
+			writes := 0
+			f.api.SetSink(ingestWriter(func(_ context.Context, _ Identity, batch telemetry.Batch) error {
+				writes++
+				if batch.ID == b.ID {
+					f.now = f.now.Add(delay)
+				}
+				return nil
+			}))
+			f.sendBatch(t, cert, a, 200)
+			f.sendBatch(t, cert, b, status)
+			if _, err := f.api.reg.CollectorState(t.Context(), id.HostID); !errors.Is(err, sql.ErrNoRows) || writes != 2 {
+				t.Fatal("commit ignored current freshness or credentials", err, writes)
+			}
+			var committed bool
+			recoveryOK(t, f.api.reg.db.QueryRow("SELECT committed_at IS NOT NULL FROM receipts WHERE id=?", b.ID).Scan(&committed))
+			if committed != (status == 200) {
+				t.Fatal("unexpected receipt commit", committed)
+			}
+		})
+	}
+}
+
 func TestIngestReplay(t *testing.T) {
 	t.Run("boundaries", func(t *testing.T) {
 		f := setupEnrollment(t)
