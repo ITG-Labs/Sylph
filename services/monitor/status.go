@@ -130,9 +130,10 @@ func (a *administration) inventory(ctx context.Context, host string, now time.Ti
 	if err := rows.Err(); err != nil {
 		return out, err
 	}
-	rows, err = db.QueryContext(ctx, `SELECT h.id,h.name,h.location,h.status,h.logs_allowed,h.generation,l.state,
+	rows, err = db.QueryContext(ctx, `SELECT h.id,h.name,h.location,h.status,h.logs_allowed,h.generation,l.state,k.seen_at,
 		(SELECT min(expires_at) FROM credentials c WHERE c.host_id=h.id AND c.generation=h.generation AND revoked_at IS NULL)
 		FROM hosts h LEFT JOIN collector_live l ON h.id=l.host_id AND h.generation=l.generation AND h.status='active'
+		LEFT JOIN collector_contact k ON h.id=k.host_id AND h.generation=k.generation AND h.status='active'
 		WHERE ?='' OR h.id=? ORDER BY h.id`, host, host)
 	if err != nil {
 		return out, err
@@ -143,8 +144,8 @@ func (a *administration) inventory(ctx context.Context, host string, now time.Ti
 		var logs bool
 		var generation int64
 		var data []byte
-		var expires sql.NullInt64
-		if err := rows.Scan(&id, &name, &location, &status, &logs, &generation, &data, &expires); err != nil {
+		var expires, contact sql.NullInt64
+		if err := rows.Scan(&id, &name, &location, &status, &logs, &generation, &data, &contact, &expires); err != nil {
 			return out, err
 		}
 		var state CollectorState
@@ -154,17 +155,17 @@ func (a *administration) inventory(ctx context.Context, host string, now time.Ti
 			}
 		}
 		stale := state.SeenAt.IsZero() || now.Sub(state.SeenAt) > 30*time.Second
-		link := observed("up", "collector", state.SeenAt, "")
+		seen := state.lastContact(contact)
+		link := observed("up", "collector", seen, "")
 		if status != "active" {
 			link = observed(status, "registry", now, status)
-		} else if stale {
-			link = observed("unknown", "collector", state.SeenAt, "no_data")
-			if !state.SeenAt.IsZero() {
-				link = observed("stale", "collector", state.SeenAt, "missing_samples")
-			}
+		} else if seen.IsZero() {
+			link = observed("unknown", "collector", seen, "no_data")
+		} else if now.Sub(seen) > 30*time.Second {
+			link = observed("stale", "collector", seen, "missing_samples")
 		}
 		h := object{"id": id, "name": name, "location": location, "status": status, "generation": generation, "logs_allowed": logs,
-			"bindings": byHost[id], "collector": link, "seen_at": optionalTime(state.SeenAt), "observed_at": optionalTime(state.Batch.At), "stale": stale,
+			"bindings": byHost[id], "collector": link, "seen_at": optionalTime(seen), "observed_at": optionalTime(state.Batch.At), "stale": stale,
 			"inventory_at": optionalTime(state.InventoryAt), "container_count": len(state.Inventory)}
 		if expires.Valid {
 			h["expires_at"] = time.Unix(expires.Int64, 0).UTC()

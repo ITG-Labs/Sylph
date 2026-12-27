@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -336,12 +337,61 @@ func (reg *Registry) reserveReceipt(ctx context.Context, tx *sql.Tx, id Identity
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO receipts(host_id,generation,stream,id,digest,expires_at)
 			VALUES(?,?,?,?,?,?)`, id.HostID, id.Generation, b.Stream, b.ID, digest, latest.Add(retention).UnixNano())
+		if err == nil && b.Stream == "metrics" && !b.At.Before(now.Add(-30*time.Second)) {
+			err = recordContact(ctx, tx, id, b, now)
+		}
 		return committed, false, err
 	}
 	if err == nil && !bytes.Equal(stored, digest) {
 		err = errBatchConflict
 	}
 	return committed, err == nil && !committed.Valid, err
+}
+
+func recordContact(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.Batch, now time.Time) error {
+	var seq uint64
+	var at int64
+	err := tx.QueryRowContext(ctx, `SELECT seq,measured_at FROM collector_contact WHERE host_id=? AND generation=?`,
+		id.HostID, id.Generation).Scan(&seq, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		var data []byte
+		err = tx.QueryRowContext(ctx, currentCollector, id.HostID).Scan(&data)
+		if err == nil {
+			var state CollectorState
+			if err := json.Unmarshal(data, &state); err != nil {
+				return err
+			}
+			seq, at = state.Batch.Seq, state.Batch.At.UnixNano()
+		}
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if b.Seq <= seq || b.At.UnixNano() <= at {
+		return nil
+	}
+	fresh := len(b.Samples) != 0
+	for _, ev := range b.Events {
+		if ev.At.UnixNano() > at && !ev.At.Before(now.Add(-30*time.Second)) {
+			fresh = true
+			break
+		}
+	}
+	if !fresh {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO collector_contact(host_id,generation,seq,measured_at,seen_at) VALUES(?,?,?,?,?)
+		ON CONFLICT(host_id) DO UPDATE SET generation=excluded.generation,seq=excluded.seq,
+		measured_at=excluded.measured_at,seen_at=excluded.seen_at`,
+		id.HostID, id.Generation, strconv.FormatUint(b.Seq, 10), b.At.UnixNano(), min(now.UnixNano(), b.At.UnixNano()))
+	return err
+}
+
+func (s CollectorState) lastContact(contact sql.NullInt64) time.Time {
+	if contact.Valid {
+		return time.Unix(0, contact.Int64).UTC()
+	}
+	return s.SeenAt
 }
 
 func (reg *Registry) pruneReceipts(ctx context.Context, tx *sql.Tx, now time.Time) (int64, error) {

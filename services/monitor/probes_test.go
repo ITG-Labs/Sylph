@@ -349,7 +349,7 @@ func TestProbeScheduleMigration(t *testing.T) {
 	for _, broken := range []bool{false, true} {
 		dir := t.TempDir()
 		reg := testRegistry(t, dir)
-		registryExec(t, reg, `DROP TABLE probes; PRAGMA user_version=1; UPDATE incident_rules SET threshold=83 WHERE id='cpu'`)
+		registryExec(t, reg, `DROP TABLE collector_contact; DROP TABLE probes; PRAGMA user_version=1; UPDATE incident_rules SET threshold=83 WHERE id='cpu'`)
 		if broken {
 			registryExec(t, reg, `DROP TRIGGER incident_rules_UPDATE; CREATE TRIGGER incident_rules_UPDATE AFTER UPDATE ON incident_rules BEGIN SELECT 1; END`)
 		}
@@ -365,7 +365,7 @@ func TestProbeScheduleMigration(t *testing.T) {
 		var threshold, version int
 		recoveryOK(t, reg.db.QueryRow("SELECT threshold FROM incident_rules WHERE id='cpu'").Scan(&threshold))
 		recoveryOK(t, reg.db.QueryRow("PRAGMA user_version").Scan(&version))
-		if threshold != 83 || version != 2 {
+		if threshold != 83 || version != len(registrySchemas)-1 {
 			t.Fatal(threshold, version)
 		}
 		registryExec(t, reg, "DROP TRIGGER probes_UPDATE")

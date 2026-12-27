@@ -336,12 +336,13 @@ func (e *Engine) evaluateCollectorTx(ctx context.Context, tx *sql.Tx, host strin
 	var name, status string
 	var generation uint64
 	var data []byte
-	var expires sql.NullInt64
-	err := tx.QueryRowContext(ctx, `SELECT h.name,h.status,h.generation,l.state,
+	var expires, contact sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT h.name,h.status,h.generation,l.state,k.seen_at,
 			(SELECT min(c.expires_at) FROM credentials c WHERE c.host_id=h.id AND c.generation=h.generation
 			 AND c.revoked_at IS NULL AND (c.request_id IS NULL OR EXISTS (SELECT 1 FROM requests r WHERE r.id=c.request_id AND r.status='issued')))
-			FROM hosts h LEFT JOIN collector_live l ON l.host_id=h.id AND l.generation=h.generation WHERE h.id=?`, host).
-		Scan(&name, &status, &generation, &data, &expires)
+			FROM hosts h LEFT JOIN collector_live l ON l.host_id=h.id AND l.generation=h.generation
+			LEFT JOIN collector_contact k ON k.host_id=h.id AND k.generation=h.generation WHERE h.id=?`, host).
+		Scan(&name, &status, &generation, &data, &contact, &expires)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -368,7 +369,7 @@ func (e *Engine) evaluateCollectorTx(ctx context.Context, tx *sql.Tx, host strin
 	}
 	now := e.reg.now().UTC()
 	until := time.Unix(expires.Int64, 0).UTC()
-	last := live.SeenAt
+	last := live.lastContact(contact)
 	if last.IsZero() {
 		last = until.Add(-7 * 24 * time.Hour)
 	}

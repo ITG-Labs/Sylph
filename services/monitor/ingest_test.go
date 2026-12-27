@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -77,6 +78,64 @@ func testMetrics(now time.Time) telemetry.Batch {
 func testLogs(now time.Time) telemetry.Batch {
 	return telemetry.Batch{Version: 1, Generation: 1, Seq: 1, ID: "b-1", Stream: "logs", At: now,
 		Logs: []telemetry.Record{{ID: strings.Repeat("b", 64), At: now.Add(-time.Second), Service: "panel", Message: "starting", Level: "INFO"}}}
+}
+
+func TestCollectorContactDuringStorageOutage(t *testing.T) {
+	ctx := t.Context()
+	f := setupEnrollment(t)
+	cert, id := f.enroll(t, "")
+	e := NewEngine(f.api.reg, nil, Config{})
+	admin := administration{engine: e}
+	start := f.now
+	f.api.SetSink(ingestWriter(func(context.Context, Identity, telemetry.Batch) error {
+		if f.now.After(start) {
+			return errors.New("metrics unavailable")
+		}
+		return nil
+	}))
+	first := testMetrics(start)
+	f.sendBatch(t, cert, first, 200)
+	var last telemetry.Batch
+	for i := 1; i <= 20; i++ {
+		f.now = f.now.Add(10 * time.Second)
+		last = testMetrics(f.now)
+		last.ID, last.Seq = fmt.Sprintf("batch%d", i), uint64(i+10)
+		f.sendBatch(t, cert, last, 503)
+		recoveryOK(t, e.EvaluateCollector(ctx, id.HostID))
+	}
+	inv, err := admin.inventory(ctx, id.HostID, f.now)
+	recoveryOK(t, err)
+	h := inv.hosts[0]
+	if h["collector"].(observation).Status != "up" || !h["seen_at"].(*time.Time).Equal(last.At) ||
+		!h["stale"].(bool) || !h["inventory_stale"].(bool) || !h["observed_at"].(*time.Time).Equal(start) {
+		t.Errorf("link=%+v stale=%v observed=%v", h["collector"], h["stale"], h["observed_at"])
+	}
+	f.now = f.now.Add(10 * time.Second)
+	f.sendBatch(t, cert, last, 503)
+	f.sendBatch(t, cert, first, 200)
+	reject := testMetrics(f.now)
+	reject.Seq = 50
+	f.sendBatch(t, cert, reject, 409)
+	reject.ID, reject.Seq = "lower", 29
+	f.sendBatch(t, cert, reject, 503)
+	reject = testMetrics(f.now.Add(-31 * time.Second))
+	reject.ID, reject.Seq = "late", 51
+	f.sendBatch(t, cert, reject, 503)
+	for _, seconds := range []int{179, 180} {
+		f.now = last.At.Add(time.Duration(seconds) * time.Second)
+		recoveryOK(t, e.EvaluateCollector(ctx, id.HostID))
+		if got := incidentCount(t, e, "rule='silence'"); got != seconds/180 {
+			t.Errorf("silence after %ds: %d", seconds, got)
+		}
+	}
+	f.now = f.now.Add(time.Second)
+	resumed := testMetrics(f.now)
+	resumed.ID, resumed.Seq = "resumed", 31
+	f.sendBatch(t, cert, resumed, 503)
+	recoveryOK(t, e.EvaluateCollector(ctx, id.HostID))
+	if incidentCount(t, e, "rule='silence' AND reason='recovered'") != 1 {
+		t.Fatal("collector recovery missed while storage still down")
+	}
 }
 
 func TestIngestReplay(t *testing.T) {

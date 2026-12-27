@@ -308,6 +308,7 @@ var registrySchemas = []struct {
 	{baseTables, schemaV1},
 	{incidentTables, incidentSchema},
 	{probeTables, probeSchema},
+	{[]string{"collector_contact"}, contactSchema},
 }
 
 func stateTriggers() map[string]string {
@@ -435,6 +436,13 @@ CREATE TABLE probes (
 	id TEXT PRIMARY KEY, state BLOB NOT NULL
 ) STRICT;
 PRAGMA user_version=2;`
+
+const contactSchema = `
+CREATE TABLE collector_contact (
+	host_id TEXT PRIMARY KEY REFERENCES hosts(id), generation INTEGER NOT NULL,
+	seq TEXT NOT NULL, measured_at INTEGER NOT NULL, seen_at INTEGER NOT NULL
+) STRICT;
+PRAGMA user_version=3;`
 
 func (reg *Registry) check(ctx context.Context) error {
 	if reg == nil {
