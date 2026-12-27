@@ -45,6 +45,7 @@ const (
 )
 
 var errInactive = errors.New("inactive collector credential")
+var errTrustMismatch = errors.New("registry trust mismatch: possible rollback or interrupted commit; isolate Monitor and use offline restore")
 
 func OpenRegistry(ctx context.Context, dir string) (*Registry, error) {
 	return openRegistry(ctx, dir, true)
@@ -458,8 +459,12 @@ func (reg *Registry) check(ctx context.Context) error {
 		return errors.New("registry identity changed")
 	}
 	var state int64
-	return conn.QueryRowContext(ctx, `SELECT state_version FROM schema_version
+	err = conn.QueryRowContext(ctx, `SELECT state_version FROM schema_version
 		WHERE version=1 AND id=? AND state_version=? AND issuer_hash=?`, reg.id, stamp.State, stamp.Issuer).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errTrustMismatch
+	}
+	return err
 }
 
 func liveRegistryFile(dir string) (os.FileInfo, error) {

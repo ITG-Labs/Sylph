@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,6 +52,48 @@ func assertBlocked(t *testing.T, dir string) {
 	if reg, err := OpenRegistry(t.Context(), dir); err == nil {
 		reg.Close()
 		t.Fatal("unsafe registry reopened")
+	}
+}
+
+func TestInterruptedTrustCommit(t *testing.T) {
+	ctx := t.Context()
+	f := setupEnrollment(t)
+	cert, _ := f.enroll(t, "")
+	dir := f.api.reg.dir
+	dst := filepath.Join(t.TempDir(), "backup.db")
+	recoveryOK(t, f.api.reg.Close())
+	recoveryOK(t, Backup(ctx, dir, dst))
+	reg := f.reopen(t)
+	before, err := readStamp(dir)
+	recoveryOK(t, err)
+	err = reg.writeTrust(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `PRAGMA defer_foreign_keys=ON;
+			INSERT INTO bindings(host_id,role,cn) VALUES ('missing','panel','panel')`)
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "FOREIGN KEY") {
+		t.Fatalf("expected deferred constraint failure, got %v", err)
+	}
+	after, err := readStamp(dir)
+	recoveryOK(t, err)
+	if after.State != before.State+1 {
+		t.Fatal("commit did not fail after publication")
+	}
+	if err := reg.Ready(ctx); err == nil {
+		t.Error("uncommitted state trusted on live connection")
+	}
+	recoveryOK(t, reg.Close())
+	if opened, err := OpenRegistry(ctx, dir); err == nil {
+		opened.Close()
+		t.Fatal("unsafe registry reopened")
+	} else if !strings.Contains(err.Error(), "offline restore") || strings.Contains(err.Error(), before.ID) {
+		t.Errorf("unsafe or missing operator diagnostic: %v", err)
+	}
+	assertBlocked(t, dir)
+	recoveryOK(t, Restore(ctx, dir, dst))
+	reg = f.reopen(t)
+	if _, err := reg.Active(ctx, cert); !errors.Is(err, errInactive) {
+		t.Fatalf("old certificate after recovery: %v", err)
 	}
 }
 

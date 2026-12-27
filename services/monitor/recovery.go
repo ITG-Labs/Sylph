@@ -116,7 +116,7 @@ func (reg *Registry) writeTrust(ctx context.Context, change func(*sql.Tx) error)
 		return err
 	}
 	if prev.ID != reg.id || current.ID != reg.id || current.State != prev.State || !bytes.Equal(current.Issuer, prev.Issuer) {
-		return errors.New("registry trust rolled back")
+		return errTrustMismatch
 	}
 	if err := change(tx); err != nil {
 		return err
