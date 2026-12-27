@@ -375,6 +375,57 @@ func TestSenderResumesFreshMeasurement(t *testing.T) {
 	}
 }
 
+func TestSenderYieldsWhenMeasurementExpiresDuringUpload(t *testing.T) {
+	for _, mode := range []string{"resume", "arrival"} {
+		t.Run(mode, func(t *testing.T) {
+			now := dockerTime
+			q := testSpool(t, filepath.Join(t.TempDir(), "q"), 0, func() time.Time { return now })
+			if err := q.Put(metricPacket("backlog", now.Add(-time.Hour))); err != nil {
+				t.Fatal(err)
+			}
+			queueMeasurement(t, q, now, "first", 4)
+			var attempts []uint64
+			s := Sender{Spool: q, Client: testSession{upload: func(_ context.Context, _ string, data []byte) (telemetry.Ack, int, error) {
+				b := decodePacket(t, data)
+				attempts = append(attempts, b.Seq)
+				if now.Equal(dockerTime) && b.Seq == 4 {
+					return telemetry.Ack{}, 503, nil
+				}
+				if now.Equal(dockerTime.Add(29 * time.Second)) {
+					now = now.Add(2 * time.Second)
+					if mode == "arrival" {
+						queueMeasurement(t, q, now, "second", 2)
+					}
+				}
+				return telemetry.Ack{ID: b.ID}, 200, nil
+			}}}
+			flush := func(want bool) {
+				t.Helper()
+				if retry, err := s.flush(t.Context(), "metrics"); retry != want || err != nil {
+					t.Fatal(retry, err)
+				}
+			}
+			want := []uint64{5, 7, 6, 1}
+			if mode == "resume" {
+				flush(true)
+				want = []uint64{5, 4, 4, 7, 6, 1}
+			}
+			now = now.Add(29 * time.Second)
+			if mode == "resume" {
+				queueMeasurement(t, q, now, "second", 2)
+			}
+			flush(false)
+			if !slices.Equal(attempts, want) {
+				t.Fatalf("attempts %v, want %v", attempts, want)
+			}
+			flush(false)
+			if size, lost := q.Stats(); size != 0 || lost != 0 {
+				t.Fatal("stranded expired segments", size, lost)
+			}
+		})
+	}
+}
+
 func TestSenderSingleRetryKeepsFreshPriority(t *testing.T) {
 	now := dockerTime
 	q := testSpool(t, filepath.Join(t.TempDir(), "q"), 0, func() time.Time { return now })

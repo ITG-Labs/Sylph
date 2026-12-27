@@ -351,17 +351,13 @@ func (s *Spool) nextSegment(stream string, fresh bool, part uint64) (segment, er
 	for len(s.queues[stream]) > 0 {
 		q := s.queues[stream]
 		i := 0
-		if part != 0 {
-			var ok bool
-			i, ok = slices.BinarySearchFunc(q, part, func(p segment, seq uint64) int { return cmp.Compare(p.seq, seq) })
-			if !ok {
+		if fresh && stream == "metrics" {
+			i = s.freshMetricIndex(q)
+			if part != 0 && q[i].seq != part {
 				return segment{}, nil
 			}
 		} else if fresh {
 			i = len(q) - 1
-			if stream == "metrics" {
-				i = s.freshMetricIndex(q)
-			}
 		}
 		p := q[i]
 		p.resuming = fresh && part == 0 && i < len(q)-1
