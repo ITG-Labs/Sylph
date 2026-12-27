@@ -80,6 +80,47 @@ func testLogs(now time.Time) telemetry.Batch {
 		Logs: []telemetry.Record{{ID: strings.Repeat("b", 64), At: now.Add(-time.Second), Service: "panel", Message: "starting", Level: "INFO"}}}
 }
 
+func TestFreshEventsBetweenCollectorScans(t *testing.T) {
+	ctx := t.Context()
+	f := setupEnrollment(t)
+	cert, _ := f.enroll(t, "")
+	f.cfg.ChatIDs = []int64{12}
+	recoveryOK(t, f.api.reg.Close())
+	msg := &fakeMessenger{}
+	e := NewEngine(f.reopen(t), msg, *f.cfg)
+	f.api.enableAdmin(e, nil, &liveStatus{})
+	f.api.SetSink(ingestWriter(func(context.Context, Identity, telemetry.Batch) error { return nil }))
+	s := session{api: f.api, engine: e}
+	recoveryOK(t, s.collectors(ctx))
+	b := testMetrics(f.now)
+	for _, kind := range []string{"oom", "exit", "start"} {
+		b.Events = append(b.Events, telemetry.Event{Kind: kind, ID: kind, Container: "prod.core.1", At: f.now})
+	}
+	f.sendBatch(t, cert, b, 200)
+	f.now = f.now.Add(time.Second)
+	next := testMetrics(f.now)
+	next.ID, next.Seq = "healthy", 11
+	f.sendBatch(t, cert, next, 200)
+	f.sendBatch(t, cert, b, 200)
+	recoveryOK(t, s.collectors(ctx))
+	recoveryOK(t, e.Deliver(ctx))
+	for _, rule := range []string{"oom", "exit"} {
+		if incidentCount(t, e, "reason='recovered' AND rule='"+rule+"'") != 1 {
+			t.Errorf("missing or repeated %s incident", rule)
+		}
+	}
+	if got := len(msg.take()); got != 4 {
+		t.Errorf("delivered %d notifications, want two problems and two recoveries", got)
+	}
+	f.now = f.now.Add(time.Minute)
+	b.ID, b.Seq = "historical", 12
+	f.sendBatch(t, cert, b, 200)
+	recoveryOK(t, s.collectors(ctx))
+	if incidentCount(t, e, "closed_at IS NULL") != 0 {
+		t.Fatal("historical events opened an incident")
+	}
+}
+
 func TestCollectorContactDuringStorageOutage(t *testing.T) {
 	ctx := t.Context()
 	f := setupEnrollment(t)

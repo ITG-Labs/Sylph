@@ -26,6 +26,7 @@ type API struct {
 	adminLimits enrollmentLimits
 	exporting   atomic.Bool
 	reg         *Registry
+	engine      *Engine
 	server      tls.Certificate
 	sylphCA     *x509.Certificate
 	collectorCA *x509.Certificate
@@ -108,6 +109,7 @@ func NewAPI(reg *Registry, cfg *Config) (*API, error) {
 		return nil, err
 	}
 	api.reg = reg
+	api.engine = NewEngine(reg, nil, *cfg)
 	api.issuer, err = loadIssuer(reg, api.sylphCA)
 	if err != nil {
 		return nil, err

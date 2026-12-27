@@ -150,7 +150,7 @@ func measure(t *testing.T, e *Engine, at time.Time, samples []telemetry.Sample, 
 	}
 	b := telemetry.Batch{Stream: "metrics", At: at, Seq: uint64(at.UnixNano()), Samples: samples, Events: events}
 	recoveryOK(t, e.reg.writeTrust(t.Context(), func(tx *sql.Tx) error {
-		return updateCollector(t.Context(), tx, Identity{HostID: testHostID, Generation: 1}, b, e.reg.now())
+		return e.updateCollector(t.Context(), tx, Identity{HostID: testHostID, Generation: 1}, b, e.reg.now())
 	}))
 	recoveryOK(t, e.EvaluateCollector(t.Context(), testHostID))
 }

@@ -243,7 +243,7 @@ func (api *API) ingest(ctx context.Context, limits *ingestLimits, id Identity, b
 		return telemetry.Ack{}, err
 	}
 	defer limits.release(id.HostID)
-	ack, retry, err := api.reg.receipt(ctx, id, b, digest[:], false)
+	ack, retry, err := api.engine.receipt(ctx, id, b, digest[:], false)
 	if err != nil || ack.ID != "" {
 		return ack, err
 	}
@@ -256,11 +256,12 @@ func (api *API) ingest(ctx context.Context, limits *ingestLimits, id Identity, b
 	if err := api.sink.Write(ctx, id, b); err != nil {
 		return telemetry.Ack{}, err
 	}
-	ack, _, err = api.reg.receipt(ctx, id, b, digest[:], true)
+	ack, _, err = api.engine.receipt(ctx, id, b, digest[:], true)
 	return ack, err
 }
 
-func (reg *Registry) receipt(ctx context.Context, id Identity, b telemetry.Batch, digest []byte, commit bool) (telemetry.Ack, bool, error) {
+func (e *Engine) receipt(ctx context.Context, id Identity, b telemetry.Batch, digest []byte, commit bool) (telemetry.Ack, bool, error) {
+	reg := e.reg
 	var ack telemetry.Ack
 	var retry bool
 	if err := reg.Ready(ctx); err != nil {
@@ -296,7 +297,7 @@ func (reg *Registry) receipt(ctx context.Context, id Identity, b telemetry.Batch
 			if err != nil {
 				return err
 			}
-			if err := updateCollector(ctx, tx, id, b, now); err != nil {
+			if err := e.updateCollector(ctx, tx, id, b, now); err != nil {
 				return err
 			}
 		}
@@ -448,7 +449,7 @@ func (reg *Registry) CollectorState(ctx context.Context, host string) (Collector
 	return state, err
 }
 
-func updateCollector(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.Batch, now time.Time) error {
+func (engine *Engine) updateCollector(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.Batch, now time.Time) error {
 	cutoff := now.Add(-30 * time.Second)
 	if b.Stream != "metrics" || b.At.Before(cutoff) {
 		return nil
@@ -499,5 +500,8 @@ func updateCollector(ctx context.Context, tx *sql.Tx, id Identity, b telemetry.B
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO collector_live(host_id,generation,state) VALUES(?,?,?)
 		ON CONFLICT(host_id) DO UPDATE SET generation=excluded.generation,state=excluded.state`, id.HostID, id.Generation, data)
-	return err
+	if err != nil {
+		return err
+	}
+	return engine.evaluateCollectorTx(ctx, tx, id.HostID)
 }

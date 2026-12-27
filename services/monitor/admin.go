@@ -26,6 +26,7 @@ type administration struct {
 }
 
 func (api *API) enableAdmin(e *Engine, runner *Runner, live *liveStatus) {
+	api.engine = e
 	api.admin = &administration{api: api, engine: e, runner: runner, live: live, slots: make(chan struct{}, 8)}
 }
 
