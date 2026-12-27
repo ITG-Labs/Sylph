@@ -361,8 +361,17 @@ func (e *Engine) importLegacy(ctx context.Context, path string, returning bool) 
 	return e.write(ctx, func(tx *sql.Tx) error {
 		now := e.reg.now().UTC()
 		if returning {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM outbox WHERE sent_at IS NULL AND incident_id IN
-				(SELECT id FROM incidents WHERE source IN ('core','core-link'));
+			if _, err := tx.ExecContext(ctx, `DELETE FROM outbox WHERE id IN (
+				SELECT pending.id FROM outbox pending JOIN incidents i ON i.id=pending.incident_id
+				WHERE pending.sent_at IS NULL AND i.source IN ('core','core-link') AND (
+					pending.level!=0 OR i.reason!='recovered' OR
+					EXISTS (SELECT 1 FROM outbox recovery WHERE recovery.incident_id=i.id
+						AND recovery.chat=pending.chat AND recovery.level=0
+						AND (recovery.sent_at IS NOT NULL OR recovery.id<pending.id)) OR
+					NOT coalesce((SELECT max(problem.chat=pending.chat) FROM outbox problem
+						WHERE problem.incident_id=i.id AND problem.level>0 AND problem.sent_at IS NOT NULL),
+						i.delivered_level>0)
+				));
 				DELETE FROM incident_snapshots WHERE source='core-view';
 				INSERT INTO legacy_import VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET at=excluded.at`, now.UnixNano()); err != nil {
 				return err

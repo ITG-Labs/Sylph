@@ -23,6 +23,96 @@ func TestLegacyRollbackBeforeFirstImport(t *testing.T) {
 	}
 }
 
+func TestLegacyReturnKeepsRecoveryPerChat(t *testing.T) {
+	ctx := t.Context()
+	e, msg, now := incidentFixture(t)
+	cfg := Config{ChatIDs: []int64{11, 22, 33}}
+	e = NewEngine(e.reg, msg, cfg)
+	dir, path := e.reg.dir, filepath.Join(t.TempDir(), "state.json")
+	p := Problem{Key: "node:17", Category: "node", Level: 1, Text: "node"}
+	clear := stateWith([]Problem{}...)
+	recoveryOK(t, e.ObserveCore(ctx, *now, stateWith(p), nil))
+	msg.fail = map[int64]bool{33: true}
+	if e.Deliver(ctx) == nil || len(msg.take()) != 2 {
+		t.Fatal("expected two successful problem notifications")
+	}
+	*now = now.Add(time.Second)
+	recoveryOK(t, e.ObserveCore(ctx, *now, clear, nil))
+	msg.fail[22] = true
+	if e.Deliver(ctx) == nil {
+		t.Fatal("missing recovery failure")
+	}
+	if got := msg.take(); len(got) != 1 || got[0] != (sent{11, "🟢 Починилось: node"}) {
+		t.Fatal(got)
+	}
+	*now = now.Add(time.Second)
+	recoveryOK(t, e.ObserveCore(ctx, *now, stateWith(p), nil))
+	*now = now.Add(time.Second)
+	recoveryOK(t, e.ObserveCore(ctx, *now, clear, nil))
+	recoveryOK(t, e.reg.Close())
+	recoveryOK(t, ExportLegacy(ctx, dir, path))
+	*now = now.Add(time.Minute)
+	msg.fail = nil
+	legacy := newTestMonitor(t, &fakeSource{state: clear}, msg, path, now)
+	legacy.Tick(ctx)
+	if got := msg.take(); len(got) != 0 {
+		t.Fatal("closed incidents replayed in legacy", got)
+	}
+	for range 2 {
+		recoveryOK(t, ReconcileLegacy(ctx, dir, path))
+	}
+	e = NewEngine(testRegistry(t, dir), msg, cfg)
+	recoveryOK(t, e.ObserveCore(ctx, *now, clear, nil))
+	recoveryOK(t, e.Deliver(ctx))
+	recoveryOK(t, e.Deliver(ctx))
+	if got := msg.take(); len(got) != 1 || got[0] != (sent{22, "🟢 Починилось: node"}) {
+		t.Fatalf("want only chat 22's outstanding recovery, got %v", got)
+	}
+	if incidentCount(t, e, "source='core' AND reason='recovered'") != 2 {
+		t.Fatal("lost incident history")
+	}
+	var sentRows int
+	recoveryOK(t, e.reg.db.QueryRow("SELECT count(*) FROM outbox WHERE sent_at IS NOT NULL").Scan(&sentRows))
+	if sentRows != 4 {
+		t.Fatal("lost per-chat history", sentRows)
+	}
+}
+
+func TestLegacyReturnKeepsImportedRecovery(t *testing.T) {
+	ctx := t.Context()
+	e, msg, now := incidentFixture(t)
+	dir, path := e.reg.dir, filepath.Join(t.TempDir(), "state.json")
+	p := Problem{Key: "node:17", Category: "node", Level: 1, Text: "node"}
+	tr := NewTracker()
+	tr.Step(now.Add(-time.Minute), []Problem{p})
+	data, err := tr.MarshalJSON()
+	recoveryOK(t, err)
+	recoveryOK(t, os.WriteFile(path, data, 0600))
+	recoveryOK(t, e.ImportLegacy(ctx, path))
+	*now = now.Add(time.Minute)
+	link := Problem{Key: CoreUnreachableKey, Category: "core", Level: 2, Text: "link"}
+	recoveryOK(t, e.ObserveSilent(ctx, Snapshot{"core-link", *now, true, []Problem{link}}))
+	*now = now.Add(time.Second)
+	recoveryOK(t, e.ObserveCore(ctx, *now, stateWith([]Problem{}...), nil))
+	var pending int
+	recoveryOK(t, e.reg.db.QueryRow("SELECT count(*) FROM outbox WHERE level=0 AND sent_at IS NULL").Scan(&pending))
+	if pending != 2 {
+		t.Fatal("missing recovery setup", pending)
+	}
+	recoveryOK(t, e.reg.Close())
+	recoveryOK(t, ExportLegacy(ctx, dir, path))
+	recoveryOK(t, ReconcileLegacy(ctx, dir, path))
+	e.reg = testRegistry(t, dir)
+	recoveryOK(t, e.Deliver(ctx))
+	recoveryOK(t, e.reg.Close())
+	recoveryOK(t, ReconcileLegacy(ctx, dir, path))
+	e.reg = testRegistry(t, dir)
+	recoveryOK(t, e.Deliver(ctx))
+	if got := msg.take(); len(got) != 2 || got[0].text != "🟢 Починилось: link" || got[1].text != "🟢 Починилось: node" {
+		t.Fatal("missing or repeated recovery", got)
+	}
+}
+
 func TestLegacyReturnReconcilesCoreOnly(t *testing.T) {
 	ctx := t.Context()
 	e, msg, now := incidentFixture(t)
