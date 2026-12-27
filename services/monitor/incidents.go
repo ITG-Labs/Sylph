@@ -339,55 +339,66 @@ func (e *Engine) ImportLegacy(ctx context.Context, path string) error {
 	if err := e.reg.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM legacy_import)").Scan(&done); err != nil || done {
 		return err
 	}
+	return e.importLegacy(ctx, path, false)
+}
+
+func (e *Engine) importLegacy(ctx context.Context, path string, returning bool) error {
 	tr := NewTracker()
 	data, err := os.ReadFile(path)
 	if err == nil {
-		if err := tr.UnmarshalJSON(data); err != nil {
-			return err
+		if err := json.Unmarshal(data, &tr.entries); err != nil || tr.entries == nil {
+			return errInvalidData
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if returning || !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	for key, item := range tr.entries {
+		if item == nil || key == "" || item.Problem.Key != key || item.SentLevel < 0 ||
+			strings.ContainsRune(item.Problem.Category, 0) || item.Problem.Level <= 0 {
+			return errInvalidData
+		}
 	}
 	return e.write(ctx, func(tx *sql.Tx) error {
 		now := e.reg.now().UTC()
-		res, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO legacy_import VALUES(1,?)", now.UnixNano())
-		if err != nil {
-			return err
-		}
-		if n, err := res.RowsAffected(); err != nil || n == 0 {
-			return err
+		if returning {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM outbox WHERE sent_at IS NULL AND incident_id IN
+				(SELECT id FROM incidents WHERE source IN ('core','core-link'));
+				DELETE FROM incident_snapshots WHERE source='core-view';
+				INSERT INTO legacy_import VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET at=excluded.at`, now.UnixNano()); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, insertAudit, now.Unix(), "offline", "import_legacy", "core", "ok"); err != nil {
+				return err
+			}
+		} else {
+			res, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO legacy_import VALUES(1,?)", now.UnixNano())
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil || n == 0 {
+				return err
+			}
 		}
 		for _, source := range []string{"core", "core-link"} {
 			st, err := loadSource(ctx, tx, source)
 			if err != nil {
 				return err
 			}
-			if st.at != 0 {
+			if !returning && st.at != 0 {
 				continue
 			}
-			st.at, st.complete = now.UnixNano()-1, true
+			next := newSourceState()
+			next.at, next.complete, next.cursor = now.UnixNano()-1, true, st.cursor
 			for key, item := range tr.entries {
 				if (source == "core-link") != (key == CoreUnreachableKey) {
 					continue
 				}
-				if key == "" || item.Problem.Key != key || item.SentLevel < 0 {
-					return errInvalidData
-				}
-				st.Tracker.entries[st.Tracker.key(item.Problem)] = item
-				if item.SentLevel == 0 {
-					continue
-				}
-				p := item.Problem
-				p.Level = item.SentLevel
-				first := item.FirstSeen
-				if first.IsZero() {
-					first = now
-				}
-				if err := e.record(ctx, tx, source, first, Alert{Kind: KindProblem, Problem: p, FirstSeen: first}, "", true); err != nil {
-					return err
-				}
+				next.Tracker.entries[next.Tracker.key(item.Problem)] = item
 			}
-			if err := st.save(ctx, tx, source); err != nil {
+			if err := e.mergeLegacy(ctx, tx, source, now, st.Tracker, next.Tracker); err != nil {
+				return err
+			}
+			if err := next.save(ctx, tx, source); err != nil {
 				return err
 			}
 		}
@@ -395,14 +406,60 @@ func (e *Engine) ImportLegacy(ctx context.Context, path string) error {
 	})
 }
 
+func (e *Engine) mergeLegacy(ctx context.Context, tx *sql.Tx, source string, now time.Time, old, next *Tracker) error {
+	for key, previous := range old.entries {
+		current := next.entries[key]
+		if current != nil && current.SentLevel > 0 && (current.Resolving || current.FirstSeen.Equal(previous.FirstSeen)) {
+			continue
+		}
+		if err := e.closeEntry(ctx, tx, source, previous, "recovered"); err != nil {
+			return err
+		}
+		delete(old.entries, key)
+	}
+	for key, item := range next.entries {
+		if item.SentLevel == 0 {
+			continue
+		}
+		first := item.FirstSeen
+		if first.IsZero() {
+			first = now
+		}
+		a := Alert{Kind: KindProblem, Problem: item.Problem, FirstSeen: first}
+		a.Problem.Level = item.SentLevel
+		at := first
+		if previous := old.entries[key]; previous != nil && previous.SentLevel > 0 {
+			if previous.SentLevel >= item.SentLevel {
+				data, err := json.Marshal(a.Problem)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE incidents SET level=?1,delivered_level=?1,problem=?2
+					WHERE source=?3 AND object=?4 AND rule=?5 AND closed_at IS NULL`,
+					item.SentLevel, data, source, a.Problem.Key, a.Problem.Category); err != nil {
+					return err
+				}
+				continue
+			}
+			at, a.prev = now, previous.SentLevel
+		}
+		if err := e.record(ctx, tx, source, at, a, "", true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (e *Engine) ExportLegacy(ctx context.Context, path string) error {
 	tr := NewTracker()
 	err := e.write(ctx, func(tx *sql.Tx) error {
+		initialized := false
 		for _, source := range []string{"core", "core-link"} {
 			st, err := loadSource(ctx, tx, source)
 			if err != nil {
 				return err
 			}
+			initialized = initialized || st.at != 0
 			for _, item := range st.Tracker.entries {
 				if item.SentLevel > 0 {
 					err := tx.QueryRowContext(ctx, `SELECT delivered_level FROM incidents WHERE source=? AND object=? AND rule=? AND closed_at IS NULL`,
@@ -413,6 +470,9 @@ func (e *Engine) ExportLegacy(ctx context.Context, path string) error {
 				}
 				tr.entries[item.Problem.Key] = item
 			}
+		}
+		if !initialized {
+			return errors.New("no Core state to export")
 		}
 		return nil
 	})

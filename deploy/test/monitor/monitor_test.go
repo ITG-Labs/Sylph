@@ -109,10 +109,23 @@ func TestMonitorUpgrade(t *testing.T) {
 	legacy("escalated-alert")
 	l.once("upgrade-alert")
 	l.once("escalated-alert")
+	l.legacyChanged.Store(true)
+	legacy("legacy-new")
+	l.once("Починилось: escalated-alert")
+	l.once("legacy-new")
+	l.offline("import-legacy", "state.json")
+	l.startMonitor()
+	l.awaitSnapshot()
+	l.api(http.MethodGet, "incidents", nil, 200, &incidents)
+	if !bytes.Contains(incidents, []byte("legacy-new")) {
+		t.Fatal("missing problem delivered in legacy mode")
+	}
+	l.once("Починилось: escalated-alert")
+	l.once("legacy-new")
 	backup, err := os.ReadFile(l.dir + "/backup.json")
 	check(t, err)
 	if !bytes.Equal(old, backup) {
 		t.Fatal("backup changed")
 	}
-	t.Log("legacy → extended → legacy, one poller, deliveredPerChat=1 per level")
+	t.Log("legacy → extended → legacy → extended, one poller, deliveredPerChat=1 per level")
 }

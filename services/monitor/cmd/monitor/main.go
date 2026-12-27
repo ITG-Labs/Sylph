@@ -37,8 +37,11 @@ func run(logger *slog.Logger) error {
 		if err := flags.Parse(os.Args[2:]); err != nil {
 			return err
 		}
-		if flags.NArg() != 1 || cmd != "backup" && cmd != "restore" && cmd != "export-legacy" {
-			return fmt.Errorf("usage: /sylph backup|restore|export-legacy [-dir /data/registry] FILE")
+		if flags.NArg() != 1 || cmd != "backup" && cmd != "restore" && cmd != "export-legacy" && cmd != "import-legacy" {
+			return fmt.Errorf("usage: /sylph backup|restore|export-legacy|import-legacy [-dir /data/registry] FILE")
+		}
+		if cmd == "import-legacy" {
+			return monitor.ReconcileLegacy(ctx, *dir, flags.Arg(0))
 		}
 		if cmd == "export-legacy" {
 			return monitor.ExportLegacy(ctx, *dir, flags.Arg(0))

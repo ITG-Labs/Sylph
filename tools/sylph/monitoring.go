@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -186,6 +187,8 @@ func changeRole(ctx context.Context, u *ui.UI, in installed, certs *bundle.Bundl
 		return err
 	}
 	var stopped, started bool
+	modeChange := previous && r.Name == "monitor" && extended(old) != extended(in.Env)
+	var exported []byte
 	var exchanged certExchange
 	defer func() {
 		cleanup := context.WithoutCancel(ctx)
@@ -195,10 +198,12 @@ func changeRole(ctx context.Context, u *ui.UI, in installed, certs *bundle.Bundl
 			}
 			return
 		}
+		var stopErr error
 		if started {
 			if exists(filepath.Join(dir, "compose.yml")) && exists(filepath.Join(dir, ".env")) {
 				if previous {
-					result = errors.Join(result, compose.Stop(cleanup, dir))
+					stopErr = compose.Stop(cleanup, dir)
+					result = errors.Join(result, stopErr)
 				} else {
 					_, err := compose.Exec(cleanup, dir, "compose", "down")
 					result = errors.Join(result, err)
@@ -219,6 +224,15 @@ func changeRole(ctx context.Context, u *ui.UI, in installed, certs *bundle.Bundl
 			if r.Admins && exists(filepath.Join(dir, "admins.json")) {
 				result = errors.Join(result, os.Chown(filepath.Join(dir, "admins.json"), panelUID, panelUID))
 			}
+			if modeChange {
+				if stopErr != nil {
+					return
+				}
+				if err := rollbackMonitorState(cleanup, installed{r, dir, old}, in, exported); err != nil {
+					result = errors.Join(result, fmt.Errorf("не удалось перенести состояние при откате, Monitor остановлен: %w", err))
+					return
+				}
+			}
 		}
 		if certErr == nil && (stopped || started) {
 			if err := resumeServices(cleanup, dir, running); err != nil {
@@ -231,6 +245,13 @@ func changeRole(ctx context.Context, u *ui.UI, in installed, certs *bundle.Bundl
 	if previous && r.Name == "monitor" {
 		if err := prepareMonitorChange(ctx, u, installed{r, dir, old}, in.Env, &stopped); err != nil {
 			return err
+		}
+		if modeChange && extended(old) {
+			var err error
+			exported, err = readLegacyState(filepath.Join(monitorData(dir), "state.json"))
+			if err != nil {
+				return err
+			}
 		}
 	} else if previous && certs != nil {
 		if err := compose.Stop(ctx, dir); err != nil {
@@ -298,29 +319,65 @@ func prepareMonitorChange(ctx context.Context, u *ui.UI, old installed, next *en
 		}
 		u.Info("Копия реестра: " + backup.path)
 		if !extended(next) {
-			job, err := prepareOffline(old, "export-legacy", filepath.Join(monitorData(dir), "state.json"))
-			if err != nil {
-				return err
-			}
-			defer job.clean()
-			if err := job.run(ctx); err != nil {
-				return err
-			}
+			return transferLegacy(ctx, old, "export-legacy")
 		}
+	} else if extended(next) && exists(filepath.Join(registryDir(dir), "registry.db")) {
+		return transferLegacy(ctx, installed{old.Role, dir, next}, "import-legacy")
 	}
 	return nil
 }
 
-func backupState(dir string) error {
-	path := filepath.Join(monitorData(dir), "state.json")
+func rollbackMonitorState(ctx context.Context, old, attempted installed, exported []byte) error {
+	if extended(old.Env) {
+		current, err := readLegacyState(filepath.Join(monitorData(old.Dir), "state.json"))
+		if err != nil || bytes.Equal(exported, current) {
+			return err
+		}
+		return transferLegacy(compose.Offline(ctx), old, "import-legacy")
+	}
+	if exists(filepath.Join(registryDir(old.Dir), "registry.db")) {
+		return transferLegacy(ctx, attempted, "export-legacy")
+	}
+	return nil
+}
+
+func transferLegacy(ctx context.Context, in installed, op string) error {
+	job, err := prepareOffline(in, op, filepath.Join(monitorData(in.Dir), "state.json"))
+	if err != nil {
+		return err
+	}
+	defer job.clean()
+	if op == "import-legacy" && !compose.ImageExists(ctx, job.image) {
+		stage, files, err := stageRole(in, in.Env.Clone())
+		if stage != "" {
+			defer os.RemoveAll(stage)
+		}
+		if err != nil {
+			return err
+		}
+		if err := compose.PullFiles(ctx, files); err != nil {
+			return err
+		}
+	}
+	return job.run(ctx)
+}
+
+func readLegacyState(path string) ([]byte, error) {
 	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errors.New("недопустимый state.json")
+	}
+	return os.ReadFile(path)
+}
+
+func backupState(dir string) error {
+	data, err := readLegacyState(filepath.Join(monitorData(dir), "state.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err != nil || !st.Mode().IsRegular() {
-		return errors.New("недопустимый state.json")
-	}
-	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
@@ -390,7 +447,7 @@ func prepareOffline(in installed, op, path string) (*offlineJob, error) {
 	if path == "" || strings.ContainsAny(reg+parent, ",\n") || abs == reg || strings.HasPrefix(abs, reg+"/") {
 		return nil, errors.New("выберите файл вне каталога реестра")
 	}
-	if err := trustedDir(parent); err != nil && op != "export-legacy" {
+	if err := trustedDir(parent); err != nil && op != "export-legacy" && op != "import-legacy" {
 		return nil, err
 	}
 	for _, d := range []string{filepath.Join(in.Dir, "data"), monitorData(in.Dir), reg} {
@@ -440,8 +497,18 @@ func prepareOffline(in installed, op, path string) (*offlineJob, error) {
 		job.clean()
 		return nil, err
 	}
-	if op == "restore" {
+	switch op {
+	case "restore":
 		if err := stageBackup(abs, stage); err != nil {
+			job.clean()
+			return nil, err
+		}
+	case "import-legacy":
+		data, err := readLegacyState(abs)
+		if err == nil {
+			err = writeFileAtomicOwned(filepath.Join(stage, "file"), data, 0600, 65532, 65532)
+		}
+		if err != nil {
 			job.clean()
 			return nil, err
 		}
@@ -472,7 +539,7 @@ func stageBackup(src, stage string) error {
 
 func offlineRun(ctx context.Context, image, op, reg, stage string) error {
 	mount := "type=bind,src=" + stage + ",dst=/offline"
-	if op == "restore" {
+	if op == "restore" || op == "import-legacy" {
 		mount += ",readonly"
 	}
 	_, err := compose.Exec(ctx, "", "run", "--rm", "--pull", "never", "--network", "none", "--user", "65532:65532", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--mount", "type=bind,src="+reg+",dst=/registry", "--mount", mount, image, op, "-dir", "/registry", "/offline/file")
@@ -483,7 +550,7 @@ func (j *offlineJob) run(ctx context.Context) error {
 	if err := offlineRun(ctx, j.image, j.op, j.reg, j.stage); err != nil {
 		return err
 	}
-	if j.op == "restore" {
+	if j.op == "restore" || j.op == "import-legacy" {
 		return nil
 	}
 	file := filepath.Join(j.stage, "file")

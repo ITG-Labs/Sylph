@@ -257,6 +257,22 @@ func externalPath(dir, path string) (string, error) {
 	return abs, checkSidecars(abs)
 }
 
+func ReconcileLegacy(ctx context.Context, dir, src string) error {
+	reg, err := openRegistry(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer reg.Close()
+	src, err = externalPath(reg.dir, src)
+	if err != nil {
+		return err
+	}
+	if info, err := os.Lstat(src); err != nil || !info.Mode().IsRegular() {
+		return errInvalidData
+	}
+	return NewEngine(reg, nil, Config{}).importLegacy(ctx, src, true)
+}
+
 func ExportLegacy(ctx context.Context, dir, dst string) error {
 	reg, err := openRegistry(ctx, dir, false)
 	if err != nil {

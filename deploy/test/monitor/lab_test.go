@@ -54,6 +54,7 @@ type lab struct {
 	admin                                   *http.Client
 	polls, active                           atomic.Int32
 	escalate                                atomic.Bool
+	legacyChanged                           atomic.Bool
 	mu                                      sync.Mutex
 	messages                                []message
 }
@@ -353,6 +354,10 @@ func (l *lab) legacySource() *atomic.Int32 {
 			level, name = 2, "escalated-alert"
 		}
 		calls.Add(1)
+		if l.legacyChanged.Load() {
+			fmt.Fprintf(w, `{"generated_at":%q,"problems":[{"key":"node:8:down","category":"node","level":2,"text":"legacy-new"}]}`, time.Now().UTC().Format(time.RFC3339Nano))
+			return
+		}
 		fmt.Fprintf(w, `{"generated_at":%q,"problems":[{"key":"node:5:down","category":"node","level":%d,"text":%q}]}`, time.Now().UTC().Format(time.RFC3339Nano), level, name)
 	}))
 	return &calls

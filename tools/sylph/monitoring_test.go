@@ -798,6 +798,107 @@ func TestMonitoringInstallRestoreFailure(t *testing.T) {
 	}
 }
 
+func TestMonitorReenableImportsAfterStop(t *testing.T) {
+	dir := t.TempDir()
+	r, _ := role.Get("monitor")
+	env, _, _ := r.Defaults()
+	env.Set(role.KeyVersion, "legacy")
+	next := env.Clone()
+	next.Set(role.KeyVersion, "next")
+	next.Set("SYLPH_MONITOR_EXTENDED", "true")
+	reg := registryDir(dir)
+	if err := os.MkdirAll(reg, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Chown(reg, 65532, 65532); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(reg, "registry.db"), make([]byte, 4096), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(monitorData(dir), "state.json")
+	before := compose.Exec
+	defer func() { compose.Exec = before }()
+	stopped, imports := false, 0
+	failed := errors.New("invalid legacy state")
+	compose.Exec = func(ctx context.Context, d string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "image":
+			return nil, nil
+		case "compose":
+			if strings.Join(args, " ") != "compose stop monitor" {
+				t.Fatal(args)
+			}
+			return nil, os.WriteFile(path, []byte(`{"current":true}`), 0600)
+		case "run":
+			if !stopped || !slices.Contains(args, "import-legacy") || !slices.Contains(args, "ghcr.io/itg-labs/sylph-monitor:next") {
+				t.Fatal(args)
+			}
+			for _, arg := range args {
+				if stage, ok := strings.CutSuffix(arg, ",dst=/offline,readonly"); ok {
+					if !sameFile(filepath.Join(strings.TrimPrefix(stage, "type=bind,src="), "file"), []byte(`{"current":true}`)) {
+						t.Fatal("wrong state")
+					}
+					imports++
+					return nil, failed
+				}
+			}
+		}
+		t.Fatal(args)
+		return nil, nil
+	}
+	err := prepareMonitorChange(t.Context(), &ui.UI{Out: io.Discard}, installed{r, dir, env}, next, &stopped)
+	if os.Geteuid() != 0 {
+		if err == nil || imports != 0 {
+			t.Fatal("accepted unprivileged registry transition", err)
+		}
+		return
+	}
+	if !errors.Is(err, failed) || imports != 1 {
+		t.Fatal("started with stale registry", err, imports)
+	}
+	old := installed{r, dir, next}
+	attempted := installed{r, dir, env}
+	exported, err := readLegacyState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rollbackMonitorState(t.Context(), old, attempted, exported); err != nil || imports != 1 {
+		t.Fatal("unchanged export replaced pending deliveries", err)
+	}
+	if err := os.WriteFile(path, []byte(`{"current":true} `), 0600); err != nil {
+		t.Fatal(err)
+	}
+	compose.Exec = func(ctx context.Context, d string, args ...string) ([]byte, error) {
+		if args[0] == "image" {
+			return nil, nil
+		}
+		if args[0] != "run" || !slices.Contains(args, "ghcr.io/itg-labs/sylph-monitor:next") {
+			t.Fatal(args)
+		}
+		if slices.Contains(args, "import-legacy") {
+			return nil, failed
+		}
+		if slices.Contains(args, "export-legacy") {
+			for _, arg := range args {
+				if stage, ok := strings.CutSuffix(arg, ",dst=/offline"); ok {
+					return nil, os.WriteFile(filepath.Join(strings.TrimPrefix(stage, "type=bind,src="), "file"), []byte("latest"), 0600)
+				}
+			}
+		}
+		t.Fatal(args)
+		return nil, nil
+	}
+	if err := rollbackMonitorState(t.Context(), old, attempted, exported); !errors.Is(err, failed) {
+		t.Fatal("ignored state change during failed switch", err)
+	}
+	if err := rollbackMonitorState(t.Context(), attempted, old, nil); err != nil || !sameFile(path, []byte("latest")) {
+		t.Fatal("rollback resumed legacy with old state", err)
+	}
+}
+
 func TestMonitoringInstallRecovery(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "standalone")
