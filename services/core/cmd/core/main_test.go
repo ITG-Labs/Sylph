@@ -220,6 +220,31 @@ func TestNewHTTPServerBoundsEveryPhase(t *testing.T) {
 	}
 }
 
+func TestShutdownWithNewIdleTLSConnection(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.Config = newHTTPServer(srv.Listener.Addr().String(), srv.Config.Handler, nil)
+	srv.StartTLS()
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{RootCAs: roots})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if err := shutdownHTTPServer(srv.Config); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("read after shutdown = %v, want EOF", err)
+	}
+}
+
 func TestStalledHandshakeIsDropped(t *testing.T) {
 	srv := newHTTPServer("127.0.0.1:0", http.NotFoundHandler(), &tls.Config{
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return nil, errors.New("no certificate") },

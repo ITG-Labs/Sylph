@@ -189,13 +189,17 @@ func run(logger *slog.Logger) error {
 		logger.Info("shutdown_signal")
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+	if err := shutdownHTTPServer(httpSrv); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	logger.Info("stopped")
 	return nil
+}
+
+func shutdownHTTPServer(srv *http.Server) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	return srv.Shutdown(ctx)
 }
 
 func runWatch(ctx context.Context, svc *service.Service) error {
